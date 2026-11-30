@@ -418,6 +418,14 @@ impl RemoteManager {
         Ok(polled)
     }
 
+    /// `(sync server url, account token, host id)` when signed in, for the relay tunnel.
+    pub fn relay_target(&self) -> Option<(String, String, String)> {
+        let s = self.sync.read().unwrap();
+        let token = s.access_token.clone()?;
+        s.account.as_ref()?;
+        Some((s.server_url.clone(), token, self.host_id.clone()))
+    }
+
     pub fn sync_logout(&self) {
         let mut guard = self.sync.write().unwrap();
         guard.access_token = None;

@@ -5,6 +5,7 @@ mod git;
 mod harness;
 mod models;
 mod orchestrator;
+mod relay;
 mod remote;
 mod server;
 mod state;
@@ -67,6 +68,9 @@ async fn main() -> Result<()> {
             hb_state.remote.heartbeat().await;
         }
     });
+
+    // Outbound tunnel to the self-hosted relay (when signed in to a sync server).
+    tokio::spawn(relay::run(state.clone()));
 
     let app = build_router(state);
     let bind_host = std::env::var("CLANMAN_BIND").unwrap_or_else(|_| "0.0.0.0".into());

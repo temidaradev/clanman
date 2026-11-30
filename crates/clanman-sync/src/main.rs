@@ -9,6 +9,7 @@
 //! `<data dir>/clanman-sync/state.json`, so restarts keep everyone signed in.
 
 mod clerk;
+mod relay;
 
 use anyhow::Result;
 use argon2::Argon2;
@@ -65,6 +66,8 @@ struct SyncState {
     data: RwLock<Persisted>,
     /// Clerk OAuth sign-in, when `CLERK_PUBLISHABLE_KEY` is configured.
     clerk: Option<clerk::ClerkConfig>,
+    /// Outbound tunnels from machines, for reaching them without Tailscale.
+    relay: relay::Relay,
 }
 
 impl SyncState {
@@ -145,6 +148,7 @@ async fn main() -> Result<()> {
         pending: RwLock::new(HashMap::new()),
         data: RwLock::new(data),
         clerk: clerk::ClerkConfig::from_env(),
+        relay: relay::Relay::default(),
     });
     match &state.clerk {
         Some(c) => info!("Clerk sign-in enabled ({})", c.frontend_api),
@@ -162,6 +166,11 @@ async fn main() -> Result<()> {
         .route("/oauth/approve-clerk", post(oauth_approve_clerk))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices", get(list_devices))
+        .route("/api/v1/relay/connect", get(relay::host_connect))
+        .route(
+            "/relay/{host_id}/{*path}",
+            axum::routing::any(relay::forward),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -576,7 +585,7 @@ async fn list_devices(State(st): State<Arc<SyncState>>, headers: HeaderMap) -> i
     let Some(account) = bearer(&headers).and_then(|t| st.account_for_token(&t)) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let devices = st
+    let mut devices = st
         .data
         .read()
         .unwrap()
@@ -584,6 +593,14 @@ async fn list_devices(State(st): State<Arc<SyncState>>, headers: HeaderMap) -> i
         .get(&account.id)
         .cloned()
         .unwrap_or_default();
+    // Machines with a live tunnel are also reachable through this server; list
+    // that route last so direct LAN/Tailscale routes win when they work.
+    let base = st.base_url(&headers);
+    for d in &mut devices {
+        if st.relay.is_connected(&d.host_id) {
+            d.endpoints.push(format!("{base}/relay/{}", d.host_id));
+        }
+    }
     Json(devices).into_response()
 }
 
