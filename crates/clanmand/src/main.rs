@@ -1,3 +1,4 @@
+mod attachments;
 mod auth;
 mod chat_runner;
 mod cliproxy;

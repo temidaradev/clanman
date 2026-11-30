@@ -250,15 +250,48 @@ impl ClanmanClient {
     }
 
     pub async fn send_prompt(&self, id: Uuid, prompt: &str) -> Result<()> {
+        self.send_prompt_with(id, prompt, &[]).await
+    }
+
+    /// Send a message referencing previously uploaded attachments.
+    pub async fn send_prompt_with(
+        &self,
+        id: Uuid,
+        prompt: &str,
+        attachments: &[String],
+    ) -> Result<()> {
         let resp = self
             .http
             .post(format!("{}/api/v1/sessions/{id}/prompt", self.base_url))
             .json(&SendPromptRequest {
                 prompt: prompt.to_string(),
+                attachments: attachments.to_vec(),
             })
             .send()
             .await?;
         Self::check_ok(resp).await
+    }
+
+    /// Upload a file (image, log, …) so it can be attached to a message.
+    pub async fn upload_attachment(
+        &self,
+        id: Uuid,
+        name: &str,
+        mime: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<clanman_protocol::AttachmentInfo> {
+        let mut req = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{id}/attachments",
+                self.base_url
+            ))
+            .query(&[("name", name)])
+            .body(bytes);
+        if let Some(m) = mime {
+            req = req.header(header::CONTENT_TYPE, m);
+        }
+        Self::decode_json(req.send().await?).await
     }
 
     pub async fn session_chat(&self, id: Uuid) -> Result<SessionChatSnapshot> {

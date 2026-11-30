@@ -136,6 +136,22 @@ pub struct SessionChatSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendPromptRequest {
     pub prompt: String,
+    /// Paths returned by `POST /sessions/{id}/attachments`, referenced in the
+    /// message so the agent can read them (images become image inputs).
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+/// A file uploaded for a session (`POST /api/v1/sessions/{id}/attachments`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub name: String,
+    /// Absolute path on the session's machine (inside `.clanman/attachments/`).
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub mime: Option<String>,
+    pub is_image: bool,
 }
 
 /// A subagent spawned by an agent session (Claude Code's Task/Agent tool).

@@ -41,6 +41,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
+        .route(
+            "/api/v1/sessions/{id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES,
+            )),
+        )
         .route("/api/v1/sessions/{id}/chat", get(session_chat))
         .route("/api/v1/sessions/{id}/subagents", get(list_subagents))
         .route(
@@ -321,7 +327,20 @@ async fn send_prompt(
             Json(serde_json::json!({ "error": "session not found" })),
         );
     };
-    let prompt = req.prompt.trim().to_string();
+    let workspace = session
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| session.workspace_path.clone());
+    let prompt = match crate::attachments::compose_prompt(&workspace, &req.prompt, &req.attachments)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
     if prompt.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -335,6 +354,42 @@ async fn send_prompt(
 
     match crate::chat_runner::spawn_structured_turn(st.clone(), session, profile, prompt) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct AttachmentQuery {
+    name: String,
+}
+
+/// Store an uploaded file in the session workspace so the agent can read it.
+async fn upload_attachment(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<AttachmentQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let workspace = session
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| session.workspace_path.clone());
+    let mime = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match crate::attachments::store(&workspace, &q.name, mime, &body) {
+        Ok(info) => (StatusCode::CREATED, Json(serde_json::json!(info))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
