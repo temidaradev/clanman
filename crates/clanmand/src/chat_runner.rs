@@ -82,6 +82,21 @@ pub fn spawn_structured_turn(
             });
             Ok(())
         }
+        HarnessKind::Agy => {
+            state.chat.set_working(session.id, true);
+            tokio::spawn(async move {
+                if let Err(e) = run_agy_stream(&state, &session, &prompt).await {
+                    let _ = state.store.append_chat_turn(
+                        session.id,
+                        ChatRole::Status,
+                        Some("Error"),
+                        &e.to_string(),
+                    );
+                }
+                state.chat.set_working(session.id, false);
+            });
+            Ok(())
+        }
         _ => {
             // For harnesses without a structured JSON stream mode (agy, autolith, opencode, custom),
             // forward the prompt to their live tmux session and let the user know they can view it in Terminal (tmux).
@@ -331,6 +346,149 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
         }
         _ => {}
     }
+}
+
+async fn run_agy_stream(state: &DaemonState, session: &Session, prompt: &str) -> Result<()> {
+    let bin = resolve_binary("agy")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "agy".into());
+
+    let cwd = session
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&session.workspace_path);
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd)
+        .arg("-p")
+        .arg(prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto");
+
+    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
+        cmd.arg("--resume").arg(prev_id);
+    }
+    if let Some(model) = &session.model_override {
+        cmd.arg("--model").arg(model);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture agy stdout"))?;
+    let stderr = child.stderr.take();
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut got_json_turns = false;
+    let mut plain_fallback = Vec::new();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            got_json_turns = true;
+            // Save conversation_id / session_id for multi-turn --resume
+            if let Some(cid) = val
+                .get("conversation_id")
+                .or_else(|| val.get("session_id"))
+                .and_then(|v| v.as_str())
+            {
+                let _ = state.store.set_provider_session_id(session.id, cid);
+            }
+            // Reuse Claude-compatible stream-json handler, plus handle direct agy delta/text events
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match ev_type {
+                "thinking" | "thought" => {
+                    if let Some(t) = val
+                        .get("thinking")
+                        .or_else(|| val.get("text"))
+                        .or_else(|| val.get("content"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let s = t.trim();
+                        if !s.is_empty() {
+                            let _ = state.store.append_chat_turn(
+                                session.id,
+                                ChatRole::Thinking,
+                                Some("Thinking"),
+                                s,
+                            );
+                        }
+                    }
+                }
+                "text" | "message" => {
+                    if let Some(t) = val
+                        .get("text")
+                        .or_else(|| val.get("content"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let s = t.trim();
+                        if !s.is_empty() {
+                            let _ = state.store.append_chat_turn(
+                                session.id,
+                                ChatRole::Assistant,
+                                None,
+                                s,
+                            );
+                        }
+                    }
+                }
+                "tool_use" | "tool_call" => {
+                    let name = val
+                        .get("name")
+                        .or_else(|| val.get("tool"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Tool");
+                    let summary = format_tool_input(val.get("input").or_else(|| val.get("args")));
+                    let _ = state.store.append_chat_turn(
+                        session.id,
+                        ChatRole::Tool,
+                        Some(name),
+                        &summary,
+                    );
+                }
+                _ => {
+                    handle_claude_event(state, session.id, &val);
+                }
+            }
+        } else {
+            plain_fallback.push(trimmed.to_string());
+        }
+    }
+
+    if !got_json_turns && !plain_fallback.is_empty() {
+        let _ = state.store.append_chat_turn(
+            session.id,
+            ChatRole::Assistant,
+            None,
+            &plain_fallback.join("\n"),
+        );
+    }
+
+    let status = child.wait().await?;
+    if !status.success() {
+        let mut err_msg = format!("agy exited with {status}");
+        if let Some(err_stream) = stderr {
+            let mut err_lines = BufReader::new(err_stream).lines();
+            let mut collected = Vec::new();
+            while let Ok(Some(l)) = err_lines.next_line().await {
+                if !l.trim().is_empty() {
+                    collected.push(l);
+                }
+            }
+            if !collected.is_empty() {
+                err_msg = collected.join("\n");
+            }
+        }
+        return Err(anyhow!("{err_msg}"));
+    }
+    Ok(())
 }
 
 async fn run_codex_stream(

@@ -491,10 +491,12 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
-            // Auto-select Terminal for interactive-only harnesses (agy, autolith, opencode)
-            // and Chat for structured streaming harnesses (claude, codex).
+            // Auto-select Chat for structured streaming harnesses (claude, codex, agy)
+            // and Terminal for interactive-only harnesses (autolith, opencode).
             self.session_view_mode = match session.harness {
-                HarnessKind::Claude | HarnessKind::Codex => SessionViewMode::Chat,
+                HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy => {
+                    SessionViewMode::Chat
+                }
                 _ => SessionViewMode::Terminal,
             };
             // Clear stale diff, chat & patch immediately when switching sessions

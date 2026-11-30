@@ -2319,6 +2319,30 @@ impl ClanmanApp {
                                                     )),
                                             ),
                                     )
+                                    .when_some(p.used_percent, |el, pct| {
+                                        let clamped = pct.clamp(0.0, 100.0) as f32;
+                                        let bar_col = if clamped >= 85.0 {
+                                            t.red()
+                                        } else if clamped >= 60.0 {
+                                            t.yellow()
+                                        } else {
+                                            t.green()
+                                        };
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(t.surface_alt())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(clamped / 100.0))
+                                                        .bg(bar_col),
+                                                ),
+                                        )
+                                    })
                                     .when(p.input_tokens + p.output_tokens > 0 || p.cost_usd > 0.0, |el| {
                                         el.child(
                                             div()
