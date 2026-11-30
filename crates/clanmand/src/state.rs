@@ -121,6 +121,7 @@ impl DaemonState {
         };
 
         let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
+            id,
             &req.harness,
             profile.as_ref(),
             req.model_override.as_deref(),
@@ -150,6 +151,9 @@ impl DaemonState {
         };
 
         self.store.upsert_session(&session)?;
+        if matches!(session.harness, HarnessKind::Claude) {
+            let _ = self.store.set_provider_session_id(id, &id.to_string());
+        }
         self.emit(DaemonEvent::SessionCreated {
             session: session.clone(),
         });
@@ -312,6 +316,9 @@ impl DaemonState {
             last_activity_at: now,
         };
         self.store.upsert_session(&session)?;
+        if matches!(session.harness, HarnessKind::Claude) {
+            let _ = self.store.set_provider_session_id(id, &id.to_string());
+        }
         self.emit(DaemonEvent::SessionCreated {
             session: session.clone(),
         });

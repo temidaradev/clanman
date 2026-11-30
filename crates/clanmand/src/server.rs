@@ -205,12 +205,23 @@ async fn session_chat(
     State(st): State<Arc<DaemonState>>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let Ok(turns) = st.store.list_chat_turns(id) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "failed to load chat history" })),
-        );
-    };
+    let session = st.store.get_session(id).ok().flatten();
+    let mut turns = st.store.list_chat_turns(id).unwrap_or_default();
+
+    if let Some(s) = &session {
+        if matches!(s.harness, clanman_protocol::HarnessKind::Claude) {
+            let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
+            let prov_id = st.store.get_provider_session_id(id);
+            if let Some(jsonl_turns) =
+                crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
+            {
+                if jsonl_turns.len() >= turns.len() {
+                    turns = jsonl_turns;
+                }
+            }
+        }
+    }
+
     let snap = clanman_protocol::SessionChatSnapshot {
         session_id: id,
         turns,

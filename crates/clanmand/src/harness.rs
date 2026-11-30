@@ -81,6 +81,7 @@ impl HarnessRegistry {
     /// Build the shell command and environment map for launching a harness inside tmux.
     pub fn build_launch(
         &self,
+        session_id: Uuid,
         harness: &HarnessKind,
         profile: Option<&ProviderProfile>,
         model_override: Option<&str>,
@@ -96,7 +97,7 @@ impl HarnessRegistry {
                 resolve_binary("claude")
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "claude".into()),
-                Vec::new(),
+                vec!["--session-id".into(), session_id.to_string()],
             ),
             HarnessKind::Codex => (
                 resolve_binary("codex")

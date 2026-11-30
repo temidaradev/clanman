@@ -467,3 +467,134 @@ fn format_tool_input(input: Option<&Value>) -> String {
         compact
     }
 }
+
+/// Load structured conversation history directly from Claude Code's JSONL transcript under `~/.claude/projects/`.
+/// This lets Chat and Terminal (tmux) share 100% of real history without any TUI scraping.
+pub fn load_claude_jsonl_history(
+    workspace_path: &str,
+    provider_session_id: Option<&str>,
+) -> Option<Vec<clanman_protocol::ChatTurn>> {
+    let home = dirs::home_dir()?;
+    let encoded = workspace_path.replace(['/', '.'], "-");
+    let project_dir = home.join(".claude").join("projects").join(&encoded);
+    if !project_dir.is_dir() {
+        return None;
+    }
+
+    let jsonl_path = if let Some(sid) = provider_session_id {
+        let exact = project_dir.join(format!("{sid}.jsonl"));
+        if exact.is_file() {
+            exact
+        } else {
+            latest_jsonl_in_dir(&project_dir)?
+        }
+    } else {
+        latest_jsonl_in_dir(&project_dir)?
+    };
+
+    let raw = std::fs::read_to_string(&jsonl_path).ok()?;
+    let mut turns = Vec::new();
+    for line in raw.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if val.get("isMeta").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        match entry_type {
+            "user" => {
+                if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
+                    if let Some(s) = content.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with("<local-command") {
+                            turns.push(clanman_protocol::ChatTurn {
+                                role: ChatRole::User,
+                                title: None,
+                                content: trimmed.to_string(),
+                            });
+                        }
+                    } else if let Some(arr) = content.as_array() {
+                        let text: Vec<&str> = arr
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !text.is_empty() {
+                            turns.push(clanman_protocol::ChatTurn {
+                                role: ChatRole::User,
+                                title: None,
+                                content: text.join("\n"),
+                            });
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(arr) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for block in arr {
+                        match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "text" => {
+                                if let Some(s) = block.get("text").and_then(|v| v.as_str()) {
+                                    let trimmed = s.trim();
+                                    if !trimmed.is_empty() {
+                                        turns.push(clanman_protocol::ChatTurn {
+                                            role: ChatRole::Assistant,
+                                            title: None,
+                                            content: trimmed.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            "tool_use" => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Tool");
+                                let summary = format_tool_input(block.get("input"));
+                                turns.push(clanman_protocol::ChatTurn {
+                                    role: ChatRole::Tool,
+                                    title: Some(name.to_string()),
+                                    content: summary,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if turns.is_empty() {
+        None
+    } else {
+        Some(turns)
+    }
+}
+
+fn latest_jsonl_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
