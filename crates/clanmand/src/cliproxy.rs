@@ -1,16 +1,28 @@
 use anyhow::{anyhow, Result};
-use clanman_protocol::{CliProxyAccount, CliProxyStatus, DEFAULT_CLIPROXY_PORT};
+use base64::Engine;
+use clanman_protocol::{
+    CliProxyAccount, CliProxyConnectRequest, CliProxyStatus, DEFAULT_CLIPROXY_PORT,
+};
+use rand::RngCore;
 use reqwest::Client;
 use serde_json::Value;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
 use crate::harness::resolve_binary;
 
+#[derive(Debug, Clone)]
+pub struct CliProxyConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub management_key: Option<String>,
+    pub detected_config_path: Option<PathBuf>,
+}
+
 pub struct CliProxyManager {
-    base_url: String,
-    management_key: Option<String>,
+    config: RwLock<CliProxyConfig>,
     http: Client,
     child: Mutex<Option<Child>>,
 }
@@ -21,28 +33,99 @@ impl CliProxyManager {
             .timeout(Duration::from_secs(3))
             .build()
             .expect("reqwest client");
+
+        let mut cfg = discover_local_config().unwrap_or_else(|| CliProxyConfig {
+            base_url: format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}"),
+            api_key: "clanman-local-key".into(),
+            management_key: None,
+            detected_config_path: None,
+        });
+
+        if let Some(url) = base_url {
+            cfg.base_url = url;
+        }
+        if let Some(key) = management_key {
+            cfg.management_key = Some(key);
+        }
+
         Self {
-            base_url: base_url
-                .unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}")),
-            management_key,
+            config: RwLock::new(cfg),
             http,
             child: Mutex::new(None),
         }
     }
 
+    pub fn current_config(&self) -> CliProxyConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    /// Re-scan standard CLIProxyAPI config locations or generate a managed config if none exists.
+    pub fn auto_discover_or_generate(&self) -> Result<CliProxyConfig> {
+        if let Some(discovered) = discover_local_config() {
+            *self.config.write().unwrap() = discovered.clone();
+            return Ok(discovered);
+        }
+
+        let cfg_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("clanman");
+        std::fs::create_dir_all(&cfg_dir)?;
+        let cfg_path = cfg_dir.join("cliproxy.yaml");
+
+        let api_key = format!("sk-clanman-{}", random_short_key());
+        let mgmt_key = format!("cm-mgmt-{}", random_short_key());
+        let yaml = format!(
+            "host: \"127.0.0.1\"\nport: {DEFAULT_CLIPROXY_PORT}\nremote-management:\n  allow-remote: false\n  secret-key: \"{mgmt_key}\"\napi-keys:\n  - \"{api_key}\"\n"
+        );
+        std::fs::write(&cfg_path, yaml)?;
+
+        let generated = CliProxyConfig {
+            base_url: format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}"),
+            api_key,
+            management_key: Some(mgmt_key),
+            detected_config_path: Some(cfg_path),
+        };
+        *self.config.write().unwrap() = generated.clone();
+        Ok(generated)
+    }
+
+    /// Apply explicit user-supplied CLIProxyAPI connection settings.
+    pub fn apply_connect(&self, req: &CliProxyConnectRequest) -> CliProxyConfig {
+        let mut guard = self.config.write().unwrap();
+        let trimmed = req.base_url.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            guard.base_url = trimmed;
+        }
+        if let Some(k) = &req.api_key {
+            if !k.trim().is_empty() {
+                guard.api_key = k.trim().to_string();
+            }
+        }
+        if let Some(mk) = &req.management_key {
+            if !mk.trim().is_empty() {
+                guard.management_key = Some(mk.trim().to_string());
+            }
+        }
+        guard.clone()
+    }
+
     pub async fn status(&self) -> CliProxyStatus {
+        let cfg = self.current_config();
         let binary_path = resolve_binary("cliproxyapi").map(|p| p.display().to_string());
         let installed = binary_path.is_some();
         let managed_by_daemon = self.child.lock().unwrap().is_some();
 
-        let models_url = format!("{}/v1/models", self.base_url.trim_end_matches('/'));
+        let models_url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
         let mut available_models = Vec::new();
-        let mut running = false;
         let mut error = None;
 
-        match self.http.get(&models_url).send().await {
+        let mut req = self.http.get(&models_url);
+        if !cfg.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
+        }
+
+        let running = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                running = true;
                 if let Ok(json) = resp.json::<Value>().await {
                     if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
                         for item in arr {
@@ -52,21 +135,19 @@ impl CliProxyManager {
                         }
                     }
                 }
+                true
             }
             Ok(resp) => {
-                // Server responded (even 401 means it is running)
-                running = true;
                 if resp.status().as_u16() != 401 {
                     error = Some(format!("CLIProxyAPI returned HTTP {}", resp.status()));
                 }
+                true
             }
-            Err(_) => {
-                running = false;
-            }
-        }
+            Err(_) => false,
+        };
 
         let accounts = if running {
-            self.fetch_accounts().await.unwrap_or_default()
+            self.fetch_accounts(&cfg).await.unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -76,20 +157,20 @@ impl CliProxyManager {
             binary_path,
             running,
             managed_by_daemon,
-            base_url: self.base_url.clone(),
+            base_url: cfg.base_url,
             available_models,
             accounts,
             error,
         }
     }
 
-    async fn fetch_accounts(&self) -> Result<Vec<CliProxyAccount>> {
+    async fn fetch_accounts(&self, cfg: &CliProxyConfig) -> Result<Vec<CliProxyAccount>> {
         let url = format!(
             "{}/v0/management/auth-files",
-            self.base_url.trim_end_matches('/')
+            cfg.base_url.trim_end_matches('/')
         );
         let mut req = self.http.get(&url);
-        if let Some(key) = &self.management_key {
+        if let Some(key) = &cfg.management_key {
             req = req.header("X-Management-Key", key);
         }
         let resp = req.send().await?;
@@ -127,11 +208,16 @@ impl CliProxyManager {
         let bin = resolve_binary("cliproxyapi").ok_or_else(|| {
             anyhow!("cliproxyapi not found in PATH. Install via `brew install cliproxyapi`.")
         })?;
+        let cfg = self.current_config();
         let mut guard = self.child.lock().unwrap();
         if guard.is_some() {
             return Ok(());
         }
-        let child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        if let Some(path) = cfg.detected_config_path {
+            cmd.arg("-config").arg(path);
+        }
+        let child = cmd
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
@@ -165,4 +251,61 @@ impl CliProxyManager {
             .unwrap_or_else(|| "cliproxyapi".into());
         Ok(format!("{bin} {flag}"))
     }
+}
+
+/// Inspect common CLIProxyAPI config locations so users don't have to copy-paste URLs or API keys.
+fn discover_local_config() -> Option<CliProxyConfig> {
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".cli-proxy-api").join("config.yaml"));
+        candidates.push(home.join(".config").join("cliproxyapi").join("config.yaml"));
+        candidates.push(home.join(".config").join("clanman").join("cliproxy.yaml"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/etc/cliproxyapi.conf"));
+    candidates.push(PathBuf::from("/usr/local/etc/cliproxyapi.conf"));
+
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) {
+                let host = doc
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                    .unwrap_or("127.0.0.1");
+                let port = doc
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| p as u16)
+                    .unwrap_or(DEFAULT_CLIPROXY_PORT);
+                let api_key = doc
+                    .get("api-keys")
+                    .and_then(|v| v.as_sequence())
+                    .and_then(|seq| seq.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("clanman-local-key")
+                    .to_string();
+                let management_key = doc
+                    .get("remote-management")
+                    .or_else(|| doc.get("management"))
+                    .and_then(|m| m.get("secret-key"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !s.starts_with("$2"))
+                    .map(ToString::to_string);
+
+                return Some(CliProxyConfig {
+                    base_url: format!("http://{host}:{port}"),
+                    api_key,
+                    management_key,
+                    detected_config_path: Some(path),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn random_short_key() -> String {
+    let mut bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }

@@ -1,6 +1,8 @@
+mod auth;
 mod cliproxy;
 mod git;
 mod harness;
+mod orchestrator;
 mod remote;
 mod server;
 mod state;
@@ -36,9 +38,10 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("clanman");
     let db_path = data_dir.join("clanman.db");
+    let auth_token = auth::load_or_create_token(&data_dir)?;
 
     let store = Store::open(&db_path)?;
-    let state = DaemonState::new(store, port)?;
+    let state = DaemonState::new(store, port, auth_token)?;
 
     // Background tmux & attention poller
     let poller_state = state.clone();
@@ -55,7 +58,11 @@ async fn main() -> Result<()> {
     let app = build_router(state);
     let bind_host = std::env::var("CLANMAN_BIND").unwrap_or_else(|_| "0.0.0.0".into());
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
-    info!("clanmand listening on http://{addr} (db: {})", db_path.display());
+    info!(
+        "clanmand listening on http://{addr} (db: {}, auth: {})",
+        db_path.display(),
+        data_dir.join("auth.token").display()
+    );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;

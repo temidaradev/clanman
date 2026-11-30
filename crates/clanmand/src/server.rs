@@ -9,9 +9,9 @@ use axum::{
     Json, Router,
 };
 use clanman_protocol::{
-    CliProxyLoginRequest, CreateOrchestrationRequest, CreateSessionRequest, OrchestrationDetail,
-    ProviderProfile, PtyControlMessage, SendAgentMessageRequest, SendKeysRequest,
-    SpawnAgentRequest,
+    CliProxyConnectRequest, CliProxyLoginRequest, CreateOrchestrationRequest, CreateSessionRequest,
+    OrchestrationDetail, ProviderProfile, PtyControlMessage, SendAgentMessageRequest,
+    SendKeysRequest, SpawnAgentRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -41,9 +41,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/profiles", get(list_profiles).post(upsert_profile))
         .route("/api/v1/profiles/{id}", delete(delete_profile))
         .route("/api/v1/cliproxy/status", get(cliproxy_status))
+        .route("/api/v1/cliproxy/autoconfig", post(cliproxy_autoconfig))
+        .route("/api/v1/cliproxy/connect", post(cliproxy_connect))
         .route("/api/v1/cliproxy/start", post(cliproxy_start))
         .route("/api/v1/cliproxy/stop", post(cliproxy_stop))
         .route("/api/v1/cliproxy/login-cmd", post(cliproxy_login_cmd))
+        .route("/api/v1/cliproxy/login-session", post(cliproxy_login_session))
         .route("/api/v1/remote/status", get(remote_status))
         .route("/api/v1/remote/pair", post(create_pairing))
         .route(
@@ -60,6 +63,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             post(send_agent_message),
         )
         .route("/api/v1/events", get(events_ws))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_auth,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -231,6 +238,42 @@ async fn delete_profile(
 
 async fn cliproxy_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(st.cliproxy.status().await)
+}
+
+async fn cliproxy_autoconfig(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.cliproxy_autoconfig().await {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn cliproxy_connect(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<CliProxyConnectRequest>,
+) -> impl IntoResponse {
+    match st.cliproxy_connect(req).await {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn cliproxy_login_session(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<CliProxyLoginRequest>,
+) -> impl IntoResponse {
+    match st.launch_cliproxy_helper_session(&req.provider).await {
+        Ok(session) => (StatusCode::CREATED, Json(serde_json::json!(session))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn cliproxy_start(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {

@@ -9,6 +9,7 @@ pub struct TmuxSessionInfo {
     pub name: String,
     pub dead: bool,
     pub exit_status: Option<i32>,
+    #[allow(dead_code)]
     pub activity_epoch: i64,
 }
 
@@ -153,6 +154,7 @@ impl TmuxManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn kill_server(&self) -> Result<()> {
         let _ = self.cmd().arg("kill-server").output().await?;
         Ok(())
