@@ -1,0 +1,465 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use clanman_protocol::{
+    CliProxyLoginRequest, CreateOrchestrationRequest, CreateSessionRequest, OrchestrationDetail,
+    ProviderProfile, PtyControlMessage, SendAgentMessageRequest, SendKeysRequest,
+    SpawnAgentRequest,
+};
+use futures_util::{SinkExt, StreamExt};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde::Deserialize;
+use std::io::{Read, Write};
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+use crate::cliproxy::CliProxyManager;
+use crate::git;
+use crate::state::DaemonState;
+
+pub fn build_router(state: Arc<DaemonState>) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/harnesses", get(list_harnesses))
+        .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/v1/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
+        .route("/api/v1/sessions/{id}/keys", post(send_keys))
+        .route("/api/v1/sessions/{id}/capture", get(capture_pane))
+        .route("/api/v1/sessions/{id}/diff", get(session_diff))
+        .route("/api/v1/sessions/{id}/pty", get(session_pty_ws))
+        .route("/api/v1/profiles", get(list_profiles).post(upsert_profile))
+        .route("/api/v1/profiles/{id}", delete(delete_profile))
+        .route("/api/v1/cliproxy/status", get(cliproxy_status))
+        .route("/api/v1/cliproxy/start", post(cliproxy_start))
+        .route("/api/v1/cliproxy/stop", post(cliproxy_stop))
+        .route("/api/v1/cliproxy/login-cmd", post(cliproxy_login_cmd))
+        .route("/api/v1/remote/status", get(remote_status))
+        .route("/api/v1/remote/pair", post(create_pairing))
+        .route(
+            "/api/v1/orchestrations",
+            get(list_orchestrations).post(create_orchestration),
+        )
+        .route("/api/v1/orchestrations/{id}", get(get_orchestration))
+        .route(
+            "/api/v1/orchestrations/{id}/spawn",
+            post(spawn_orchestration_agent),
+        )
+        .route(
+            "/api/v1/orchestrations/{id}/messages",
+            post(send_agent_message),
+        )
+        .route("/api/v1/events", get(events_ws))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true, "service": "clanmand" }))
+}
+
+async fn list_harnesses(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.harnesses.list())
+}
+
+async fn list_sessions(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.store.list_sessions() {
+        Ok(sessions) => (StatusCode::OK, Json(serde_json::json!(sessions))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn create_session(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<CreateSessionRequest>,
+) -> impl IntoResponse {
+    match st.create_session_internal(req, None, None).await {
+        Ok(session) => (StatusCode::CREATED, Json(serde_json::json!(session))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_session(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    match st.store.get_session(id) {
+        Ok(Some(s)) => (StatusCode::OK, Json(serde_json::json!(s))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteSessionQuery {
+    #[serde(default)]
+    remove_worktree: bool,
+}
+
+async fn delete_session(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<DeleteSessionQuery>,
+) -> impl IntoResponse {
+    match st.kill_session(id, q.remove_worktree).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn send_keys(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SendKeysRequest>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    match st
+        .tmux
+        .send_keys(&session.tmux_session, &req.keys, req.enter)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn capture_pane(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    match st.tmux.capture_pane(&session.tmux_session, 200).await {
+        Ok(content) => (StatusCode::OK, Json(serde_json::json!({ "content": content }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn session_diff(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let dir = session
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&session.workspace_path);
+    let diff = git::diff_summary(dir).await;
+    (StatusCode::OK, Json(serde_json::json!(diff)))
+}
+
+async fn list_profiles(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.store.list_profiles() {
+        Ok(p) => (StatusCode::OK, Json(serde_json::json!(p))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn upsert_profile(
+    State(st): State<Arc<DaemonState>>,
+    Json(profile): Json<ProviderProfile>,
+) -> impl IntoResponse {
+    match st.store.upsert_profile(&profile) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!(profile))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn delete_profile(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.store.delete_profile(&id) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn cliproxy_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.cliproxy.status().await)
+}
+
+async fn cliproxy_start(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.cliproxy.start_managed().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "started": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn cliproxy_stop(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.cliproxy.stop_managed().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "stopped": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn cliproxy_login_cmd(Json(req): Json<CliProxyLoginRequest>) -> impl IntoResponse {
+    match CliProxyManager::login_command(&req.provider) {
+        Ok(cmd) => (StatusCode::OK, Json(serde_json::json!({ "command": cmd }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn remote_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.remote.status().await)
+}
+
+async fn create_pairing(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.remote.create_pairing().await)
+}
+
+// ---- Orchestration Mode ----
+
+async fn list_orchestrations(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    match st.store.list_orchestrations() {
+        Ok(list) => (StatusCode::OK, Json(serde_json::json!(list))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn create_orchestration(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<CreateOrchestrationRequest>,
+) -> impl IntoResponse {
+    match st.create_orchestration(req).await {
+        Ok(detail) => (StatusCode::CREATED, Json(serde_json::json!(detail))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_orchestration(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(orchestration) = st.store.get_orchestration(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "orchestration not found" })),
+        );
+    };
+    let nodes = st.store.list_orchestration_nodes(id).unwrap_or_default();
+    let recent_messages = st.store.list_agent_messages(id, 50).unwrap_or_default();
+    let detail = OrchestrationDetail {
+        orchestration,
+        nodes,
+        recent_messages,
+    };
+    (StatusCode::OK, Json(serde_json::json!(detail)))
+}
+
+async fn spawn_orchestration_agent(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SpawnAgentRequest>,
+) -> impl IntoResponse {
+    match st.spawn_orchestration_agent(id, req).await {
+        Ok((node, session)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "node": node, "session": session })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn send_agent_message(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SendAgentMessageRequest>,
+) -> impl IntoResponse {
+    match st.send_agent_message(id, req).await {
+        Ok(msg) => (StatusCode::CREATED, Json(serde_json::json!(msg))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+// ---- WebSockets ----
+
+async fn events_ws(
+    State(st): State<Arc<DaemonState>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_events_ws(st, socket))
+}
+
+async fn handle_events_ws(st: Arc<DaemonState>, mut socket: WebSocket) {
+    let mut rx = st.events_tx.subscribe();
+    while let Ok(event) = rx.recv().await {
+        if let Ok(text) = serde_json::to_string(&event) {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn session_pty_ws(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let session = st.store.get_session(id).ok().flatten();
+    let socket_name = st.tmux.socket_name().to_string();
+    ws.on_upgrade(move |socket| async move {
+        if let Some(s) = session {
+            handle_pty_ws(socket, socket_name, s.tmux_session).await;
+        }
+    })
+}
+
+async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: String) {
+    let pty_system = native_pty_system();
+    let Ok(pair) = pty_system.openpty(PtySize {
+        rows: 32,
+        cols: 120,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) else {
+        return;
+    };
+
+    let mut cmd = CommandBuilder::new("tmux");
+    cmd.args(["-L", &tmux_socket, "attach-session", "-t", &tmux_session]);
+    cmd.env("TERM", "xterm-256color");
+
+    let Ok(mut child) = pair.slave.spawn_command(cmd) else {
+        return;
+    };
+    drop(pair.slave);
+
+    let Ok(mut reader) = pair.master.try_clone_reader() else {
+        return;
+    };
+    let Ok(mut writer) = pair.master.take_writer() else {
+        return;
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    // Blocking PTY reader thread -> channel
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let send_task = tokio::spawn(async move {
+        while let Some(chunk) = out_rx.recv().await {
+            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let master = pair.master;
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(bytes) => {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            Message::Text(txt) => {
+                if let Ok(ctrl) = serde_json::from_str::<PtyControlMessage>(&txt) {
+                    if let PtyControlMessage::Resize { cols, rows } = ctrl {
+                        let _ = master.resize(PtySize {
+                            rows,
+                            cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        });
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+    let _ = child.kill();
+}

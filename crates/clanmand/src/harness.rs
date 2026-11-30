@@ -1,0 +1,241 @@
+use clanman_protocol::{
+    AgentRole, HarnessInfo, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomHarnessConfig {
+    name: String,
+    display_name: Option<String>,
+    binary: String,
+    #[serde(default)]
+    default_args: Vec<String>,
+    #[serde(default)]
+    extra_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct HarnessesFile {
+    #[serde(default)]
+    harnesses: Vec<CustomHarnessConfig>,
+}
+
+pub struct HarnessRegistry {
+    custom: Vec<CustomHarnessConfig>,
+}
+
+impl HarnessRegistry {
+    pub fn load() -> Self {
+        let mut custom = Vec::new();
+        if let Some(cfg_dir) = dirs::config_dir() {
+            let path = cfg_dir.join("clanman").join("harnesses.toml");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = toml::from_str::<HarnessesFile>(&raw) {
+                    custom = parsed.harnesses;
+                }
+            }
+        }
+        Self { custom }
+    }
+
+    pub fn list(&self) -> Vec<HarnessInfo> {
+        let mut infos = vec![
+            self.builtin_info(HarnessKind::Claude, "claude"),
+            self.builtin_info(HarnessKind::Codex, "codex"),
+            self.builtin_info(HarnessKind::Agy, "agy"),
+        ];
+
+        for c in &self.custom {
+            let resolved = resolve_binary(&c.binary);
+            infos.push(HarnessInfo {
+                kind: HarnessKind::Custom(c.name.clone()),
+                display_name: c.display_name.clone().unwrap_or_else(|| c.name.clone()),
+                binary: c.binary.clone(),
+                available: resolved.is_some(),
+                resolved_path: resolved.map(|p| p.display().to_string()),
+                default_args: c.default_args.clone(),
+                extra_env: c.extra_env.clone(),
+            });
+        }
+        infos
+    }
+
+    fn builtin_info(&self, kind: HarnessKind, binary: &str) -> HarnessInfo {
+        let resolved = resolve_binary(binary);
+        HarnessInfo {
+            display_name: kind.display_name().to_string(),
+            kind,
+            binary: binary.to_string(),
+            available: resolved.is_some(),
+            resolved_path: resolved.map(|p| p.display().to_string()),
+            default_args: Vec::new(),
+            extra_env: BTreeMap::new(),
+        }
+    }
+
+    /// Build the shell command and environment map for launching a harness inside tmux.
+    pub fn build_launch(
+        &self,
+        harness: &HarnessKind,
+        profile: Option<&ProviderProfile>,
+        model_override: Option<&str>,
+        orchestration_ctx: Option<OrchestrationLaunchCtx>,
+    ) -> (String, BTreeMap<String, String>) {
+        let mut env = BTreeMap::new();
+        env.insert("TERM".into(), "xterm-256color".into());
+        env.insert("CLANMAN_HARNESS".into(), harness.as_str().into());
+
+        // Resolve binary + default args
+        let (binary, mut args) = match harness {
+            HarnessKind::Claude => (
+                resolve_binary("claude")
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "claude".into()),
+                Vec::new(),
+            ),
+            HarnessKind::Codex => (
+                resolve_binary("codex")
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "codex".into()),
+                Vec::new(),
+            ),
+            HarnessKind::Agy => (
+                resolve_binary("agy")
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "agy".into()),
+                Vec::new(),
+            ),
+            HarnessKind::Custom(name) => {
+                if let Some(c) = self.custom.iter().find(|c| &c.name == name) {
+                    for (k, v) in &c.extra_env {
+                        env.insert(k.clone(), v.clone());
+                    }
+                    (
+                        resolve_binary(&c.binary)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| c.binary.clone()),
+                        c.default_args.clone(),
+                    )
+                } else {
+                    (name.clone(), Vec::new())
+                }
+            }
+        };
+
+        // Inject subscription / CLIProxyAPI environment variables
+        let mut effective_model = model_override.map(ToString::to_string);
+        if let Some(p) = profile {
+            env.insert("CLANMAN_PROFILE_ID".into(), p.id.clone());
+            for (k, v) in &p.extra_env {
+                env.insert(k.clone(), v.clone());
+            }
+            match &p.backend {
+                ProviderBackend::Native => {}
+                ProviderBackend::CliProxy {
+                    base_url,
+                    api_key,
+                    default_model,
+                    protocol,
+                }
+                | ProviderBackend::CustomEndpoint {
+                    base_url,
+                    api_key,
+                    default_model,
+                    protocol,
+                } => {
+                    if effective_model.is_none() {
+                        effective_model = default_model.clone();
+                    }
+                    let trimmed = base_url.trim_end_matches('/');
+                    match (protocol, harness) {
+                        (ProxyProtocol::Anthropic, _)
+                        | (ProxyProtocol::Auto, HarnessKind::Claude) => {
+                            env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
+                            env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
+                            env.insert("ANTHROPIC_API_KEY".into(), api_key.clone());
+                        }
+                        (ProxyProtocol::OpenAi, _)
+                        | (ProxyProtocol::Auto, HarnessKind::Codex) => {
+                            env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
+                            env.insert("OPENAI_API_KEY".into(), api_key.clone());
+                        }
+                        (ProxyProtocol::Auto, _) => {
+                            env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
+                            env.insert("ANTHROPIC_API_KEY".into(), api_key.clone());
+                            env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
+                            env.insert("OPENAI_API_KEY".into(), api_key.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(model) = effective_model {
+            match harness {
+                HarnessKind::Claude | HarnessKind::Codex => {
+                    args.push("--model".into());
+                    args.push(model);
+                }
+                _ => {
+                    env.insert("CLANMAN_MODEL".into(), model);
+                }
+            }
+        }
+
+        if let Some(ctx) = orchestration_ctx {
+            env.insert("CLANMAN_ORCH_ID".into(), ctx.orchestration_id.to_string());
+            env.insert("CLANMAN_SESSION_ID".into(), ctx.session_id.to_string());
+            env.insert("CLANMAN_ROLE".into(), ctx.role.as_str().into());
+            env.insert("CLANMAN_API_URL".into(), ctx.api_url);
+            if let Some(parent) = ctx.parent_session_id {
+                env.insert("CLANMAN_PARENT_ID".into(), parent.to_string());
+            }
+        }
+
+        let mut parts = vec![shell_escape(&binary)];
+        for a in args {
+            parts.push(shell_escape(&a));
+        }
+        (parts.join(" "), env)
+    }
+}
+
+pub struct OrchestrationLaunchCtx {
+    pub orchestration_id: Uuid,
+    pub session_id: Uuid,
+    pub parent_session_id: Option<Uuid>,
+    pub role: AgentRole,
+    pub api_url: String,
+}
+
+pub fn resolve_binary(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin", ".cargo/bin", ".npm-global/bin"] {
+            let candidate = home.join(rel).join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn shell_escape(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '='))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}

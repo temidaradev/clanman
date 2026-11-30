@@ -1,0 +1,474 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use clanman_protocol::{
+    AgentMessage, AgentRole, HarnessKind, Orchestration, OrchestrationNode, OrchestrationStatus,
+    ProviderBackend, ProviderProfile, ProxyProtocol, Session, SessionStatus,
+    DEFAULT_CLIPROXY_PORT,
+};
+use rusqlite::{params, Connection};
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).context("failed to open sqlite db")?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.migrate()?;
+        store.seed_default_profiles()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.migrate()?;
+        store.seed_default_profiles()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                tmux_session TEXT NOT NULL UNIQUE,
+                workspace_path TEXT NOT NULL,
+                worktree_path TEXT,
+                branch TEXT,
+                harness TEXT NOT NULL,
+                profile_id TEXT,
+                model_override TEXT,
+                status_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_activity_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                backend_json TEXT NOT NULL,
+                extra_env_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS orchestrations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                god_session_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS orchestration_nodes (
+                session_id TEXT PRIMARY KEY,
+                orchestration_id TEXT NOT NULL,
+                parent_session_id TEXT,
+                role TEXT NOT NULL,
+                title TEXT NOT NULL,
+                task_prompt TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_messages (
+                id TEXT PRIMARY KEY,
+                orchestration_id TEXT NOT NULL,
+                from_session_id TEXT,
+                to_session_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn seed_default_profiles(&self) -> Result<()> {
+        if !self.list_profiles()?.is_empty() {
+            return Ok(());
+        }
+        self.upsert_profile(&ProviderProfile {
+            id: "native".into(),
+            name: "Native Subscription".into(),
+            description: Some("Use each harness's own native login/subscription directly.".into()),
+            backend: ProviderBackend::Native,
+            extra_env: Default::default(),
+        })?;
+        self.upsert_profile(&ProviderProfile {
+            id: "cliproxy-default".into(),
+            name: "CLIProxyAPI (Local :8317)".into(),
+            description: Some(
+                "Route requests through local CLIProxyAPI pool on http://127.0.0.1:8317.".into(),
+            ),
+            backend: ProviderBackend::CliProxy {
+                base_url: format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}"),
+                api_key: "clanman-local-key".into(),
+                default_model: None,
+                protocol: ProxyProtocol::Auto,
+            },
+            extra_env: Default::default(),
+        })?;
+        Ok(())
+    }
+
+    pub fn get_or_create_host_id(&self) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row("SELECT value FROM kv WHERE key = 'host_id'", [], |r| r.get(0))
+            .ok();
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO kv (key, value) VALUES ('host_id', ?1)",
+            params![id],
+        )?;
+        Ok(id)
+    }
+
+    // ---- Sessions ----
+
+    pub fn upsert_session(&self, s: &Session) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO sessions (
+                id, name, tmux_session, workspace_path, worktree_path, branch,
+                harness, profile_id, model_override, status_json, created_at, last_activity_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                worktree_path = excluded.worktree_path,
+                branch = excluded.branch,
+                profile_id = excluded.profile_id,
+                model_override = excluded.model_override,
+                status_json = excluded.status_json,
+                last_activity_at = excluded.last_activity_at
+            "#,
+            params![
+                s.id.to_string(),
+                s.name,
+                s.tmux_session,
+                s.workspace_path,
+                s.worktree_path,
+                s.branch,
+                serde_json::to_string(&s.harness)?,
+                s.profile_id,
+                s.model_override,
+                serde_json::to_string(&s.status)?,
+                s.created_at.to_rfc3339(),
+                s.last_activity_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<Session>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at
+             FROM sessions ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let harness_json: String = r.get(6)?;
+            let status_json: String = r.get(9)?;
+            let created_at: String = r.get(10)?;
+            let last_activity_at: String = r.get(11)?;
+            Ok(Session {
+                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                name: r.get(1)?,
+                tmux_session: r.get(2)?,
+                workspace_path: r.get(3)?,
+                worktree_path: r.get(4)?,
+                branch: r.get(5)?,
+                harness: serde_json::from_str(&harness_json).unwrap_or(HarnessKind::Claude),
+                profile_id: r.get(7)?,
+                model_override: r.get(8)?,
+                status: serde_json::from_str(&status_json).unwrap_or(SessionStatus::Idle),
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                last_activity_at: DateTime::parse_from_rfc3339(&last_activity_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_session(&self, id: Uuid) -> Result<Option<Session>> {
+        Ok(self.list_sessions()?.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn delete_session(&self, id: Uuid) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.to_string()])?;
+        conn.execute(
+            "DELETE FROM orchestration_nodes WHERE session_id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    // ---- Profiles ----
+
+    pub fn upsert_profile(&self, p: &ProviderProfile) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO profiles (id, name, description, backend_json, extra_env_json)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                backend_json = excluded.backend_json,
+                extra_env_json = excluded.extra_env_json
+            "#,
+            params![
+                p.id,
+                p.name,
+                p.description,
+                serde_json::to_string(&p.backend)?,
+                serde_json::to_string(&p.extra_env)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ProviderProfile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, backend_json, extra_env_json FROM profiles ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let backend_json: String = r.get(3)?;
+            let extra_env_json: String = r.get(4)?;
+            Ok(ProviderProfile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                backend: serde_json::from_str(&backend_json).unwrap_or(ProviderBackend::Native),
+                extra_env: serde_json::from_str(&extra_env_json).unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<Option<ProviderProfile>> {
+        Ok(self.list_profiles()?.into_iter().find(|p| p.id == id))
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Orchestrations ----
+
+    pub fn upsert_orchestration(&self, orch: &Orchestration) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO orchestrations (id, name, goal, workspace_path, status_json, god_session_id, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                goal = excluded.goal,
+                status_json = excluded.status_json,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                orch.id.to_string(),
+                orch.name,
+                orch.goal,
+                orch.workspace_path,
+                serde_json::to_string(&orch.status)?,
+                orch.god_session_id.to_string(),
+                orch.created_at.to_rfc3339(),
+                orch.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_orchestrations(&self) -> Result<Vec<Orchestration>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, goal, workspace_path, status_json, god_session_id, created_at, updated_at
+             FROM orchestrations ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let status_json: String = r.get(4)?;
+            let god_id: String = r.get(5)?;
+            let created_at: String = r.get(6)?;
+            let updated_at: String = r.get(7)?;
+            Ok(Orchestration {
+                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                name: r.get(1)?,
+                goal: r.get(2)?,
+                workspace_path: r.get(3)?,
+                status: serde_json::from_str(&status_json).unwrap_or(OrchestrationStatus::Active),
+                god_session_id: Uuid::parse_str(&god_id).unwrap_or_else(|_| Uuid::new_v4()),
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_orchestration(&self, id: Uuid) -> Result<Option<Orchestration>> {
+        Ok(self.list_orchestrations()?.into_iter().find(|o| o.id == id))
+    }
+
+    pub fn insert_orchestration_node(&self, node: &OrchestrationNode) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO orchestration_nodes (
+                session_id, orchestration_id, parent_session_id, role, title, task_prompt, depth, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                node.session_id.to_string(),
+                node.orchestration_id.to_string(),
+                node.parent_session_id.map(|u| u.to_string()),
+                serde_json::to_string(&node.role)?,
+                node.title,
+                node.task_prompt,
+                node.depth as i64,
+                node.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_orchestration_nodes(&self, orch_id: Uuid) -> Result<Vec<OrchestrationNode>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, orchestration_id, parent_session_id, role, title, task_prompt, depth, created_at
+             FROM orchestration_nodes WHERE orchestration_id = ?1 ORDER BY depth ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![orch_id.to_string()], |r| {
+            let sid: String = r.get(0)?;
+            let oid: String = r.get(1)?;
+            let pid: Option<String> = r.get(2)?;
+            let role_json: String = r.get(3)?;
+            let depth: i64 = r.get(6)?;
+            let created_at: String = r.get(7)?;
+            Ok(OrchestrationNode {
+                session_id: Uuid::parse_str(&sid).unwrap_or_else(|_| Uuid::new_v4()),
+                orchestration_id: Uuid::parse_str(&oid).unwrap_or_else(|_| Uuid::new_v4()),
+                parent_session_id: pid.and_then(|p| Uuid::parse_str(&p).ok()),
+                role: serde_json::from_str(&role_json).unwrap_or(AgentRole::Agent),
+                title: r.get(4)?,
+                task_prompt: r.get(5)?,
+                depth: depth.max(0) as u32,
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_agent_message(&self, msg: &AgentMessage) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO agent_messages (id, orchestration_id, from_session_id, to_session_id, content, delivered, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                msg.id.to_string(),
+                msg.orchestration_id.to_string(),
+                msg.from_session_id.map(|u| u.to_string()),
+                msg.to_session_id.to_string(),
+                msg.content,
+                if msg.delivered { 1 } else { 0 },
+                msg.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_messages(&self, orch_id: Uuid, limit: usize) -> Result<Vec<AgentMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, orchestration_id, from_session_id, to_session_id, content, delivered, created_at
+             FROM agent_messages WHERE orchestration_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![orch_id.to_string(), limit as i64], |r| {
+            let id: String = r.get(0)?;
+            let oid: String = r.get(1)?;
+            let from_id: Option<String> = r.get(2)?;
+            let to_id: String = r.get(3)?;
+            let delivered: i64 = r.get(5)?;
+            let created_at: String = r.get(6)?;
+            Ok(AgentMessage {
+                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                orchestration_id: Uuid::parse_str(&oid).unwrap_or_else(|_| Uuid::new_v4()),
+                from_session_id: from_id.and_then(|s| Uuid::parse_str(&s).ok()),
+                to_session_id: Uuid::parse_str(&to_id).unwrap_or_else(|_| Uuid::new_v4()),
+                content: r.get(4)?,
+                delivered: delivered != 0,
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+}

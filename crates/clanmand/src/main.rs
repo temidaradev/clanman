@@ -1,0 +1,63 @@
+mod cliproxy;
+mod git;
+mod harness;
+mod remote;
+mod server;
+mod state;
+mod store;
+mod tmux;
+
+use anyhow::Result;
+use clanman_protocol::DEFAULT_DAEMON_PORT;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+use tracing::{error, info};
+
+use crate::server::build_router;
+use crate::state::DaemonState;
+use crate::store::Store;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "clanmand=info,tower_http=info".into()),
+        )
+        .init();
+
+    let port: u16 = std::env::var("CLANMAN_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_DAEMON_PORT);
+
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman");
+    let db_path = data_dir.join("clanman.db");
+
+    let store = Store::open(&db_path)?;
+    let state = DaemonState::new(store, port)?;
+
+    // Background tmux & attention poller
+    let poller_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            if let Err(e) = poller_state.poll_sessions().await {
+                error!("session poll failed: {e}");
+            }
+        }
+    });
+
+    let app = build_router(state);
+    let bind_host = std::env::var("CLANMAN_BIND").unwrap_or_else(|_| "0.0.0.0".into());
+    let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
+    info!("clanmand listening on http://{addr} (db: {})", db_path.display());
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
