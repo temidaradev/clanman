@@ -1,6 +1,7 @@
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use clanman_protocol::TMUX_SOCKET_NAME;
@@ -9,6 +10,9 @@ use gpui_kit::*;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+
+const TERM_BG: u32 = 0x0b0d12;
+const TERM_FG: u32 = 0xe4e4e7;
 
 struct SimpleSize {
     cols: usize,
@@ -27,6 +31,20 @@ impl Dimensions for SimpleSize {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct SpanStyle {
+    fg: Rgba,
+    bg: Option<Rgba>,
+    bold: bool,
+    dim: bool,
+    is_cursor: bool,
+}
+
+struct TermSpan {
+    text: String,
+    style: SpanStyle,
+}
+
 /// Interactive GPU-rendered terminal view attached to a live `tmux -L clanman` session.
 pub struct TmuxTerminal {
     tmux_session: String,
@@ -40,8 +58,8 @@ pub struct TmuxTerminal {
 
 impl TmuxTerminal {
     pub fn attach(tmux_session: String, cx: &mut Context<Self>) -> anyhow::Result<Self> {
-        let cols: u16 = 110;
-        let rows: u16 = 34;
+        let cols: u16 = 112;
+        let rows: u16 = 38;
 
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -82,7 +100,7 @@ impl TmuxTerminal {
 
         std::thread::spawn(move || {
             let mut parser: Processor = Processor::new();
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -98,7 +116,6 @@ impl TmuxTerminal {
 
         cx.spawn(async move |this, cx| {
             while notify_rx.recv().await.is_some() {
-                // Drain burst updates to batch redraws smoothly
                 while notify_rx.try_recv().is_ok() {}
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
@@ -129,8 +146,25 @@ impl TmuxTerminal {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
+
+        // Cmd+V paste on macOS
+        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    self.write_bytes(text.as_bytes());
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if ks.modifiers.control {
             if let Some(ch) = ks.key.chars().next() {
                 let lower = ch.to_ascii_lowercase();
@@ -172,90 +206,192 @@ impl TmuxTerminal {
         }
     }
 
-    fn snapshot_lines(&self) -> (Vec<(String, Rgba)>, usize, usize) {
+    fn snapshot_rows(&self) -> Vec<Vec<TermSpan>> {
         let guard = self.term.lock().unwrap();
         let grid = guard.grid();
         let cursor = grid.cursor.point;
-        let mut lines = Vec::with_capacity(self.rows as usize);
+        let cursor_row = cursor.line.0;
+        let cursor_col = cursor.column.0;
 
+        let mut rows = Vec::with_capacity(self.rows as usize);
         for row in 0..(self.rows as i32) {
-            let mut text = String::with_capacity(self.cols as usize);
-            let mut row_color = rgb(0xd4d4d8);
+            let mut spans: Vec<TermSpan> = Vec::new();
             for col in 0..(self.cols as usize) {
                 let cell = &grid[Line(row)][Column(col)];
-                let c = cell.c;
-                text.push(if c == '\0' { ' ' } else { c });
-                if c != ' ' && c != '\0' {
-                    row_color = map_ansi_color(cell.fg);
+                let c = if cell.c == '\0' { ' ' } else { cell.c };
+                let is_cursor = row == cursor_row && col == cursor_col;
+                let inverse = cell.flags.contains(Flags::INVERSE);
+
+                let (fg, bg) = if is_cursor {
+                    (rgb(TERM_BG), Some(rgb(0x60a5fa)))
+                } else if inverse {
+                    (
+                        map_ansi_bg(cell.bg).unwrap_or(rgb(TERM_BG)),
+                        Some(map_ansi_fg(cell.fg)),
+                    )
+                } else {
+                    (map_ansi_fg(cell.fg), map_ansi_bg(cell.bg))
+                };
+
+                let style = SpanStyle {
+                    fg,
+                    bg,
+                    bold: cell.flags.contains(Flags::BOLD),
+                    dim: cell.flags.contains(Flags::DIM),
+                    is_cursor,
+                };
+
+                if let Some(last) = spans.last_mut() {
+                    if last.style == style {
+                        last.text.push(c);
+                        continue;
+                    }
+                }
+                let mut text = String::with_capacity(16);
+                text.push(c);
+                spans.push(TermSpan { text, style });
+            }
+
+            // Trim trailing empty default-background spans for fast rendering
+            while let Some(last) = spans.last() {
+                if last.style.bg.is_none()
+                    && !last.style.is_cursor
+                    && last.text.bytes().all(|b| b == b' ')
+                {
+                    spans.pop();
+                } else {
+                    break;
                 }
             }
-            let trimmed = text.trim_end().to_string();
-            lines.push((trimmed, row_color));
+            rows.push(spans);
         }
-
-        (lines, cursor.line.0.max(0) as usize, cursor.column.0)
+        rows
     }
 }
 
 impl Render for TmuxTerminal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lines, cursor_row, _cursor_col) = self.snapshot_lines();
+        let rows = self.snapshot_rows();
         let focus_handle = self.focus_handle.clone();
 
         div()
             .id("tmux-terminal")
             .track_focus(&focus_handle)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus_handle, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0b0d12))
-            .p_3()
+            .bg(rgb(TERM_BG))
+            .px_3()
+            .py_2()
             .font_family("Menlo")
             .text_xs()
             .overflow_hidden()
-            .children(lines.into_iter().enumerate().map(|(idx, (line, color))| {
-                let is_cursor_row = idx == cursor_row;
+            .children(rows.into_iter().map(|spans| {
                 div()
                     .h(px(17.0))
                     .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .whitespace_nowrap()
-                    .text_color(color)
-                    .when(is_cursor_row, |el| el.bg(rgb(0x161b26)))
-                    .child(if line.is_empty() {
-                        " ".to_string()
+                    .children(if spans.is_empty() {
+                        vec![div().child(" ").into_any_element()]
                     } else {
-                        line
+                        spans
+                            .into_iter()
+                            .map(|span| {
+                                div()
+                                    .text_color(span.style.fg)
+                                    .when_some(span.style.bg, |el, bg| el.bg(bg))
+                                    .when(span.style.bold, |el| el.font_weight(FontWeight::BOLD))
+                                    .when(span.style.dim, |el| el.opacity(0.65))
+                                    .child(span.text)
+                                    .into_any_element()
+                            })
+                            .collect()
                     })
             }))
     }
 }
 
-fn map_ansi_color(color: Color) -> Rgba {
+fn map_ansi_fg(color: Color) -> Rgba {
     match color {
         Color::Spec(c) => rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)),
-        Color::Named(named) => match named {
-            NamedColor::Black => rgb(0x52525b),
-            NamedColor::Red | NamedColor::BrightRed => rgb(0xf87171),
-            NamedColor::Green | NamedColor::BrightGreen => rgb(0x4ade80),
-            NamedColor::Yellow | NamedColor::BrightYellow => rgb(0xfacc15),
-            NamedColor::Blue | NamedColor::BrightBlue => rgb(0x60a5fa),
-            NamedColor::Magenta | NamedColor::BrightMagenta => rgb(0xc084fc),
-            NamedColor::Cyan | NamedColor::BrightCyan => rgb(0x22d3ee),
-            NamedColor::White | NamedColor::BrightWhite | NamedColor::Foreground => rgb(0xe4e4e7),
-            _ => rgb(0xd4d4d8),
-        },
-        Color::Indexed(idx) => match idx {
-            1 | 9 => rgb(0xf87171),
-            2 | 10 => rgb(0x4ade80),
-            3 | 11 => rgb(0xfacc15),
-            4 | 12 => rgb(0x60a5fa),
-            5 | 13 => rgb(0xc084fc),
-            6 | 14 => rgb(0x22d3ee),
-            _ => rgb(0xe4e4e7),
-        },
+        Color::Named(named) => map_named(named, true),
+        Color::Indexed(idx) => map_indexed(idx),
+    }
+}
+
+fn map_ansi_bg(color: Color) -> Option<Rgba> {
+    match color {
+        Color::Named(NamedColor::Background) => None,
+        Color::Spec(c) => Some(rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))),
+        Color::Named(named) => Some(map_named(named, false)),
+        Color::Indexed(idx) => Some(map_indexed(idx)),
+    }
+}
+
+fn map_named(named: NamedColor, is_fg: bool) -> Rgba {
+    match named {
+        NamedColor::Black => rgb(0x18181b),
+        NamedColor::Red => rgb(0xef4444),
+        NamedColor::Green => rgb(0x22c55e),
+        NamedColor::Yellow => rgb(0xeab308),
+        NamedColor::Blue => rgb(0x3b82f6),
+        NamedColor::Magenta => rgb(0xa855f7),
+        NamedColor::Cyan => rgb(0x06b6d4),
+        NamedColor::White => rgb(0xe4e4e7),
+        NamedColor::BrightBlack => rgb(0x71717a),
+        NamedColor::BrightRed => rgb(0xf87171),
+        NamedColor::BrightGreen => rgb(0x4ade80),
+        NamedColor::BrightYellow => rgb(0xfacc15),
+        NamedColor::BrightBlue => rgb(0x60a5fa),
+        NamedColor::BrightMagenta => rgb(0xc084fc),
+        NamedColor::BrightCyan => rgb(0x22d3ee),
+        NamedColor::BrightWhite => rgb(0xffffff),
+        NamedColor::Foreground | NamedColor::BrightForeground => rgb(TERM_FG),
+        NamedColor::DimForeground => rgb(0xa1a1aa),
+        NamedColor::Background => rgb(if is_fg { TERM_FG } else { TERM_BG }),
+        _ => rgb(TERM_FG),
+    }
+}
+
+fn map_indexed(idx: u8) -> Rgba {
+    match idx {
+        0 => rgb(0x18181b),
+        1 => rgb(0xef4444),
+        2 => rgb(0x22c55e),
+        3 => rgb(0xeab308),
+        4 => rgb(0x3b82f6),
+        5 => rgb(0xa855f7),
+        6 => rgb(0x06b6d4),
+        7 => rgb(0xe4e4e7),
+        8 => rgb(0x71717a),
+        9 => rgb(0xf87171),
+        10 => rgb(0x4ade80),
+        11 => rgb(0xfacc15),
+        12 => rgb(0x60a5fa),
+        13 => rgb(0xc084fc),
+        14 => rgb(0x22d3ee),
+        15 => rgb(0xffffff),
+        16..=231 => {
+            let n = idx - 16;
+            let r = (n / 36) % 6;
+            let g = (n / 6) % 6;
+            let b = n % 6;
+            let scale = |v: u8| if v == 0 { 0u32 } else { 55 + v as u32 * 40 };
+            rgb((scale(r) << 16) | (scale(g) << 8) | scale(b))
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) as u32 * 10;
+            rgb((v << 16) | (v << 8) | v)
+        }
     }
 }

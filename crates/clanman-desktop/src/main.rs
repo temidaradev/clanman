@@ -1,5 +1,7 @@
 mod app;
 mod terminal;
+mod text_input;
+mod views;
 
 use app::ClanmanApp;
 use gpui_kit::*;
@@ -22,7 +24,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1380.0), px(860.0)),
+                    size(px(1440.0), px(900.0)),
                     cx,
                 ))),
                 ..WindowOptions::default()

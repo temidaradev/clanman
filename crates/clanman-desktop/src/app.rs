@@ -1,8 +1,9 @@
 use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
-    CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, HarnessInfo,
-    HarnessKind, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
-    RemoteStatus, Session, SessionStatus, DEFAULT_DAEMON_PORT, TMUX_SOCKET_NAME,
+    AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
+    CreateSessionRequest, GitDiffSummary, HarnessInfo, HarnessKind, Orchestration,
+    OrchestrationDetail, PairingPayload, ProviderProfile, RemoteStatus, Session,
+    SpawnAgentRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -11,9 +12,10 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::terminal::TmuxTerminal;
+use crate::text_input::TextInput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
+pub enum ActiveTab {
     Sessions,
     Orchestration,
     CliProxy,
@@ -21,42 +23,107 @@ enum ActiveTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InspectorTab {
+pub enum InspectorTab {
     Diffs,
-    Details,
+    Harnesses,
 }
 
 pub struct ClanmanApp {
-    rt: Arc<tokio::runtime::Runtime>,
-    client: ClanmanClient,
-    daemon_online: bool,
-    active_tab: ActiveTab,
-    inspector_tab: InspectorTab,
-    sessions: Vec<Session>,
-    selected_session_id: Option<Uuid>,
-    active_terminal: Option<Entity<TmuxTerminal>>,
-    active_diff: Option<GitDiffSummary>,
-    harnesses: Vec<HarnessInfo>,
-    profiles: Vec<ProviderProfile>,
-    selected_profile_id: String,
-    use_worktree: bool,
-    cliproxy: Option<CliProxyStatus>,
-    remote: Option<RemoteStatus>,
-    pairing: Option<PairingPayload>,
-    orchestrations: Vec<Orchestration>,
-    selected_orch: Option<OrchestrationDetail>,
-    status_banner: Option<String>,
+    pub rt: Arc<tokio::runtime::Runtime>,
+    pub base_url: String,
+    pub client: ClanmanClient,
+    pub daemon_online: bool,
+    pub active_tab: ActiveTab,
+    pub inspector_tab: InspectorTab,
+
+    // Live daemon state
+    pub sessions: Vec<Session>,
+    pub selected_session_id: Option<Uuid>,
+    pub active_terminal: Option<Entity<TmuxTerminal>>,
+    pub active_diff: Option<GitDiffSummary>,
+    pub harnesses: Vec<HarnessInfo>,
+    pub profiles: Vec<ProviderProfile>,
+    pub cliproxy: Option<CliProxyStatus>,
+    pub remote: Option<RemoteStatus>,
+    pub pairing: Option<PairingPayload>,
+    pub orchestrations: Vec<Orchestration>,
+    pub selected_orch: Option<OrchestrationDetail>,
+    pub status_banner: Option<(String, bool)>,
+
+    // Interactive New Session form
+    pub show_new_session_panel: bool,
+    pub new_sess_harness: HarnessKind,
+    pub new_sess_profile_id: String,
+    pub new_sess_worktree: bool,
+    pub input_workspace: Entity<TextInput>,
+    pub input_session_name: Entity<TextInput>,
+    pub input_model_override: Entity<TextInput>,
+
+    // Interactive CLIProxyAPI Connect form
+    pub input_proxy_url: Entity<TextInput>,
+    pub input_proxy_key: Entity<TextInput>,
+
+    // Interactive Orchestration forms
+    pub orch_god_harness: HarnessKind,
+    pub input_orch_name: Entity<TextInput>,
+    pub input_orch_goal: Entity<TextInput>,
+    pub spawn_role: AgentRole,
+    pub spawn_harness: HarnessKind,
+    pub input_spawn_title: Entity<TextInput>,
+    pub input_spawn_task: Entity<TextInput>,
 }
 
 impl ClanmanApp {
-    pub fn new(rt: Arc<tokio::runtime::Runtime>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        rt: Arc<tokio::runtime::Runtime>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let base_url = std::env::var("CLANMAN_API_URL")
             .unwrap_or_else(|_| format!("http://127.0.0.1:{DEFAULT_DAEMON_PORT}"));
-        let client = ClanmanClient::new(base_url);
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| ".".into());
+
+        let input_workspace =
+            cx.new(|cx| TextInput::new("in-workspace", "/path/to/repo", cwd.clone(), cx));
+        let input_session_name =
+            cx.new(|cx| TextInput::new("in-sess-name", "optional session name", "", cx));
+        let input_model_override =
+            cx.new(|cx| TextInput::new("in-model", "optional model override (e.g. gpt-5-codex)", "", cx));
+
+        let input_proxy_url = cx.new(|cx| {
+            TextInput::new(
+                "in-proxy-url",
+                "http://127.0.0.1:8317",
+                format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}"),
+                cx,
+            )
+        });
+        let input_proxy_key = cx.new(|cx| {
+            TextInput::new("in-proxy-key", "CLIProxyAPI client API key (optional)", "", cx)
+                .masked(true)
+        });
+
+        let input_orch_name =
+            cx.new(|cx| TextInput::new("in-orch-name", "Mission name", "Feature Mission", cx));
+        let input_orch_goal = cx.new(|cx| {
+            TextInput::new(
+                "in-orch-goal",
+                "Describe the mission for the God Agent...",
+                "",
+                cx,
+            )
+        });
+        let input_spawn_title =
+            cx.new(|cx| TextInput::new("in-spawn-title", "Agent title (e.g. Backend API)", "", cx));
+        let input_spawn_task =
+            cx.new(|cx| TextInput::new("in-spawn-task", "Task prompt for child agent...", "", cx));
 
         let mut app = Self {
             rt,
-            client,
+            client: ClanmanClient::new(base_url.clone()),
+            base_url,
             daemon_online: false,
             active_tab: ActiveTab::Sessions,
             inspector_tab: InspectorTab::Diffs,
@@ -66,19 +133,33 @@ impl ClanmanApp {
             active_diff: None,
             harnesses: Vec::new(),
             profiles: Vec::new(),
-            selected_profile_id: "native".into(),
-            use_worktree: false,
             cliproxy: None,
             remote: None,
             pairing: None,
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
+            show_new_session_panel: false,
+            new_sess_harness: HarnessKind::Claude,
+            new_sess_profile_id: "native".into(),
+            new_sess_worktree: false,
+            input_workspace,
+            input_session_name,
+            input_model_override,
+            input_proxy_url,
+            input_proxy_key,
+            orch_god_harness: HarnessKind::Claude,
+            input_orch_name,
+            input_orch_goal,
+            spawn_role: AgentRole::Agent,
+            spawn_harness: HarnessKind::Codex,
+            input_spawn_title,
+            input_spawn_task,
         };
 
-        app.refresh_all(cx);
+        // Attempt auto-start of local `clanmand` if not already running, then refresh.
+        app.ensure_daemon_and_refresh(cx);
 
-        // Periodic background refresh
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(3))
@@ -92,9 +173,43 @@ impl ClanmanApp {
         app
     }
 
-    fn refresh_all(&mut self, cx: &mut Context<Self>) {
+    fn ensure_daemon_and_refresh(&mut self, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
-        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        cx.spawn(async move |this, cx| {
+            let started = rt
+                .spawn(async move {
+                    let probe = ClanmanClient::new(base_url.clone());
+                    if probe.health().await.unwrap_or(false) {
+                        return false;
+                    }
+                    try_spawn_local_daemon();
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    true
+                })
+                .await
+                .unwrap_or(false);
+
+            let _ = this.update(cx, |app, cx| {
+                // Reload client so freshly generated auth.token is picked up.
+                app.client = ClanmanClient::new(app.base_url.clone());
+                if started {
+                    app.set_banner("Auto-started local clanmand daemon.", false);
+                }
+                app.refresh_all(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_banner = Some((msg.into(), is_error));
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = ClanmanClient::new(self.base_url.clone());
+        self.client = client.clone();
         let selected_id = self.selected_session_id;
         let selected_orch_id = self.selected_orch.as_ref().map(|o| o.orchestration.id);
 
@@ -115,7 +230,9 @@ impl ClanmanApp {
                         Some(id) => client.session_diff(id).await.ok(),
                         None => None,
                     };
-                    let orch_detail = match selected_orch_id.or_else(|| orchestrations.first().map(|o| o.id)) {
+                    let orch_detail = match selected_orch_id
+                        .or_else(|| orchestrations.first().map(|o| o.id))
+                    {
                         Some(oid) => client.get_orchestration(oid).await.ok(),
                         None => None,
                     };
@@ -133,8 +250,17 @@ impl ClanmanApp {
                 })
                 .await;
 
-            if let Ok((online, sessions, harnesses, profiles, cliproxy, remote, orchestrations, diff, orch_detail)) =
-                snapshot
+            if let Ok((
+                online,
+                sessions,
+                harnesses,
+                profiles,
+                cliproxy,
+                remote,
+                orchestrations,
+                diff,
+                orch_detail,
+            )) = snapshot
             {
                 let _ = this.update(cx, |app, cx| {
                     app.daemon_online = online;
@@ -147,7 +273,6 @@ impl ClanmanApp {
                     app.active_diff = diff;
                     app.selected_orch = orch_detail;
 
-                    // Auto-select first session if none selected
                     if app.selected_session_id.is_none() {
                         if let Some(first) = app.sessions.first().cloned() {
                             app.select_session(&first, cx);
@@ -160,7 +285,7 @@ impl ClanmanApp {
         .detach();
     }
 
-    fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
+    pub fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
         self.selected_session_id = Some(session.id);
         let needs_reattach = self
             .active_terminal
@@ -170,61 +295,62 @@ impl ClanmanApp {
 
         if needs_reattach {
             let tmux_name = session.tmux_session.clone();
-            match cx.new(|cx| {
+            let term = cx.new(|cx| {
                 TmuxTerminal::attach(tmux_name, cx).expect("failed to attach tmux pty")
-            }) {
-                term => {
-                    self.active_terminal = Some(term);
-                }
-            }
+            });
+            self.active_terminal = Some(term);
         }
         self.active_tab = ActiveTab::Sessions;
         cx.notify();
     }
 
-    fn spawn_quick_session(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
-        let rt = self.rt.clone();
-        let client = self.client.clone();
-        let profile_id = Some(self.selected_profile_id.clone());
-        let use_worktree = self.use_worktree;
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".into());
+    pub fn launch_session_from_form(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.input_workspace.read(cx).value().trim().to_string();
+        let workspace_path = if workspace.is_empty() {
+            ".".into()
+        } else {
+            workspace
+        };
+        let name = {
+            let v = self.input_session_name.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        let model_override = {
+            let v = self.input_model_override.read(cx).value().trim().to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
 
-        self.status_banner = Some(format!("Starting {} session...", harness.display_name()));
+        let req = CreateSessionRequest {
+            name,
+            workspace_path,
+            harness: self.new_sess_harness.clone(),
+            profile_id: Some(self.new_sess_profile_id.clone()),
+            model_override,
+            use_worktree: self.new_sess_worktree,
+            worktree_branch: None,
+            initial_prompt: None,
+        };
+
+        self.show_new_session_panel = false;
+        self.set_banner(
+            format!("Launching {} session...", self.new_sess_harness.display_name()),
+            false,
+        );
         cx.notify();
 
+        let rt = self.rt.clone();
+        let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    client
-                        .create_session(&CreateSessionRequest {
-                            name: None,
-                            workspace_path: cwd,
-                            harness,
-                            profile_id,
-                            model_override: None,
-                            use_worktree,
-                            worktree_branch: None,
-                            initial_prompt: None,
-                        })
-                        .await
-                })
-                .await;
-
+            let res = rt.spawn(async move { client.create_session(&req).await }).await;
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(session)) => {
-                        app.status_banner = Some(format!("Started {}", session.name));
+                        app.set_banner(format!("Started {}", session.name), false);
                         app.select_session(&session, cx);
                         app.refresh_all(cx);
                     }
-                    Ok(Err(e)) => {
-                        app.status_banner = Some(format!("Failed: {e}"));
-                    }
-                    Err(e) => {
-                        app.status_banner = Some(format!("Task error: {e}"));
-                    }
+                    Ok(Err(e)) => app.set_banner(format!("Launch failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
                 }
                 cx.notify();
             });
@@ -232,51 +358,7 @@ impl ClanmanApp {
         .detach();
     }
 
-    fn spawn_quick_orchestration(&mut self, cx: &mut Context<Self>) {
-        let rt = self.rt.clone();
-        let client = self.client.clone();
-        let profile_id = Some(self.selected_profile_id.clone());
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".into());
-
-        self.status_banner = Some("Launching God Agent orchestration...".into());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    client
-                        .create_orchestration(&CreateOrchestrationRequest {
-                            name: "Clanman Mission".into(),
-                            goal: "Coordinate agents and subagents to complete the current repository task.".into(),
-                            workspace_path: cwd,
-                            god_harness: HarnessKind::Claude,
-                            god_profile_id: profile_id,
-                            god_model_override: None,
-                        })
-                        .await
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok(Ok(detail)) => {
-                        app.status_banner = Some(format!("Started orchestration: {}", detail.orchestration.name));
-                        app.selected_orch = Some(detail);
-                        app.active_tab = ActiveTab::Orchestration;
-                        app.refresh_all(cx);
-                    }
-                    Ok(Err(e)) => app.status_banner = Some(format!("Orchestration failed: {e}")),
-                    Err(e) => app.status_banner = Some(format!("Task error: {e}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn kill_session(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn kill_session(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -292,7 +374,7 @@ impl ClanmanApp {
         .detach();
     }
 
-    fn send_quick_keys(&mut self, keys: &'static str, enter: bool, cx: &mut Context<Self>) {
+    pub fn send_quick_keys(&mut self, keys: &'static str, enter: bool, cx: &mut Context<Self>) {
         let Some(id) = self.selected_session_id else {
             return;
         };
@@ -306,7 +388,234 @@ impl ClanmanApp {
         .detach();
     }
 
-    fn generate_pairing(&mut self, cx: &mut Context<Self>) {
+    // ---- CLIProxyAPI Actions ----
+
+    pub fn cliproxy_autoconfig(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner("Auto-detecting & connecting CLIProxyAPI...", false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { client.cliproxy_autoconfig().await }).await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(resp)) => {
+                        app.cliproxy = Some(resp.status.clone());
+                        app.new_sess_profile_id = resp.updated_profile_id;
+                        app.set_banner(resp.message, false);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("CLIProxy autoconfig failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cliproxy_connect_form(&mut self, cx: &mut Context<Self>) {
+        let base_url = self.input_proxy_url.read(cx).value().trim().to_string();
+        let api_key = {
+            let k = self.input_proxy_key.read(cx).value().trim().to_string();
+            if k.is_empty() { None } else { Some(k) }
+        };
+        let req = CliProxyConnectRequest {
+            base_url,
+            api_key,
+            management_key: None,
+            start_if_stopped: true,
+        };
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner("Connecting to CLIProxyAPI...", false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { client.cliproxy_connect(&req).await }).await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(resp)) => {
+                        app.cliproxy = Some(resp.status.clone());
+                        app.new_sess_profile_id = resp.updated_profile_id;
+                        app.set_banner(resp.message, false);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Connect failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cliproxy_toggle_process(&mut self, start: bool, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    if start {
+                        client.cliproxy_start().await
+                    } else {
+                        client.cliproxy_stop().await
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(())) => app.set_banner(
+                        if start { "Started CLIProxyAPI." } else { "Stopped CLIProxyAPI." },
+                        false,
+                    ),
+                    Ok(Err(e)) => app.set_banner(format!("CLIProxy error: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                app.refresh_all(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cliproxy_launch_oauth(&mut self, provider: &'static str, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner(format!("Opening interactive CLIProxy {provider} flow..."), false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.cliproxy_login_session(provider).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(session)) => {
+                        app.set_banner(
+                            format!("Opened '{}' — finish OAuth in the terminal/browser.", session.name),
+                            false,
+                        );
+                        app.select_session(&session, cx);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("OAuth launch failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Orchestration Actions ----
+
+    pub fn create_orchestration_from_form(&mut self, cx: &mut Context<Self>) {
+        let name = {
+            let v = self.input_orch_name.read(cx).value().trim().to_string();
+            if v.is_empty() { "Clanman Mission".into() } else { v }
+        };
+        let goal = {
+            let v = self.input_orch_goal.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                "Coordinate agents and subagents to complete the repository task.".into()
+            } else {
+                v
+            }
+        };
+        let workspace_path = {
+            let v = self.input_workspace.read(cx).value().trim().to_string();
+            if v.is_empty() { ".".into() } else { v }
+        };
+
+        let req = CreateOrchestrationRequest {
+            name,
+            goal,
+            workspace_path,
+            god_harness: self.orch_god_harness.clone(),
+            god_profile_id: Some(self.new_sess_profile_id.clone()),
+            god_model_override: None,
+        };
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner("Launching God Agent orchestration...", false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.create_orchestration(&req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(detail)) => {
+                        app.set_banner(
+                            format!("Started orchestration '{}'", detail.orchestration.name),
+                            false,
+                        );
+                        app.selected_orch = Some(detail);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Orchestration failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn spawn_child_agent_from_form(&mut self, cx: &mut Context<Self>) {
+        let Some(orch) = self.selected_orch.as_ref().map(|d| d.orchestration.clone()) else {
+            return;
+        };
+        let title = {
+            let v = self.input_spawn_title.read(cx).value().trim().to_string();
+            if v.is_empty() { "Worker Agent".into() } else { v }
+        };
+        let task_prompt = {
+            let v = self.input_spawn_task.read(cx).value().trim().to_string();
+            if v.is_empty() { "Assist the God Agent with the current mission.".into() } else { v }
+        };
+
+        let req = SpawnAgentRequest {
+            parent_session_id: Some(orch.god_session_id),
+            role: self.spawn_role,
+            title,
+            task_prompt,
+            harness: self.spawn_harness.clone(),
+            profile_id: Some(self.new_sess_profile_id.clone()),
+            model_override: None,
+            use_worktree: true,
+        };
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        let orch_id = orch.id;
+        self.set_banner("Spawning child agent...", false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.spawn_orchestration_agent(orch_id, &req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok((node, _session))) => {
+                        app.set_banner(format!("Spawned [{}] {}", node.role.as_str().to_uppercase(), node.title), false);
+                        app.input_spawn_title.update(cx, |i, cx| i.set_value("", cx));
+                        app.input_spawn_task.update(cx, |i, cx| i.set_value("", cx));
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Spawn failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn generate_pairing(&mut self, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -320,764 +629,6 @@ impl ClanmanApp {
         })
         .detach();
     }
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dot_color = if self.daemon_online {
-            rgb(0x22c55e)
-        } else {
-            rgb(0xef4444)
-        };
-        let profile_label = self.selected_profile_id.clone();
-
-        div()
-            .h(px(48.0))
-            .w_full()
-            .bg(rgb(0x11131a))
-            .border_b_1()
-            .border_color(rgb(0x232736))
-            .px_4()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size(px(8.0)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child("CLANMAN"),
-                            ),
-                    )
-                    .child(self.tab_button("Sessions", ActiveTab::Sessions, cx))
-                    .child(self.tab_button("Orchestration", ActiveTab::Orchestration, cx))
-                    .child(self.tab_button("CLIProxyAPI", ActiveTab::CliProxy, cx))
-                    .child(self.tab_button("Remote & Mobile", ActiveTab::Remote, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("profile-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x1d2230))
-                            .text_xs()
-                            .text_color(rgb(0x93c5fd))
-                            .cursor_pointer()
-                            .child(format!("Profile: {profile_label}"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_profile_id = if this.selected_profile_id == "native" {
-                                    "cliproxy-default".into()
-                                } else {
-                                    "native".into()
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("worktree-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if self.use_worktree {
-                                rgb(0x1e3a5f)
-                            } else {
-                                rgb(0x1d2230)
-                            })
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .cursor_pointer()
-                            .child(if self.use_worktree {
-                                "Worktree: ON"
-                            } else {
-                                "Worktree: OFF"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.use_worktree = !this.use_worktree;
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.launch_button("+ Claude", HarnessKind::Claude, rgb(0xd97706), cx))
-                    .child(self.launch_button("+ Codex", HarnessKind::Codex, rgb(0x10b981), cx))
-                    .child(self.launch_button("+ Agy", HarnessKind::Agy, rgb(0x6366f1), cx)),
-            )
-    }
-
-    fn tab_button(&self, label: &'static str, tab: ActiveTab, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.active_tab == tab;
-        div()
-            .id(SharedString::from(format!("tab-{label}")))
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-            .bg(if active { rgb(0x252b3d) } else { rgb(0x11131a) })
-            .text_color(if active { rgb(0xffffff) } else { rgb(0x9ca3af) })
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_tab = tab;
-                cx.notify();
-            }))
-    }
-
-    fn launch_button(
-        &self,
-        label: &'static str,
-        harness: HarnessKind,
-        accent: Rgba,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!("launch-{label}")))
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(accent)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0x0b0d12))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.spawn_quick_session(harness.clone(), cx);
-            }))
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_id = self.selected_session_id;
-        div()
-            .w(px(270.0))
-            .h_full()
-            .bg(rgb(0x0f1118))
-            .border_r_1()
-            .border_color(rgb(0x232736))
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x9ca3af))
-                            .child(format!("TMUX SESSIONS ({})", self.sessions.len())),
-                    )
-                    .child(
-                        div()
-                            .id("new-god-orch")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x4c1d95))
-                            .text_xs()
-                            .text_color(rgb(0xe9d5ff))
-                            .cursor_pointer()
-                            .child("+ God Orch")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.spawn_quick_orchestration(cx);
-                            })),
-                    ),
-            )
-            .children(self.sessions.iter().cloned().map(|session| {
-                let is_selected = selected_id == Some(session.id);
-                let status_dot = match session.status {
-                    SessionStatus::Running => rgb(0x22c55e),
-                    SessionStatus::NeedsAttention { .. } => rgb(0xf59e0b),
-                    SessionStatus::Exited { .. } => rgb(0x6b7280),
-                    _ => rgb(0x3b82f6),
-                };
-                let sid = session.id;
-                let s_click = session.clone();
-
-                div()
-                    .id(SharedString::from(format!("sess-{}", session.id)))
-                    .p_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if is_selected { rgb(0x1f2537) } else { rgb(0x141722) })
-                    .border_1()
-                    .border_color(if is_selected { rgb(0x3b82f6) } else { rgb(0x202434) })
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_session(&s_click, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().size(px(7.0)).rounded_full().bg(status_dot))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
-                                            .child(session.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("kill-{sid}")))
-                                    .px_1()
-                                    .text_xs()
-                                    .text_color(rgb(0x9ca3af))
-                                    .child("x")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.kill_session(sid, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .child(session.harness.as_str().to_uppercase())
-                            .child("•")
-                            .child(session.profile_id.clone().unwrap_or_else(|| "native".into()))
-                            .when_some(session.branch.clone(), |el, br| el.child(format!("• {br}"))),
-                    )
-            }))
-    }
-
-    fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.active_tab {
-            ActiveTab::Sessions => self.render_terminal_workspace(cx).into_any_element(),
-            ActiveTab::Orchestration => self.render_orchestration_view(cx).into_any_element(),
-            ActiveTab::CliProxy => self.render_cliproxy_view().into_any_element(),
-            ActiveTab::Remote => self.render_remote_view(cx).into_any_element(),
-        }
-    }
-
-    fn render_terminal_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self
-            .selected_session_id
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id));
-
-        div()
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0b0d12))
-            .when_some(selected, |el, s| {
-                el.child(
-                    div()
-                        .h(px(36.0))
-                        .w_full()
-                        .px_3()
-                        .bg(rgb(0x131620))
-                        .border_b_1()
-                        .border_color(rgb(0x232736))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xd4d4d8))
-                                .child(format!(
-                                    "tmux -L {} attach -t {}  |  {}",
-                                    TMUX_SOCKET_NAME,
-                                    s.tmux_session,
-                                    s.worktree_path.as_deref().unwrap_or(&s.workspace_path)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("btn-approve")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x14532d))
-                                        .text_xs()
-                                        .text_color(rgb(0x86efac))
-                                        .cursor_pointer()
-                                        .child("Approve (y)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.send_quick_keys("y", true, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-deny")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x7f1d1d))
-                                        .text_xs()
-                                        .text_color(rgb(0xfca5a5))
-                                        .cursor_pointer()
-                                        .child("Deny (n)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.send_quick_keys("n", true, cx);
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .child(if let Some(term) = &self.active_terminal {
-                div().flex_1().w_full().child(term.clone()).into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .text_color(rgb(0x9ca3af))
-                    .child(if self.daemon_online {
-                        "No session selected. Click + Claude, + Codex, + Agy, or + God Orch above."
-                    } else {
-                        "Daemon offline. Start `cargo run -p clanmand` to connect."
-                    })
-                    .into_any_element()
-            })
-    }
-
-    fn render_orchestration_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .h_full()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .bg(rgb(0x0b0d12))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Orchestration Mode (God Agent -> Agents -> Subagents)"),
-                    )
-                    .child(
-                        div()
-                            .id("orch-start-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x7c3aed))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .child("+ New God Orchestration")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.spawn_quick_orchestration(cx);
-                            })),
-                    ),
-            )
-            .child(if let Some(detail) = &self.selected_orch {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(0x141722))
-                            .border_1()
-                            .border_color(rgb(0x232736))
-                            .child(format!(
-                                "{}  |  Goal: {}",
-                                detail.orchestration.name, detail.orchestration.goal
-                            ))
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8)),
-                    )
-                    .children(detail.nodes.iter().map(|node| {
-                        let pad = px((node.depth as f32) * 24.0);
-                        let badge_bg = match node.role {
-                            clanman_protocol::AgentRole::God => rgb(0x6d28d9),
-                            clanman_protocol::AgentRole::Agent => rgb(0x0284c7),
-                            clanman_protocol::AgentRole::Subagent => rgb(0x059669),
-                        };
-                        let matching_session = self
-                            .sessions
-                            .iter()
-                            .find(|s| s.id == node.session_id)
-                            .cloned();
-
-                        div()
-                            .id(SharedString::from(format!("orch-node-{}", node.session_id)))
-                            .ml(pad)
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(0x141722))
-                            .border_1()
-                            .border_color(rgb(0x272c3f))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = &matching_session {
-                                    this.select_session(s, cx);
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(badge_bg)
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffffff))
-                                            .child(node.role.as_str().to_uppercase()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
-                                            .child(node.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x9ca3af))
-                                    .child("Click to open tmux terminal ->"),
-                            )
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x9ca3af))
-                    .child("No active orchestrations yet. Click '+ New God Orchestration' to launch a God Agent that can spawn and coordinate worker agents & subagents.")
-                    .into_any_element()
-            })
-    }
-
-    fn render_cliproxy_view(&self) -> impl IntoElement {
-        div()
-            .flex_1()
-            .h_full()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .bg(rgb(0x0b0d12))
-            .text_color(rgb(0xe4e4e7))
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Subscriptions & CLIProxyAPI Integration"),
-            )
-            .child(if let Some(cp) = &self.cliproxy {
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(0x141722))
-                    .border_1()
-                    .border_color(rgb(0x232736))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_xs()
-                    .child(format!("Endpoint  : {}", cp.base_url))
-                    .child(format!(
-                        "Installed : {} ({})",
-                        cp.installed,
-                        cp.binary_path.as_deref().unwrap_or("brew install cliproxyapi")
-                    ))
-                    .child(format!("Running   : {}", cp.running))
-                    .child(format!("Models    : {}", cp.available_models.len()))
-                    .child(format!("OAuth Pool: {} connected accounts", cp.accounts.len()))
-                    .into_any_element()
-            } else {
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x9ca3af))
-                    .child("Waiting for daemon...")
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Configured Provider Profiles"),
-            )
-            .children(self.profiles.iter().map(|p| {
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x141722))
-                    .border_1()
-                    .border_color(rgb(0x232736))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("{} ({})", p.name, p.id)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .child(p.description.clone().unwrap_or_default()),
-                    )
-            }))
-    }
-
-    fn render_remote_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .h_full()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .bg(rgb(0x0b0d12))
-            .text_color(rgb(0xe4e4e7))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Remote Control (Tailscale, Cloudflare Tunnel & Account Sync)"),
-                    )
-                    .child(
-                        div()
-                            .id("gen-pair-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x2563eb))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .child("Generate Mobile Pairing Token")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.generate_pairing(cx);
-                            })),
-                    ),
-            )
-            .when_some(self.remote.clone(), |el, r| {
-                el.child(
-                    div()
-                        .p_4()
-                        .rounded_md()
-                        .bg(rgb(0x141722))
-                        .border_1()
-                        .border_color(rgb(0x232736))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child(format!("Host       : {} ({})", r.hostname, r.host_id))
-                        .child(format!(
-                            "Tailscale  : running={}  ip={}  dns={}",
-                            r.tailscale.running,
-                            r.tailscale.ipv4.as_deref().unwrap_or("-"),
-                            r.tailscale.dns_name.as_deref().unwrap_or("-")
-                        ))
-                        .child(format!(
-                            "Cloudflare : installed={}  url={}",
-                            r.cloudflare.available,
-                            r.cloudflare.public_url.as_deref().unwrap_or("-")
-                        ))
-                        .child(format!(
-                            "Sync Server: {}",
-                            r.sync_server_url.as_deref().unwrap_or("Not configured (set CLANMAN_SYNC_URL)")
-                        )),
-                )
-            })
-            .when_some(self.pairing.clone(), |el, pair| {
-                el.child(
-                    div()
-                        .p_4()
-                        .rounded_md()
-                        .bg(rgb(0x172554))
-                        .border_1()
-                        .border_color(rgb(0x3b82f6))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .text_xs()
-                        .child("Pairing Token Generated (also available as QR via `clanman pair`):")
-                        .child(format!("Token    : {}", pair.pairing_token))
-                        .child(format!("Endpoints: {}", pair.endpoints.join(", ")))
-                        .child(format!("Expires  : {}", pair.expires_at)),
-                )
-            })
-    }
-
-    fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(300.0))
-            .h_full()
-            .bg(rgb(0x0f1118))
-            .border_l_1()
-            .border_color(rgb(0x232736))
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("insp-diffs")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if self.inspector_tab == InspectorTab::Diffs {
-                                rgb(0x252b3d)
-                            } else {
-                                rgb(0x141722)
-                            })
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Git Diffs")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_tab = InspectorTab::Diffs;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("insp-details")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if self.inspector_tab == InspectorTab::Details {
-                                rgb(0x252b3d)
-                            } else {
-                                rgb(0x141722)
-                            })
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Harnesses")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_tab = InspectorTab::Details;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(match self.inspector_tab {
-                InspectorTab::Diffs => {
-                    if let Some(diff) = &self.active_diff {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .child(format!(
-                                "Branch: {}  ({} changed files)",
-                                diff.branch.as_deref().unwrap_or("-"),
-                                diff.files.len()
-                            ))
-                            .children(diff.files.iter().take(20).map(|f| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .p_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x141722))
-                                    .child(format!("[{}] {}", f.status, f.path))
-                                    .child(format!("+{} -{}", f.insertions, f.deletions))
-                            }))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .child("Select a git-backed session to inspect live diffs.")
-                            .into_any_element()
-                    }
-                }
-                InspectorTab::Details => div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(self.harnesses.iter().map(|h| {
-                        div()
-                            .p_2()
-                            .rounded_sm()
-                            .bg(rgb(0x141722))
-                            .text_xs()
-                            .text_color(if h.available {
-                                rgb(0x86efac)
-                            } else {
-                                rgb(0xfca5a5)
-                            })
-                            .child(format!(
-                                "{} ({})",
-                                h.display_name,
-                                if h.available { "ready" } else { "missing" }
-                            ))
-                    }))
-                    .into_any_element(),
-            })
-    }
 }
 
 impl Render for ClanmanApp {
@@ -1089,15 +640,31 @@ impl Render for ClanmanApp {
             .bg(rgb(0x0b0d12))
             .text_color(rgb(0xf4f4f5))
             .child(self.render_header(cx))
-            .when_some(self.status_banner.clone(), |el, msg| {
+            .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
                 el.child(
                     div()
                         .px_4()
-                        .py_1()
-                        .bg(rgb(0x1e293b))
+                        .py_1p5()
+                        .bg(if is_err { rgb(0x450a0a) } else { rgb(0x172554) })
+                        .border_b_1()
+                        .border_color(if is_err { rgb(0x991b1b) } else { rgb(0x1d4ed8) })
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .text_xs()
-                        .text_color(rgb(0x93c5fd))
-                        .child(msg),
+                        .text_color(if is_err { rgb(0xfca5a5) } else { rgb(0xbfdbfe) })
+                        .child(msg)
+                        .child(
+                            div()
+                                .id("dismiss-banner")
+                                .cursor_pointer()
+                                .px_1()
+                                .child("x")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_banner = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(
@@ -1111,4 +678,21 @@ impl Render for ClanmanApp {
                     .child(self.render_inspector(cx)),
             )
     }
+}
+
+fn try_spawn_local_daemon() {
+    let candidate = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("clanmand")))
+        .filter(|p| p.is_file());
+
+    let mut cmd = if let Some(path) = candidate {
+        std::process::Command::new(path)
+    } else {
+        std::process::Command::new("clanmand")
+    };
+    let _ = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
