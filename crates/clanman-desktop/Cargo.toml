@@ -1,0 +1,18 @@
+[package]
+name = "clanman-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+clanman-client-core = { path = "../clanman-client-core" }
+clanman-protocol.workspace = true
+gpui-kit.workspace = true
+portable-pty.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
