@@ -39,6 +39,10 @@ Grab the latest build from [Releases](https://github.com/temidaradev/clanman/rel
 
 `clanmand` must be running for the apps to connect (`just ensure-daemon`, or run `clanmand` directly). Sessions run in `tmux`, so install it too.
 
+## Use it from another computer
+
+Sign in on each machine with Clanman Connect, then switch machines from the sidebar. Every session (chat, terminal, diffs) works remotely over Tailscale or LAN. Setup: [`docs/remote.md`](docs/remote.md).
+
 ## Development
 
 ```bash

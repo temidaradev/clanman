@@ -1,0 +1,67 @@
+# Using Clanman from another computer
+
+Clanman Connect lets every machine signed in to the same account see and drive
+each other's sessions: chat, terminal, diffs, model switching. It works like T3
+Connect. Each machine runs its own `clanmand`, and a small sync server keeps the
+account and the list of machines.
+
+```
+ Machine A (clanmand + app) ─┐                ┌─ Machine B (clanmand + app)
+                             ├── clanman-sync ┤
+                             │  accounts +    │
+                             │  device list   │
+                             └────────────────┘
+        B's app ──── HTTP / WebSocket (Tailscale or LAN) ────▶ A's clanmand
+```
+
+The sync server only stores accounts, tokens and each machine's addresses.
+Session traffic goes directly between machines.
+
+## 1. Run the sync server (once, on an always-on machine)
+
+```bash
+cargo run --release -p clanman-sync          # listens on 0.0.0.0:7430
+```
+
+- Data (accounts with argon2-hashed passwords, tokens, devices) lives in
+  `~/Library/Application Support/clanman-sync/state.json` (macOS) or
+  `~/.local/share/clanman-sync/state.json` (Linux). Override the location with
+  `CLANMAN_SYNC_DATA_DIR`.
+- Once your account exists, lock sign-ups: `CLANMAN_SYNC_ALLOW_SIGNUP=false`.
+- Reach it over **Tailscale**, which is recommended: traffic is encrypted and
+  never exposed publicly. Use `http://<machine>.<tailnet>.ts.net:7430`.
+
+## 2. Sign in on every machine
+
+In the app, open **Account & Devices** (SwiftUI) or **Remote & Sync** (GPUI),
+enter the sync server URL, then **Sign in**. A browser tab opens. Enter your
+email and password; the first sign-in creates the account.
+
+Each `clanmand` then registers itself every 2 minutes with its reachable
+addresses, in this order: Cloudflare tunnel, Tailscale DNS name, Tailscale IP,
+LAN IP.
+
+## 3. Switch machines
+
+Use the machine picker under **Clanman** in the sidebar, or **Connect** on a
+device. The app picks the first address that answers, then shows that machine's
+sessions. Chat, diffs, usage and model switching go to its daemon, and the
+terminal streams its tmux session over WebSocket.
+
+## How access is checked
+
+- Local apps use the machine's own `auth.token`.
+- Other machines present the **account token**. `clanmand` accepts it only if
+  the sync server confirms it belongs to the same account the daemon is signed in
+  to. The result is cached for 5 minutes.
+- `GET /api/v1/remote/hosts` hands the account token to **local** callers only,
+  so a remote machine can never read another daemon's credentials.
+
+## Troubleshooting
+
+- **"Couldn't reach <host>":** both machines must be on the same tailnet or LAN,
+  and `clanmand` must listen on `0.0.0.0` (the default; see `CLANMAN_BIND`).
+- **401 from a remote daemon:** that daemon isn't signed in to the same account,
+  or it can't reach the sync server to verify your token.
+- **Remote terminal over `https://`:** TLS endpoints aren't supported for
+  terminals yet. Use the Tailscale or LAN address.
