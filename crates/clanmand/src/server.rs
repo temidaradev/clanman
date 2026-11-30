@@ -356,6 +356,11 @@ async fn remote_oauth_start(
     State(st): State<Arc<DaemonState>>,
     Json(body): Json<OAuthStartBody>,
 ) -> impl IntoResponse {
+    if let Some(u) = &body.sync_url {
+        if !u.trim().is_empty() {
+            let _ = st.store.set_kv("sync_server_url", u.trim());
+        }
+    }
     match st.remote.oauth_start(body.sync_url).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
         Err(e) => (
@@ -375,7 +380,19 @@ async fn remote_oauth_poll(
     Json(body): Json<OAuthPollBody>,
 ) -> impl IntoResponse {
     match st.remote.oauth_poll(&body.device_code).await {
-        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+        Ok(resp) => {
+            if resp.completed {
+                if let Some(tok) = &resp.access_token {
+                    let _ = st.store.set_kv("sync_access_token", tok);
+                }
+                if let Some(acct) = &resp.account {
+                    if let Ok(json) = serde_json::to_string(acct) {
+                        let _ = st.store.set_kv("sync_account_json", &json);
+                    }
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!(resp)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -385,6 +402,8 @@ async fn remote_oauth_poll(
 
 async fn remote_oauth_logout(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     st.remote.sync_logout();
+    let _ = st.store.delete_kv("sync_access_token");
+    let _ = st.store.delete_kv("sync_account_json");
     Json(serde_json::json!({ "ok": true }))
 }
 

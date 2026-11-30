@@ -28,7 +28,11 @@ pub struct CliProxyManager {
 }
 
 impl CliProxyManager {
-    pub fn new(base_url: Option<String>, management_key: Option<String>) -> Self {
+    pub fn new(
+        base_url: Option<String>,
+        api_key: Option<String>,
+        management_key: Option<String>,
+    ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
@@ -41,10 +45,13 @@ impl CliProxyManager {
             detected_config_path: None,
         });
 
-        if let Some(url) = base_url {
+        if let Some(url) = base_url.filter(|s| !s.trim().is_empty()) {
             cfg.base_url = url;
         }
-        if let Some(key) = management_key {
+        if let Some(k) = api_key.filter(|s| !s.trim().is_empty()) {
+            cfg.api_key = k;
+        }
+        if let Some(key) = management_key.filter(|s| !s.trim().is_empty()) {
             cfg.management_key = Some(key);
         }
 

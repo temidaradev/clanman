@@ -33,20 +33,37 @@ impl DaemonState {
     pub fn new(store: Store, port: u16, auth_token: String) -> Result<Arc<Self>> {
         let host_id = store.get_or_create_host_id()?;
         let (events_tx, _) = broadcast::channel(256);
-        let cliproxy_url = std::env::var("CLANMAN_CLIPROXY_URL").ok();
-        let cliproxy_key = std::env::var("CLANMAN_CLIPROXY_MANAGEMENT_KEY").ok();
-        let cliproxy = CliProxyManager::new(cliproxy_url, cliproxy_key);
 
-        // Keep the built-in cliproxy-default profile in sync with any auto-discovered CLIProxyAPI config.
+        // Load persisted CLIProxyAPI settings from SQLite (env vars override if set)
+        let cliproxy_url = std::env::var("CLANMAN_CLIPROXY_URL")
+            .ok()
+            .or_else(|| store.get_kv("cliproxy_base_url"));
+        let cliproxy_api_key = store.get_kv("cliproxy_api_key");
+        let cliproxy_mgmt_key = std::env::var("CLANMAN_CLIPROXY_MANAGEMENT_KEY")
+            .ok()
+            .or_else(|| store.get_kv("cliproxy_management_key"));
+
+        let cliproxy = CliProxyManager::new(cliproxy_url, cliproxy_api_key, cliproxy_mgmt_key);
+
         let cfg = cliproxy.current_config();
         let _ = sync_cliproxy_profile(&store, &cfg.base_url, &cfg.api_key);
+
+        let remote = RemoteManager::new(
+            host_id,
+            port,
+            store.get_kv("sync_server_url"),
+            store.get_kv("sync_access_token"),
+            store
+                .get_kv("sync_account_json")
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        );
 
         Ok(Arc::new(Self {
             store,
             tmux: TmuxManager::default(),
             harnesses: HarnessRegistry::load(),
             cliproxy,
-            remote: RemoteManager::new(host_id, port),
+            remote,
             events_tx,
             api_base_url: format!("http://127.0.0.1:{port}"),
             auth_token,
@@ -162,6 +179,11 @@ impl DaemonState {
     /// One-click auto-detect / generate config / start CLIProxyAPI & sync `cliproxy-default` profile.
     pub async fn cliproxy_autoconfig(&self) -> Result<CliProxyAutoConfigResponse> {
         let cfg = self.cliproxy.auto_discover_or_generate()?;
+        let _ = self.store.set_kv("cliproxy_base_url", &cfg.base_url);
+        let _ = self.store.set_kv("cliproxy_api_key", &cfg.api_key);
+        if let Some(mk) = &cfg.management_key {
+            let _ = self.store.set_kv("cliproxy_management_key", mk);
+        }
         sync_cliproxy_profile(&self.store, &cfg.base_url, &cfg.api_key)?;
 
         let mut status = self.cliproxy.status().await;
@@ -198,6 +220,11 @@ impl DaemonState {
         req: CliProxyConnectRequest,
     ) -> Result<CliProxyAutoConfigResponse> {
         let cfg = self.cliproxy.apply_connect(&req);
+        let _ = self.store.set_kv("cliproxy_base_url", &cfg.base_url);
+        let _ = self.store.set_kv("cliproxy_api_key", &cfg.api_key);
+        if let Some(mk) = &cfg.management_key {
+            let _ = self.store.set_kv("cliproxy_management_key", mk);
+        }
         sync_cliproxy_profile(&self.store, &cfg.base_url, &cfg.api_key)?;
 
         if req.start_if_stopped && resolve_binary("cliproxyapi").is_some() {

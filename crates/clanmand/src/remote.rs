@@ -32,7 +32,13 @@ pub struct RemoteManager {
 }
 
 impl RemoteManager {
-    pub fn new(host_id: String, port: u16) -> Self {
+    pub fn new(
+        host_id: String,
+        port: u16,
+        saved_sync_url: Option<String>,
+        saved_token: Option<String>,
+        saved_account: Option<SyncAccount>,
+    ) -> Self {
         let hostname = std::env::var("HOSTNAME")
             .or_else(|_| {
                 std::process::Command::new("hostname")
@@ -41,7 +47,9 @@ impl RemoteManager {
             })
             .unwrap_or_else(|_| "clanman-host".into());
         let server_url = std::env::var("CLANMAN_SYNC_URL")
-            .unwrap_or_else(|_| DEFAULT_SYNC_URL.into());
+            .ok()
+            .or(saved_sync_url)
+            .unwrap_or_else(|| DEFAULT_SYNC_URL.into());
         Self {
             host_id,
             hostname,
@@ -53,8 +61,8 @@ impl RemoteManager {
             active_pairing_tokens: Mutex::new(Vec::new()),
             sync: RwLock::new(SyncSession {
                 server_url,
-                access_token: None,
-                account: None,
+                access_token: saved_token,
+                account: saved_account,
             }),
         }
     }

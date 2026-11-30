@@ -46,6 +46,8 @@ impl HarnessRegistry {
             self.builtin_info(HarnessKind::Claude, "claude"),
             self.builtin_info(HarnessKind::Codex, "codex"),
             self.builtin_info(HarnessKind::Agy, "agy"),
+            self.builtin_info(HarnessKind::Autolith, "autolith"),
+            self.builtin_info(HarnessKind::OpenCode, "opencode"),
         ];
 
         for c in &self.custom {
@@ -106,6 +108,18 @@ impl HarnessRegistry {
                 resolve_binary("agy")
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "agy".into()),
+                Vec::new(),
+            ),
+            HarnessKind::Autolith => (
+                resolve_binary("autolith")
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "autolith".into()),
+                Vec::new(),
+            ),
+            HarnessKind::OpenCode => (
+                resolve_binary("opencode")
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "opencode".into()),
                 Vec::new(),
             ),
             HarnessKind::Custom(name) => {

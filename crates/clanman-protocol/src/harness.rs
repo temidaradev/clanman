@@ -8,6 +8,8 @@ pub enum HarnessKind {
     Agy,
     Claude,
     Codex,
+    Autolith,
+    OpenCode,
     Custom(String),
 }
 
@@ -17,6 +19,8 @@ impl HarnessKind {
             HarnessKind::Agy => "agy",
             HarnessKind::Claude => "claude",
             HarnessKind::Codex => "codex",
+            HarnessKind::Autolith => "autolith",
+            HarnessKind::OpenCode => "opencode",
             HarnessKind::Custom(name) => name.as_str(),
         }
     }
@@ -26,6 +30,8 @@ impl HarnessKind {
             HarnessKind::Agy => "Antigravity (agy)",
             HarnessKind::Claude => "Claude Code",
             HarnessKind::Codex => "OpenAI Codex",
+            HarnessKind::Autolith => "Autolith",
+            HarnessKind::OpenCode => "OpenCode",
             HarnessKind::Custom(name) => name.as_str(),
         }
     }
@@ -45,6 +51,8 @@ impl std::str::FromStr for HarnessKind {
             "agy" | "antigravity" => HarnessKind::Agy,
             "claude" | "claude-code" => HarnessKind::Claude,
             "codex" | "openai-codex" => HarnessKind::Codex,
+            "autolith" | "autlith" => HarnessKind::Autolith,
+            "opencode" => HarnessKind::OpenCode,
             other => HarnessKind::Custom(other.to_string()),
         })
     }
