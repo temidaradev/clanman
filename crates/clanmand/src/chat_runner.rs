@@ -868,6 +868,46 @@ pub fn load_claude_jsonl_history(
     if turns.is_empty() { None } else { Some(turns) }
 }
 
+/// Live status scraped from an agent TUI's bottom lines.
+#[derive(Debug, Default, PartialEq)]
+pub struct TuiActivity {
+    pub busy: bool,
+    pub activity: Option<String>,
+    pub tip: Option<String>,
+}
+
+/// Parse a captured pane. Claude Code and Codex both print "esc to interrupt"
+/// while a turn runs; Claude also shows `✶ Verb… (time · tokens)` and a tip.
+pub fn parse_tui_activity(pane: &str) -> TuiActivity {
+    let lines: Vec<&str> = pane.lines().map(str::trim).collect();
+    let busy = lines
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains("esc to interrupt"));
+    if !busy {
+        return TuiActivity::default();
+    }
+    let activity = lines.iter().rev().find_map(|l| {
+        let mut chars = l.chars();
+        let glyph = chars.next()?;
+        let rest = chars.as_str().trim();
+        let is_spinner = !glyph.is_alphanumeric()
+            && !glyph.is_whitespace()
+            && !matches!(glyph, '⎿' | '│' | '─' | '❯' | '>' | '⏵' | '⏺' | '◯' | '●');
+        (is_spinner && rest.contains('…') && rest.starts_with(|c: char| c.is_alphabetic()))
+            .then(|| rest.to_string())
+    });
+    let tip = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.split_once("Tip:").map(|(_, t)| t.trim().to_string()))
+        .filter(|t| !t.is_empty());
+    TuiActivity {
+        busy,
+        activity,
+        tip,
+    }
+}
+
 /// Resolve a workspace to the real directory Claude Code sees as its cwd:
 /// symlinks resolved (`/tmp` → `/private/tmp`) and no trailing slash.
 pub fn canonical_dir(path: &str) -> String {
@@ -908,6 +948,24 @@ pub fn claude_transcript_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_claude_tui_status() {
+        let pane = "some output\n\u{2736} Synthesizing\u{2026} (32m 36s \u{b7} \u{2193} 105.9k tokens)\n  \u{23bf}\u{a0} Tip: Use /btw to ask a side question\n\u{276f}\n  \u{23f5}\u{23f5} auto mode on \u{b7} esc to interrupt\n";
+        let a = parse_tui_activity(pane);
+        assert!(a.busy);
+        assert_eq!(
+            a.activity.as_deref(),
+            Some("Synthesizing\u{2026} (32m 36s \u{b7} \u{2193} 105.9k tokens)")
+        );
+        assert_eq!(a.tip.as_deref(), Some("Use /btw to ask a side question"));
+    }
+
+    #[test]
+    fn idle_tui_is_not_busy() {
+        let pane = "\u{276f} \n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n";
+        assert_eq!(parse_tui_activity(pane), TuiActivity::default());
+    }
 
     #[test]
     fn canonical_dir_strips_trailing_slash_for_missing_paths() {

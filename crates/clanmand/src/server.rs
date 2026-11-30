@@ -338,10 +338,21 @@ async fn session_chat(
         }
     }
 
+    // Work driven from the tmux TUI never goes through the chat runner, so also
+    // read the pane: busy agents show an "esc to interrupt" line.
+    let tui = match &session {
+        Some(s) => match st.tmux.capture_pane(&s.tmux_session, 30).await {
+            Ok(pane) => crate::chat_runner::parse_tui_activity(&pane),
+            Err(_) => Default::default(),
+        },
+        None => Default::default(),
+    };
     let snap = clanman_protocol::SessionChatSnapshot {
         session_id: id,
         turns,
-        is_working: st.chat.is_working(id),
+        is_working: st.chat.is_working(id) || tui.busy,
+        activity: tui.activity,
+        tip: tui.tip,
     };
     (StatusCode::OK, Json(serde_json::json!(snap)))
 }

@@ -111,7 +111,16 @@ pub struct ChatTurn {
 pub struct SessionChatSnapshot {
     pub session_id: Uuid,
     pub turns: Vec<ChatTurn>,
+    /// The agent is busy: a structured chat turn is running, or the tmux TUI
+    /// shows its "esc to interrupt" status line.
     pub is_working: bool,
+    /// The TUI's live spinner line without its glyph, e.g.
+    /// `Synthesizing… (32m 36s · ↓ 105.9k tokens)`.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// The TUI's current tip line (`⎿ Tip: …`), if shown.
+    #[serde(default)]
+    pub tip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

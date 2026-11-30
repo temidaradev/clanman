@@ -375,6 +375,13 @@ impl ClanmanApp {
         } else {
             format!("{secs}s")
         };
+        // Prefer the agent's own TUI status line ("Synthesizing… (3m · ↓ 9k tokens)")
+        // and tip when the daemon reports them; fall back to our configured ones.
+        let tui_activity = self.active_chat.as_ref().and_then(|c| c.activity.clone());
+        let tui_tip = self.active_chat.as_ref().and_then(|c| c.tip.clone());
+        let headline = tui_activity.clone().unwrap_or_else(|| format!("{verb}…"));
+        let show_elapsed = cfg.show_elapsed && tui_activity.is_none();
+        let tip = tui_tip.or_else(|| cfg.tip_at(elapsed, seed).map(str::to_string));
         // Gentle breathing on the verb (0.55..1.0 opacity, ~2s period).
         let phase = (elapsed.as_millis() % 2000) as f32 / 2000.0;
         let breathe = 0.55 + 0.45 * (1.0 - (phase * 2.0 - 1.0).abs());
@@ -402,9 +409,9 @@ impl ClanmanApp {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.accent().alpha(breathe))
-                            .child(format!("{verb}…")),
+                            .child(headline),
                     )
-                    .when(cfg.show_elapsed, |el| {
+                    .when(show_elapsed, |el| {
                         el.child(
                             div()
                                 .text_xs()
@@ -413,7 +420,7 @@ impl ClanmanApp {
                         )
                     }),
             )
-            .when_some(cfg.tip_at(elapsed, seed).map(str::to_string), |el, tip| {
+            .when_some(tip, |el, tip| {
                 el.child(
                     div()
                         .pl(px(6.0))
