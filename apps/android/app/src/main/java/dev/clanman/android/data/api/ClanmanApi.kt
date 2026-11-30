@@ -1,10 +1,14 @@
 package dev.clanman.android.data.api
 
+import dev.clanman.android.data.model.AttachmentInfo
 import dev.clanman.android.data.model.ChatSnapshot
 import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.CreateSessionRequest
 import dev.clanman.android.data.model.GitDiffSummary
 import dev.clanman.android.data.model.GitFilePatch
+import dev.clanman.android.data.model.HarnessInfo
+import dev.clanman.android.data.model.ImportSessionResponse
+import dev.clanman.android.data.model.ProviderProfile
 import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.RemoteHostsResponse
 import dev.clanman.android.data.model.SendKeysRequest
@@ -16,6 +20,7 @@ import dev.clanman.android.data.model.UsageOverview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -26,6 +31,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
@@ -35,10 +41,13 @@ import kotlin.coroutines.resumeWithException
 /** An HTTP error from the daemon; [message] is its `{"error": …}` text when present. */
 class ApiException(val code: Int, message: String) : IOException(message)
 
-/** One daemon's REST API. Cheap to create; all instances share [Http.client]. */
-class ClanmanApi(val baseUrl: String, val token: String?) {
+/**
+ * One daemon's REST API. Cheap to create; all instances share [Http.client].
+ * With [exact], [baseUrl] is used as given (no default port), e.g. `https://sync/relay/<id>`.
+ */
+class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false) {
 
-    private val base: HttpUrl = normalize(baseUrl).toHttpUrlOrNull()
+    private val base: HttpUrl = (if (exact) baseUrl.trim().trimEnd('/') + "/" else normalize(baseUrl)).toHttpUrlOrNull()
         ?: throw IllegalArgumentException("Invalid endpoint: $baseUrl")
 
     // ---- Health / discovery
@@ -69,9 +78,32 @@ class ClanmanApi(val baseUrl: String, val token: String?) {
         request("POST", "api/v1/sessions/$id/keys", ClanJson.encodeToString(SendKeysRequest.serializer(), SendKeysRequest(keys, enter)))
     }
 
-    suspend fun sendPrompt(id: String, prompt: String) {
-        request("POST", "api/v1/sessions/$id/prompt", ClanJson.encodeToString(SendPromptRequest.serializer(), SendPromptRequest(prompt)))
+    suspend fun sendPrompt(id: String, prompt: String, attachments: List<String> = emptyList()) {
+        request(
+            "POST", "api/v1/sessions/$id/prompt",
+            ClanJson.encodeToString(SendPromptRequest.serializer(), SendPromptRequest(prompt, attachments)),
+        )
     }
+
+    /** `GET /sessions/{id}/export`: the SessionExport JSON, kept raw (it can be several MB). */
+    suspend fun exportSession(id: String): String =
+        request("GET", "api/v1/sessions/$id/export", client = Http.uploadClient)
+
+    /** Continues an exported session here (`POST /sessions/import`); the export is embedded verbatim. */
+    suspend fun importSession(exportJson: String, targetWorkspace: String? = null): ImportSessionResponse {
+        val target = targetWorkspace?.let { ClanJson.encodeToString(String.serializer(), it) } ?: "null"
+        return decode(
+            request("POST", "api/v1/sessions/import", "{\"export\":$exportJson,\"target_workspace\":$target}", client = Http.uploadClient),
+        )
+    }
+
+    /** Uploads one file (raw bytes, max 25 MB; 413 when larger). The body should carry its Content-Type. */
+    suspend fun uploadAttachment(id: String, name: String, body: RequestBody): AttachmentInfo = decode(
+        request(
+            "POST", "api/v1/sessions/$id/attachments",
+            query = listOf("name" to name), body = body, client = Http.uploadClient,
+        ),
+    )
 
     // ---- Chat / agents
 
@@ -83,6 +115,8 @@ class ClanmanApi(val baseUrl: String, val token: String?) {
     // ---- Models / diff / usage
 
     suspend fun models(): ModelCatalog = get("api/v1/models")
+    suspend fun harnesses(): List<HarnessInfo> = get("api/v1/harnesses")
+    suspend fun profiles(): List<ProviderProfile> = get("api/v1/profiles")
     suspend fun diff(id: String): GitDiffSummary = get("api/v1/sessions/$id/diff")
     suspend fun filePatch(id: String, path: String): GitFilePatch =
         get("api/v1/sessions/$id/diff/file", "path" to path)
@@ -112,20 +146,23 @@ class ClanmanApi(val baseUrl: String, val token: String?) {
         jsonBody: String? = null,
         query: List<Pair<String, String>> = emptyList(),
         auth: Boolean = true,
+        body: RequestBody? = null,
+        client: OkHttpClient = Http.client,
     ): String = withContext(Dispatchers.IO) {
         val url = base.newBuilder().addPathSegments(path).apply {
             query.forEach { (k, v) -> addQueryParameter(k, v) }
         }.build()
-        val body = when {
+        val payload = when {
+            body != null -> body
             jsonBody != null -> jsonBody.toRequestBody(JSON)
             method == "POST" || method == "PATCH" -> "{}".toRequestBody(JSON)
             else -> null
         }
-        val req = Request.Builder().url(url).method(method, body).apply {
+        val req = Request.Builder().url(url).method(method, payload).apply {
             header("Accept", "application/json")
             if (auth) token?.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
         }.build()
-        Http.client.newCall(req).await().use { resp ->
+        client.newCall(req).await().use { resp ->
             val text = resp.body.string()
             if (!resp.isSuccessful) throw ApiException(resp.code, errorText(resp.code, text))
             text
@@ -136,9 +173,13 @@ class ClanmanApi(val baseUrl: String, val token: String?) {
         val msg = runCatching {
             (ClanJson.parseToJsonElement(body) as JsonObject)["error"]?.jsonPrimitive?.contentOrNull
         }.getOrNull()
+        // The relay answers some errors with a short plain-text body ("machine didn't answer in time").
+        val plain = body.trim().takeIf { it.isNotEmpty() && it.length <= 200 && !it.startsWith("<") && !it.startsWith("{") }
         return when {
             !msg.isNullOrBlank() -> msg
             code == 401 -> "Unauthorized: this daemon needs a token (or Tailscale from the same account)."
+            code == 413 -> "Too large: attachments can be at most 25 MB."
+            plain != null -> plain
             code == 403 -> "Forbidden"
             code == 404 -> "Not found"
             else -> "HTTP $code"
@@ -175,6 +216,20 @@ object Http {
     val wsClient: OkHttpClient = client.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    /** Attachment uploads (up to 25 MB, possibly through the relay): generous timeouts. */
+    val uploadClient: OkHttpClient = client.newBuilder()
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    /** Route probes (`/health` on each endpoint): give up fast, never retry. */
+    val probeClient: OkHttpClient = client.newBuilder()
+        .callTimeout(1500, TimeUnit.MILLISECONDS)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 }
 

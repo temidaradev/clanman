@@ -37,6 +37,8 @@ import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.data.repo.HostReachability
+import dev.clanman.android.data.repo.MachineSetup
 import dev.clanman.android.ui.components.ButtonKind
 import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.ClanSwitch
@@ -48,22 +50,34 @@ import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanType
 import kotlinx.coroutines.launch
 
-/** New session: workspace (+ recent chips), agent pills, model, worktree switch, initial prompt. */
+/**
+ * New session: machine (online ones), workspace (+ that machine's recent folders), agent
+ * pills with login state, profile, model, worktree switch, initial prompt. The form loads
+ * the chosen machine's own harnesses, profiles, models and sessions, and creates the session there.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (Session) -> Unit) {
+fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (hostId: String, Session) -> Unit) {
     val c = Clan.colors
     val scope = rememberCoroutineScope()
-    val sessions by repo.sessions.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val recent = remember(sessions) {
-        sessions.sortedByDescending { it.lastActivityAt }.map { it.workspacePath }.filter { it.isNotBlank() }.distinct().take(6)
+    val hosts by repo.hosts.collectAsState()
+    val status by repo.hostStatus.collectAsState()
+    val open by repo.currentHost.collectAsState()
+    // Online machines only; the open machine stays listed until its status is known.
+    val machines = hosts.filter { h ->
+        val r = status[h.id]?.reachability
+        r == HostReachability.Online || (h.id == open?.id && r == null)
     }
-    var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
-    LaunchedEffect(Unit) { catalog = repo.models() }
+    var hostId by remember { mutableStateOf(open?.id?.takeIf { id -> machines.any { it.id == id } } ?: machines.firstOrNull()?.id) }
 
-    var workspace by remember { mutableStateOf(recent.firstOrNull() ?: "") }
+    var setup by remember { mutableStateOf<MachineSetup?>(null) }
+    var setupError by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+
+    var workspace by remember { mutableStateOf("") }
     var harness by remember { mutableStateOf("claude") }
+    var profile by remember { mutableStateOf("native") }
     var model by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var useWorktree by remember { mutableStateOf(false) }
@@ -72,10 +86,34 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val agents = remember(catalog) {
-        val fromCatalog = catalog?.groups?.filter { it.isNative }?.mapNotNull { g -> g.harness?.let { it to g.available } }.orEmpty()
-        val base = listOf("claude", "codex", "agy")
-        (fromCatalog.map { it.first } + base).distinct().map { h -> h to (fromCatalog.firstOrNull { it.first == h }?.second) }
+    LaunchedEffect(hostId) {
+        val id = hostId ?: return@LaunchedEffect
+        loading = true
+        setupError = null
+        setup = null
+        repo.machineSetup(id)
+            .onSuccess { st ->
+                setup = st
+                if (workspace.isBlank() || st.workspaces.isNotEmpty()) workspace = st.workspaces.firstOrNull() ?: workspace
+                val usable = st.harnesses.filter { it.available }
+                if (st.harnesses.none { it.kind == harness && it.available }) {
+                    harness = (usable.firstOrNull { it.kind == "claude" } ?: usable.firstOrNull())?.kind ?: "claude"
+                }
+                if (profile != "native" && st.profiles.none { it.id == profile }) profile = "native"
+                model = ""
+            }
+            .onFailure { setupError = "Couldn't load this computer's setup: ${it.message}" }
+        loading = false
+    }
+
+    val recent = setup?.workspaces.orEmpty().take(6)
+    val catalog: ModelCatalog? = setup?.models
+    val agents = remember(setup) {
+        val infos = setup?.harnesses.orEmpty()
+        if (infos.isEmpty()) listOf("claude", "codex", "agy").map { it to null } else infos.map { it.kind to it }
+    }
+    val profiles = remember(setup) {
+        listOf("native" to "Native") + setup?.profiles.orEmpty().filter { it.id != "native" }.map { it.id to it.name.ifBlank { it.id } }
     }
     val suggestions = remember(catalog, harness) {
         catalog?.groups?.firstOrNull { it.isNative && it.harness == harness }?.models.orEmpty().take(8)
@@ -92,6 +130,28 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text("New session", style = ClanType.cardTitle, color = c.text)
+
+            if (hosts.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Machine")
+                    if (machines.isEmpty()) {
+                        Text("No computer is online right now.", color = c.textFaint, style = ClanType.meta)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        machines.forEach { h ->
+                            SelectablePill(h.name, hostId == h.id, { if (!busy) hostId = h.id }, leading = { Dot(c.green) })
+                        }
+                    }
+                }
+            }
+            if (loading) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text("Loading agents and folders…", color = c.textMuted, style = ClanType.meta)
+                }
+            }
+            setupError?.let { Text(it, color = c.red, style = ClanType.meta) }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionLabel("Workspace")
@@ -114,17 +174,44 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionLabel("Agent")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    agents.forEach { (h, available) ->
+                    agents.forEach { (h, info) ->
                         SelectablePill(
-                            Harness.shortName(h),
+                            info?.displayName?.ifBlank { null } ?: Harness.shortName(h),
                             harness == h,
                             { harness = h; model = "" },
-                            leading = if (available != null) {
-                                { Dot(if (available) c.green else c.textFaint) }
+                            enabled = info == null || info.available,
+                            leading = if (info != null) {
+                                {
+                                    Dot(
+                                        when {
+                                            !info.available -> c.textFaint
+                                            info.loggedIn -> c.green
+                                            else -> c.yellow
+                                        },
+                                    )
+                                }
                             } else {
                                 null
                             },
                         )
+                    }
+                }
+                agents.firstOrNull { it.first == harness }?.second?.let { info ->
+                    if (info.available && !info.loggedIn) {
+                        Text(
+                            info.authSummary ?: "${info.displayName.ifBlank { Harness.shortName(harness) }} isn't logged in on this computer.",
+                            color = c.yellow,
+                            style = ClanType.label,
+                        )
+                    }
+                }
+            }
+
+            if (profiles.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Profile")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        profiles.forEach { (id, label) -> SelectablePill(label, profile == id, { profile = id }) }
                     }
                 }
             }
@@ -179,7 +266,7 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                 ClanButton(
                     "Launch session",
                     kind = ButtonKind.Primary,
-                    enabled = !busy && workspace.isNotBlank(),
+                    enabled = !busy && workspace.isNotBlank() && hostId != null,
                     onClick = {
                         busy = true
                         error = null
@@ -188,14 +275,15 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                                 name = name.trim().ifBlank { null },
                                 workspacePath = workspace.trim(),
                                 harness = harness,
-                                profileId = "native",
+                                profileId = profile,
                                 modelOverride = model.trim().ifBlank { null },
                                 useWorktree = useWorktree,
                                 worktreeBranch = branch.trim().ifBlank { null }.takeIf { useWorktree },
                                 initialPrompt = prompt.trim().ifBlank { null },
                             )
-                            repo.createSession(req)
-                                .onSuccess(onCreated)
+                            val target = hostId ?: return@launch
+                            repo.createSession(req, target)
+                                .onSuccess { onCreated(target, it) }
                                 .onFailure { error = it.message ?: "Couldn't start the session" }
                             busy = false
                         }

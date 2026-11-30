@@ -189,23 +189,32 @@ fun ChatItemView(item: ChatItem, expansion: TranscriptExpansion) {
     }
 }
 
-/** Right-aligned bubble, max ~80% width, elevated bg, radius 18. */
+/**
+ * Right-aligned bubble, max ~80% width, elevated bg, radius 18. An `Attached:` suffix
+ * (added by the daemon) is shown as file chips under the bubble instead of raw paths.
+ */
 @Composable
-fun UserBubble(text: String, pending: Boolean = false) {
+fun UserBubble(content: String, pending: Boolean = false) {
     val c = Clan.colors
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        SelectionContainer {
-            Text(
-                text,
-                color = c.text.copy(alpha = if (pending) 0.6f else 1f),
-                style = ClanType.chat,
-                modifier = Modifier
-                    .widthIn(max = 300.dp)
-                    .clip(RoundedCornerShape(ClanRadius.bubble))
-                    .background(c.elevated)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            )
+    val (text, files) = remember(content) { AttachmentText.split(content) }
+    Column(Modifier.fillMaxWidth()) {
+        if (text.isNotBlank() || files.isEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                SelectionContainer {
+                    Text(
+                        text,
+                        color = c.text.copy(alpha = if (pending) 0.6f else 1f),
+                        style = ClanType.chat,
+                        modifier = Modifier
+                            .widthIn(max = 300.dp)
+                            .clip(RoundedCornerShape(ClanRadius.bubble))
+                            .background(c.elevated)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+            }
         }
+        if (files.isNotEmpty()) AttachedFiles(files, pending)
     }
 }
 

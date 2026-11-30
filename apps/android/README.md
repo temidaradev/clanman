@@ -45,15 +45,56 @@ When you save a host, the app checks it with `GET /api/v1/health` and then an au
 account (`GET /api/v1/remote/hosts`). That endpoint only answers callers that hold the daemon's
 local token, so it's best-effort.
 
+## Connect without Tailscale
+
+**Clanman Connect** reaches every computer on your account through your own `clanman-sync`
+server (`crates/clanman-sync`), from any network.
+
+1. Run `clanman-sync` somewhere the phone can reach: `http://<host>:7430`, or `https://…`
+   behind a reverse proxy (set `CLANMAN_SYNC_PUBLIC_URL` to that URL).
+2. Sign each computer's `clanmand` in to that server. It registers its endpoints and keeps an
+   outbound relay tunnel open.
+3. In the app, open **Clanman Connect** (onboarding or **Computers**), enter the server URL and
+   tap **Sign in**. Open the sign-in page, check it shows the code from the app, and enter your
+   username and password. Your first sign-in creates the account.
+
+The account's computers are listed alongside the ones you added by hand, marked
+"via Connect", with an online dot (seen in the last 6 minutes) and when they were last seen.
+The list refreshes every 60 s and when you pull down. To connect, the app probes each
+endpoint's `/api/v1/health` in order (Tailscale, LAN, then the server's
+`/relay/<host_id>`), skips loopback, and uses the first that answers within about 1.5 s. The
+route in use is shown as **Direct (Tailscale)**, **LAN** or **Relay**. It's probed again when you
+open the app, switch computers, change networks, a request fails, or the terminal reconnects. The
+account token is stored in the Keystore-encrypted vault and is sent as `Authorization: Bearer`
+(or `?token=` on the PTY WebSocket, `wss://` for an `https://` server). Signing out (after you
+confirm) revokes the token on the server.
+
+If a computer is offline, or isn't connected to your server, the app says so. In that case,
+check that `clanmand` is running and signed in.
+
 ## What's in the app
 
 - **Sessions**: grouped into Needs attention (with inline Approve / Deny), Pinned, one group
   per project, and a collapsed Archived group. Includes search, pull to refresh, polling while
-  the app is in the foreground (default every 3 s), swipe right to pin and left to archive,
-  long-press for rename and end, and a button to start a new session.
+  the app is in the foreground (default every 4 s), swipe right to pin and left to archive,
+  long-press for rename and end, and a button to start a new session. With several computers
+  (or Clanman Connect), sessions from every machine are fetched in parallel and grouped by
+  machine (online dot, route badge), then by project. Search covers all machines. The open
+  machine is polled every few seconds and the others every 15 s, and actions go to each
+  session's own machine.
 - **Session detail**:
   - **Chat**: the transcript with Markdown, collapsed tool runs, thinking lines, the approval
-    card, the Claude-style working indicator, and a model picker.
+    card, the Claude-style working indicator, and a model picker. The paperclip attaches photos
+    or files (and images shared into the app with Share → Clanman). Each one uploads right away
+    (`POST /sessions/{id}/attachments`, max 25 MB), with progress and retry, and Send waits for
+    uploads to finish. Attached files appear as chips in the transcript.
+- **New session**: with several computers, pick an online machine first. The form then loads
+  that machine's agents (with login state), profiles, models and recent folders, and starts the
+  session there.
+- **Continue on…** (session menu, with two or more computers): exports the session from its
+  machine (`GET /sessions/{id}/export`), imports it on an online machine you pick
+  (`POST /sessions/import`), and can end it on the source. The new session opens, and any import
+  warnings are shown.
   - **Terminal**: a live tmux pane over the PTY WebSocket.
   - **Changes**: the git diff.
   - **Agents**: subagents and their read-only transcripts.

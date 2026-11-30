@@ -1,5 +1,8 @@
 package dev.clanman.android.ui.screens.detail
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,7 +27,13 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,6 +54,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -75,7 +85,25 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
     val draft by vm.draft.collectAsState()
     val catalog by vm.catalog.collectAsState()
     val catalogLoading by vm.catalogLoading.collectAsState()
+    val attachments by vm.attachments.collectAsState()
+    val sending by vm.sending.collectAsState()
+    val shared by vm.repo.shareInbox.collectAsState()
+    val resolver = LocalContext.current.contentResolver
     var showPicker by remember { mutableStateOf(false) }
+
+    // Images shared into the app ("Share → Clanman") land in the first chat opened.
+    LaunchedEffect(shared) {
+        if (shared.isNotEmpty()) {
+            vm.addAttachments(resolver, shared)
+            vm.repo.shareInbox.value = emptyList()
+        }
+    }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+        if (uris.isNotEmpty()) vm.addAttachments(resolver, uris)
+    }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.addAttachments(resolver, uris)
+    }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val expansion = rememberTranscriptExpansion()
@@ -178,6 +206,12 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
         Composer(
             session = session,
             text = draft,
+            attachments = attachments,
+            sending = sending,
+            onPickPhotos = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
+            onRemoveAttachment = vm::removeAttachment,
+            onRetryAttachment = { vm.retryAttachment(resolver, it) },
             onTextChange = { vm.draft.value = it },
             onSend = {
                 vm.send {
@@ -281,18 +315,29 @@ private fun ApprovalCard(
     }
 }
 
-/** Floating composer: surface, radius 20, no border at rest; model chip + round send button. */
+/**
+ * Floating composer: surface, radius 20, no border at rest; attachment chips, paperclip,
+ * model chip + round send button. Send waits for uploads still in flight.
+ */
 @Composable
 private fun Composer(
     session: Session,
     text: String,
+    attachments: List<PendingAttachment>,
+    sending: Boolean,
+    onPickPhotos: () -> Unit,
+    onPickFiles: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onRetryAttachment: (String) -> Unit,
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onModel: () -> Unit,
 ) {
     val c = Clan.colors
     var focused by remember { mutableStateOf(false) }
-    val canSend = text.isNotBlank()
+    var attachMenu by remember { mutableStateOf(false) }
+    val failed = attachments.any { it.state == UploadState.Failed }
+    val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !sending && !failed
     val shape = RoundedCornerShape(ClanRadius.composer)
     Column(
         Modifier
@@ -303,6 +348,7 @@ private fun Composer(
             .background(c.surface)
             .border(1.dp, if (focused) c.borderStrong else Color.Transparent, shape),
     ) {
+        if (attachments.isNotEmpty()) PendingAttachmentsRow(attachments, onRemoveAttachment, onRetryAttachment)
         BasicTextField(
             value = text,
             onValueChange = onTextChange,
@@ -323,6 +369,24 @@ private fun Composer(
             },
         )
         Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box {
+                Box(
+                    Modifier.size(34.dp).clip(CircleShape).clickable { attachMenu = true },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Outlined.AttachFile, "Attach", tint = c.textMuted, modifier = Modifier.size(19.dp)) }
+                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }, containerColor = c.surface) {
+                    DropdownMenuItem(
+                        text = { Text("Photos", color = c.text) },
+                        leadingIcon = { Icon(Icons.Outlined.Image, null, tint = c.textMuted) },
+                        onClick = { attachMenu = false; onPickPhotos() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Files", color = c.text) },
+                        leadingIcon = { Icon(Icons.Outlined.Description, null, tint = c.textMuted) },
+                        onClick = { attachMenu = false; onPickFiles() },
+                    )
+                }
+            }
             Box(Modifier.weight(1f)) { ModelChip(session, onModel) }
             Box(
                 Modifier
@@ -332,12 +396,17 @@ private fun Composer(
                     .clickable(enabled = canSend, onClick = onSend),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    Icons.Outlined.ArrowUpward,
-                    "Send",
-                    tint = if (canSend) c.onAccent else c.textFaint,
-                    modifier = Modifier.size(18.dp),
-                )
+                if (sending) {
+                    // Waiting for uploads (or the daemon) before the prompt goes out.
+                    CircularProgressIndicator(color = c.textMuted, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                } else {
+                    Icon(
+                        Icons.Outlined.ArrowUpward,
+                        "Send",
+                        tint = if (canSend) c.onAccent else c.textFaint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }

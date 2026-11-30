@@ -40,6 +40,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +66,8 @@ import dev.clanman.android.data.model.Host
 import dev.clanman.android.data.model.RemoteHost
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.data.repo.HostReachability
+import dev.clanman.android.ui.components.Badge
+import dev.clanman.android.ui.components.BadgeTone
 import dev.clanman.android.ui.components.ButtonKind
 import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.ClanCard
@@ -187,17 +190,27 @@ fun OnboardingScreen(repo: ClanmanRepository) {
             modifier = Modifier.fillMaxWidth(),
             height = 44.dp,
         )
+        Spacer(Modifier.size(20.dp))
+        Text("No Tailscale on this phone?", style = ClanType.meta, color = c.textFaint, modifier = Modifier.padding(start = 4.dp, bottom = 8.dp))
+        ConnectCard(repo)
     }
     if (showEditor) HostEditorSheet(repo, existing = null, onDismiss = { showEditor = false })
 }
 
-/** Host list with online status, add / edit / remove, select, and best-effort discovery. */
+/**
+ * Host list (manual hosts and Clanman Connect machines) with online status, add / edit /
+ * remove, select, the Connect card, and best-effort discovery. Pull down to refresh.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
     val c = Clan.colors
     val hosts by repo.hosts.collectAsState()
     val current by repo.currentHost.collectAsState()
     val status by repo.hostStatus.collectAsState()
+    val devices by repo.connect.devices.collectAsState()
+    val routes by repo.connect.routes.collectAsState()
+    val connectRefreshing by repo.connect.refreshing.collectAsState()
     var editing by remember { mutableStateOf<Host?>(null) }
     var adding by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }
@@ -205,7 +218,9 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
     var discoverError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) { repo.checkHosts() }
+    // Re-check whenever the account's machine list changes (and on open).
+    val deviceIds = devices.map { it.hostId }
+    LaunchedEffect(deviceIds) { repo.checkHosts() }
 
     Column(Modifier.fillMaxSize().background(c.canvas).statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -214,6 +229,11 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
             ClanIconButton(Icons.Outlined.Refresh, "Check hosts", { repo.checkHosts() })
             ClanIconButton(Icons.Outlined.Add, "Add host", { adding = true })
         }
+        PullToRefreshBox(
+            isRefreshing = connectRefreshing,
+            onRefresh = { repo.refreshConnect() },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -223,6 +243,19 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
                     SectionLabel("Your machines", Modifier.padding(start = 4.dp, bottom = 8.dp))
                     ClanCard(padding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)) {
                         hosts.forEach { host ->
+                            val cid = host.connectId
+                            if (cid != null) {
+                                ConnectHostRow(
+                                    host = host,
+                                    device = devices.firstOrNull { it.hostId == cid },
+                                    route = routes[cid],
+                                    selected = host.id == current?.id,
+                                    reachability = status[host.id]?.reachability,
+                                    detail = status[host.id]?.message,
+                                    onSelect = { repo.selectHost(host.id) },
+                                )
+                                return@forEach
+                            }
                             HostRow(
                                 host = host,
                                 selected = host.id == current?.id,
@@ -276,8 +309,10 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
                 }
             }
 
+            ConnectCard(repo)
             TailscaleExplainer()
             Spacer(Modifier.size(24.dp))
+        }
         }
     }
 
@@ -453,6 +488,8 @@ fun HostSwitcherSheet(repo: ClanmanRepository, onManage: () -> Unit, onDismiss: 
     val hosts by repo.hosts.collectAsState()
     val current by repo.currentHost.collectAsState()
     val status by repo.hostStatus.collectAsState()
+    val devices by repo.connect.devices.collectAsState()
+    val routes by repo.connect.routes.collectAsState()
     var adding by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { repo.checkHosts() }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.surface, scrimColor = c.scrim) {
@@ -467,9 +504,20 @@ fun HostSwitcherSheet(repo: ClanmanRepository, onManage: () -> Unit, onDismiss: 
                         .padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Outlined.Computer, null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+                    val device = host.connectId?.let { cid -> devices.firstOrNull { it.hostId == cid } }
+                    Icon(
+                        if (device != null) platformIcon(device.platform) else Icons.Outlined.Computer,
+                        null,
+                        tint = c.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Spacer(Modifier.width(12.dp))
-                    Text(host.name, color = c.text, style = ClanType.body, modifier = Modifier.weight(1f))
+                    Text(host.name, color = c.text, style = ClanType.body, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    host.connectId?.let { cid ->
+                        val route = routes[cid]
+                        if (route != null) Badge(route.kind.label, routeTone(route.kind)) else Badge("via Connect", BadgeTone.Neutral, pill = true)
+                        Spacer(Modifier.width(10.dp))
+                    }
                     Dot(reachabilityColor(status[host.id]?.reachability))
                     Spacer(Modifier.width(12.dp))
                     Box(Modifier.size(18.dp)) {

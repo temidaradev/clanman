@@ -45,6 +45,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.screens.sessions.ContinueOnDialog
 import dev.clanman.android.ui.components.ClanIconButton
 import dev.clanman.android.ui.components.EmptyState
 import dev.clanman.android.ui.components.StatusDot
@@ -59,6 +60,7 @@ fun SessionDetailScreen(
     sessionId: String,
     onBack: () -> Unit,
     onOpenSubagent: (agentId: String, title: String) -> Unit,
+    onOpenSession: (hostId: String, sessionId: String) -> Unit = { _, _ -> },
 ) {
     val c = Clan.colors
     val vm: SessionDetailViewModel = viewModel(key = "session-$sessionId") { SessionDetailViewModel(repo, sessionId) }
@@ -68,6 +70,9 @@ fun SessionDetailScreen(
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf(false) }
+    var moving by remember { mutableStateOf(false) }
+    val hostCount by repo.hosts.collectAsState()
+    val sourceHostId = remember { repo.openHost()?.id }
 
     // Poll only while this screen is resumed.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -127,6 +132,9 @@ fun SessionDetailScreen(
                             onClick = { menu = false; repo.updateSession(sessionId, UpdateSessionRequest(archived = !session.archived)) },
                         )
                         DropdownMenuItem(text = { Text("Rename", color = c.text) }, onClick = { menu = false; renaming = true })
+                        if (hostCount.size > 1 && sourceHostId != null) {
+                            DropdownMenuItem(text = { Text("Continue on…", color = c.text) }, onClick = { menu = false; moving = true })
+                        }
                         DropdownMenuItem(text = { Text("End session…", color = c.red) }, onClick = { menu = false; ending = true })
                     }
                 }
@@ -160,6 +168,15 @@ fun SessionDetailScreen(
             repo.updateSession(sessionId, UpdateSessionRequest(name = name), "Couldn't rename")
             renaming = false
         }
+    }
+    if (moving && session != null && sourceHostId != null) {
+        ContinueOnDialog(
+            repo = repo,
+            sourceHostId = sourceHostId,
+            session = session,
+            onDismiss = { moving = false },
+            onDone = { target, id -> moving = false; onOpenSession(target, id) },
+        )
     }
     if (ending && session != null) {
         AlertDialog(

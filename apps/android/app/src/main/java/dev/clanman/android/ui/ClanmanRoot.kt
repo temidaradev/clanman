@@ -108,13 +108,17 @@ fun ClanmanRoot(repo: ClanmanRepository, versionName: String) {
         launch { repo.messages.collect { snackbar.showSnackbar(it, withDismissAction = true) } }
         launch {
             repo.attention.collect { ev ->
+                val where = repo.host(ev.hostId)?.takeIf { repo.multiHost.value }?.let { " on ${it.name}" }.orEmpty()
                 val res = snackbar.showSnackbar(
-                    message = "${ev.session.name} needs attention",
+                    message = "${ev.session.name}$where needs attention",
                     actionLabel = "Open",
                     withDismissAction = true,
                     duration = SnackbarDuration.Long,
                 )
-                if (res == SnackbarResult.ActionPerformed) nav.navigate(SessionRoute(ev.session.id))
+                if (res == SnackbarResult.ActionPerformed) {
+                    repo.selectHost(ev.hostId)
+                    nav.navigate(SessionRoute(ev.session.id))
+                }
             }
         }
     }
@@ -172,7 +176,11 @@ fun ClanmanRoot(repo: ClanmanRepository, versionName: String) {
                 Box(Modifier.statusBarsPadding()) {
                     SessionsScreen(
                         repo = repo,
-                        onOpenSession = { nav.navigate(SessionRoute(it)) },
+                        onOpenSession = { hostId, id ->
+                            // Open the session on its own machine's client.
+                            repo.selectHost(hostId)
+                            nav.navigate(SessionRoute(id))
+                        },
                         onManageHosts = { nav.navigate(HostsRoute) },
                     )
                 }
@@ -194,6 +202,11 @@ fun ClanmanRoot(repo: ClanmanRepository, versionName: String) {
                         sessionId = route.id,
                         onBack = { nav.popBackStack() },
                         onOpenSubagent = { agentId, title -> nav.navigate(SubagentRoute(route.id, agentId, title)) },
+                        onOpenSession = { hostId, id ->
+                            repo.selectHost(hostId)
+                            nav.popBackStack()
+                            nav.navigate(SessionRoute(id))
+                        },
                     )
                 }
             }

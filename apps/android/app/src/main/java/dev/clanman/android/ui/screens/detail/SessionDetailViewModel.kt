@@ -1,7 +1,11 @@
 package dev.clanman.android.ui.screens.detail
 
+import android.content.ContentResolver
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.clanman.android.data.api.ClanmanApi
+import dev.clanman.android.data.api.StreamingBody
 import dev.clanman.android.data.model.ChatSnapshot
 import dev.clanman.android.data.model.GitDiffSummary
 import dev.clanman.android.data.model.GitFilePatch
@@ -9,7 +13,14 @@ import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.SubagentInfo
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.components.AttachmentText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.flow.update
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +32,20 @@ import kotlin.random.Random
 enum class DetailTab(val label: String) { Chat("Chat"), Terminal("Terminal"), Changes("Changes"), Agents("Agents") }
 
 class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String) : ViewModel() {
+
+    /** The machine this session lives on, pinned when the screen opens. */
+    private val hostId: String? = repo.openHost()?.id
+
+    private fun api(): ClanmanApi? =
+        hostId?.let(repo::host)?.let { runCatching { repo.apiFor(it) }.getOrNull() } ?: repo.api()
+
+    private val _attachments = MutableStateFlow<List<PendingAttachment>>(emptyList())
+    /** Files picked in the composer (uploading, uploaded or failed). */
+    val attachments: StateFlow<List<PendingAttachment>> = _attachments.asStateFlow()
+    private val uploadJobs = mutableMapOf<String, Job>()
+    private val _sending = MutableStateFlow(false)
+    /** True from tapping Send until the prompt is accepted (includes waiting for uploads). */
+    val sending: StateFlow<Boolean> = _sending.asStateFlow()
 
     private val _chat = MutableStateFlow<ChatSnapshot?>(null)
     val chat: StateFlow<ChatSnapshot?> = _chat.asStateFlow()
@@ -92,7 +117,7 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
     }
 
     suspend fun loadChat() {
-        val api = repo.api() ?: return
+        val api = api() ?: return
         runCatching { api.chat(sessionId) }
             .onSuccess { snap ->
                 val prev = _chat.value
@@ -109,37 +134,126 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
             .onFailure { _chatError.value = it.message }
     }
 
-    fun send(onSent: () -> Unit) {
-        val text = draft.value.trim()
-        if (text.isEmpty()) return
-        val api = repo.api() ?: return
-        draft.value = ""
-        userTurnsAtSend = _chat.value?.turns?.count { it.role == "user" } ?: 0
-        if (_chat.value?.isWorking != true) {
-            _workingSince.value = System.currentTimeMillis()
-            _workingSeed.value = Random.nextInt(10_000)
+    // ---- Attachments
+
+    fun addAttachments(resolver: ContentResolver, uris: List<Uri>) {
+        uris.distinct().forEach { uri ->
+            if (_attachments.value.any { it.uri == uri }) return@forEach
+            val meta = queryFileMeta(resolver, uri)
+            val a = PendingAttachment(UUID.randomUUID().toString(), uri, meta.name, meta.mime, meta.size)
+            _attachments.update { it + a }
+            startUpload(resolver, a)
         }
-        _pending.value = _pending.value + text
-        onSent()
+    }
+
+    fun retryAttachment(resolver: ContentResolver, key: String) {
+        _attachments.value.firstOrNull { it.key == key }?.let { startUpload(resolver, it) }
+    }
+
+    fun removeAttachment(key: String) {
+        uploadJobs.remove(key)?.cancel()
+        _attachments.update { list -> list.filterNot { it.key == key } }
+    }
+
+    private fun updateAttachment(key: String, f: (PendingAttachment) -> PendingAttachment) {
+        _attachments.update { list -> list.map { if (it.key == key) f(it) else it } }
+    }
+
+    private fun startUpload(resolver: ContentResolver, a: PendingAttachment) {
+        uploadJobs.remove(a.key)?.cancel()
+        if (a.size != null && a.size > MAX_ATTACHMENT_BYTES) {
+            updateAttachment(a.key) { it.copy(state = UploadState.Failed, error = "Too large (${formatBytes(a.size)}; max 25 MB)") }
+            return
+        }
+        val api = api()
+        if (api == null) {
+            updateAttachment(a.key) { it.copy(state = UploadState.Failed, error = "No computer selected") }
+            return
+        }
+        val known = a.size?.takeIf { it > 0 }
+        updateAttachment(a.key) { it.copy(state = UploadState.Uploading, progress = if (known != null) 0f else null, error = null) }
+        var lastPct = -1
+        val body = StreamingBody(
+            type = (a.mime ?: "application/octet-stream").toMediaTypeOrNull(),
+            length = known ?: -1L,
+            open = { resolver.openInputStream(a.uri) ?: throw IOException("Can't read ${a.name}") },
+            onProgress = { sent, total ->
+                if (total > 0) {
+                    val pct = (sent * 100 / total).toInt()
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        updateAttachment(a.key) { it.copy(progress = pct / 100f) }
+                    }
+                }
+            },
+        )
+        uploadJobs[a.key] = viewModelScope.launch {
+            try {
+                val info = api.uploadAttachment(sessionId, a.name, body)
+                updateAttachment(a.key) { it.copy(state = UploadState.Done, path = info.path, progress = 1f, size = it.size ?: info.size) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateAttachment(a.key) { it.copy(state = UploadState.Failed, error = e.message ?: "Upload failed") }
+            } finally {
+                if (uploadJobs[a.key] == coroutineContext[Job]) uploadJobs.remove(a.key)
+            }
+        }
+    }
+
+    // ---- Send
+
+    /** Sends the draft with any attachments, first waiting for uploads still in flight. */
+    fun send(onSent: () -> Unit) {
+        if (draft.value.isBlank() && _attachments.value.isEmpty()) return
+        if (_sending.value) return
+        val api = api() ?: return
+        _sending.value = true
         viewModelScope.launch {
-            runCatching { api.sendPrompt(sessionId, text) }
+            uploadJobs.values.toList().joinAll()
+            val atts = _attachments.value
+            if (atts.any { it.path == null }) {
+                _sending.value = false
+                repo.post("An attachment didn't upload. Retry or remove it, then send again.")
+                return@launch
+            }
+            val text = draft.value.trim()
+            if (text.isEmpty() && atts.isEmpty()) {
+                _sending.value = false
+                return@launch
+            }
+            val paths = atts.mapNotNull { it.path }
+            val shown = AttachmentText.compose(text, paths)
+            draft.value = ""
+            _attachments.value = emptyList()
+            userTurnsAtSend = _chat.value?.turns?.count { it.role == "user" } ?: 0
+            if (_chat.value?.isWorking != true) {
+                _workingSince.value = System.currentTimeMillis()
+                _workingSeed.value = Random.nextInt(10_000)
+            }
+            _pending.value = _pending.value + shown
+            onSent()
+            val result = runCatching { api.sendPrompt(sessionId, text, paths) }
+            _sending.value = false
+            result
                 .onSuccess {
                     delay(600)
                     loadChat()
                 }
                 .onFailure { e ->
-                    _pending.value = _pending.value - text
+                    _pending.value = _pending.value - shown
                     if (draft.value.isEmpty()) draft.value = text
+                    if (_attachments.value.isEmpty()) _attachments.value = atts
                     repo.post("Couldn't send: ${e.message}")
                 }
             // Never leave a ghost bubble around if the transcript doesn't echo it.
             delay(30_000)
-            _pending.value = _pending.value - text
+            _pending.value = _pending.value - shown
         }
     }
 
     fun approve(yes: Boolean) {
-        repo.session(sessionId)?.let { repo.approve(it, yes) }
+        repo.session(sessionId)?.let { repo.approve(it, yes, hostId) }
         viewModelScope.launch { delay(700); loadChat() }
     }
 
@@ -152,12 +266,12 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
     }
 
     fun selectModel(req: UpdateSessionRequest) {
-        repo.updateSession(sessionId, req, "Couldn't switch model")
+        repo.updateSession(sessionId, req, "Couldn't switch model", hostId)
         viewModelScope.launch { delay(800); loadChat() }
     }
 
     fun loadDiff() {
-        val api = repo.api() ?: return
+        val api = api() ?: return
         viewModelScope.launch {
             _diffLoading.value = true
             runCatching { api.diff(sessionId) }
@@ -172,7 +286,7 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
             _patch.value = null
             return
         }
-        val api = repo.api() ?: return
+        val api = api() ?: return
         _patch.value = GitFilePatch(path, "")
         viewModelScope.launch {
             runCatching { api.filePatch(sessionId, path) }
@@ -186,7 +300,7 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
     }
 
     fun loadSubagents() {
-        val api = repo.api() ?: return
+        val api = api() ?: return
         viewModelScope.launch {
             runCatching { api.subagents(sessionId) }
                 .onSuccess { _subagents.value = it; _subagentsError.value = null }

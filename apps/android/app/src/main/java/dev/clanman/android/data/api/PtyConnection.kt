@@ -1,5 +1,6 @@
 package dev.clanman.android.data.api
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -18,9 +19,11 @@ import kotlin.math.min
 /**
  * The daemon's PTY WebSocket: raw terminal bytes in Binary frames both ways, resize as a
  * Text frame `{"type":"resize","cols":N,"rows":M}`. Reconnects with exponential backoff.
+ * [url] is asked again before every attempt (attempt 0 first), so a reconnect can pick a
+ * different route (e.g. relay instead of direct) for Clanman Connect machines.
  */
 class PtyConnection(
-    private val url: String,
+    private val url: suspend (attempt: Int) -> String,
     private val scope: CoroutineScope,
     private val onBytes: (ByteArray) -> Unit,
 ) {
@@ -46,8 +49,17 @@ class PtyConnection(
             while (true) {
                 _state.value = if (attempt == 0) State.Connecting else _state.value
                 val closed = Channel<String?>(1)
-                val req = Request.Builder().url(url).build()
-                socket = Http.wsClient.newWebSocket(req, object : WebSocketListener() {
+                val target = try {
+                    url(attempt)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    closed.trySend(e.message ?: "no route to this computer")
+                    null
+                }
+                val req = target?.let { runCatching { Request.Builder().url(it).build() }.getOrNull() }
+                if (target != null && req == null) closed.trySend("invalid URL")
+                if (req != null) socket = Http.wsClient.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         attempt = 0
                         _state.value = State.Connected

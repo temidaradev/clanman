@@ -69,17 +69,21 @@ private fun ansiPalette(c: ClanColors): IntArray = listOf(
 fun TerminalTab(repo: ClanmanRepository, session: Session) {
     val c = Clan.colors
     val context = LocalContext.current
-    val host by repo.currentHost.collectAsState()
-    val api = remember(host) { repo.api() }
-    if (api == null) {
+    val currentHost by repo.currentHost.collectAsState()
+    val host = currentHost
+    if (host == null) {
         EmptyState(Icons.Outlined.Keyboard, "No host", "Pick a computer first.")
         return
     }
     val scope = rememberCoroutineScope()
     val view = remember { TerminalSurfaceView(context) }
     val main = remember { Handler(Looper.getMainLooper()) }
-    val connection = remember(api, session.id) {
-        PtyConnection(api.ptyUrl(session.id), scope) { bytes -> main.post { view.feed(bytes) } }
+    // Connect machines keep one connection while their route changes; it re-probes on reconnect.
+    val connectionKey = if (host.connectId != null) host.id else host.id + host.baseUrl
+    val connection = remember(connectionKey, session.id) {
+        PtyConnection({ attempt -> repo.ptyUrl(host, session.id, reprobe = attempt > 0) }, scope) { bytes ->
+            main.post { view.feed(bytes) }
+        }
     }
     val state by connection.state.collectAsState()
     var ctrl by remember { mutableStateOf(false) }
@@ -160,7 +164,9 @@ private fun ReconnectOverlay(state: PtyConnection.State, onRetry: () -> Unit, mo
             )
         }
         if (state is PtyConnection.State.Reconnecting) {
-            state.error?.let { Text(it, color = c.textFaint, fontSize = 11.sp, maxLines = 2) }
+            state.error?.let {
+                Text(it, color = c.textFaint, fontSize = 11.sp, maxLines = 4, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
             if (state.attempt > 1) ClanButton("Retry now", onRetry, kind = ButtonKind.Secondary, height = 30.dp)
         }
     }

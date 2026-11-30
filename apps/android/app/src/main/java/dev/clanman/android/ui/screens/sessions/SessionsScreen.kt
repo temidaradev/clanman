@@ -25,6 +25,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PushPin
@@ -63,10 +65,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.clanman.android.data.api.ConnectApi
+import dev.clanman.android.data.api.RouteKind
 import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.components.Badge
 import dev.clanman.android.ui.components.ButtonKind
 import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.ClanIconButton
@@ -78,6 +83,8 @@ import dev.clanman.android.ui.components.StatusDot
 import dev.clanman.android.ui.components.reachabilityColor
 import dev.clanman.android.ui.components.relativeTime
 import dev.clanman.android.ui.screens.hosts.HostSwitcherSheet
+import dev.clanman.android.ui.screens.hosts.platformIcon
+import dev.clanman.android.ui.screens.hosts.routeTone
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
 import dev.clanman.android.ui.theme.ClanType
@@ -99,36 +106,41 @@ private fun group(sessions: List<Session>): SessionGroups {
     return SessionGroups(attention, pinned, projects, byRecent.filter { it.archived })
 }
 
+/** A session together with the machine it runs on. */
+private data class HostSession(val hostId: String, val session: Session)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionsScreen(
     repo: ClanmanRepository,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (hostId: String, sessionId: String) -> Unit,
     onManageHosts: () -> Unit,
 ) {
     val c = Clan.colors
-    val sessions by repo.sessions.collectAsState()
     val host by repo.currentHost.collectAsState()
+    val hosts by repo.hosts.collectAsState()
+    val multi by repo.multiHost.collectAsState()
+    val byHost by repo.sessionsByHost.collectAsState()
+    val errors by repo.errorsByHost.collectAsState()
     val hostStatus by repo.hostStatus.collectAsState()
-    val error by repo.sessionsError.collectAsState()
+    val routes by repo.connect.routes.collectAsState()
+    val devices by repo.connect.devices.collectAsState()
     val refreshing by repo.refreshing.collectAsState()
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var showArchived by rememberSaveable { mutableStateOf(false) }
+    var openArchived by remember { mutableStateOf(setOf<String>()) }
     var showSwitcher by remember { mutableStateOf(false) }
     var showNew by remember { mutableStateOf(false) }
-    var renaming by remember { mutableStateOf<Session?>(null) }
-    var ending by remember { mutableStateOf<Session?>(null) }
+    var renaming by remember { mutableStateOf<HostSession?>(null) }
+    var ending by remember { mutableStateOf<HostSession?>(null) }
+    var moving by remember { mutableStateOf<HostSession?>(null) }
     val focus = remember { FocusRequester() }
 
-    val groups = remember(sessions) { group(sessions) }
-    val results = remember(sessions, query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) emptyList() else sessions.filter {
-            it.name.lowercase().contains(q) || it.project.lowercase().contains(q) ||
-                (it.branch?.lowercase()?.contains(q) == true) || it.harness.contains(q)
-        }
-    }
+    // Single host: just the open one. All-machines list: every host, in host order.
+    val shown = if (multi) hosts else listOfNotNull(host)
+    val q = query.trim().lowercase()
+    fun matches(s: Session) = s.name.lowercase().contains(q) || s.project.lowercase().contains(q) ||
+        (s.branch?.lowercase()?.contains(q) == true) || s.harness.contains(q)
 
     Box(Modifier.fillMaxSize().background(c.canvas)) {
         Column(Modifier.fillMaxSize()) {
@@ -147,9 +159,19 @@ fun SessionsScreen(
                 ) {
                     Text("Sessions", style = ClanType.pageTitle, color = c.text)
                     Spacer(Modifier.width(10.dp))
-                    Dot(reachabilityColor(host?.let { hostStatus[it.id]?.reachability }))
-                    Spacer(Modifier.width(6.dp))
-                    Text(host?.name ?: "No host", color = c.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    if (multi) {
+                        Text(if (hosts.size == 1) "1 computer" else "${hosts.size} computers", color = c.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    } else {
+                        Dot(reachabilityColor(host?.let { hostStatus[it.id]?.reachability }))
+                        Spacer(Modifier.width(6.dp))
+                        Text(host?.name ?: "No host", color = c.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        host?.connectId?.let { cid ->
+                            routes[cid]?.let { r ->
+                                Spacer(Modifier.width(6.dp))
+                                Badge(r.kind.label, routeTone(r.kind))
+                            }
+                        }
+                    }
                     Icon(Icons.Outlined.UnfoldMore, "Switch host", tint = c.textFaint, modifier = Modifier.size(16.dp))
                 }
                 Spacer(Modifier.weight(1f))
@@ -164,80 +186,94 @@ fun SessionsScreen(
                 ClanTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = "Search sessions",
+                    placeholder = if (multi) "Search sessions on all computers" else "Search sessions",
                     leading = { Icon(Icons.Outlined.Search, null, tint = c.textFaint, modifier = Modifier.size(16.dp)) },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).focusRequester(focus),
                 )
                 androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
             }
-            if (error != null && host != null) ReconnectBanner(host!!.name, error!!) { repo.refreshSessions() }
+            val shared by repo.shareInbox.collectAsState()
+            if (shared.isNotEmpty()) {
+                SharedBanner(shared.size, onDismiss = { repo.shareInbox.value = emptyList() })
+            }
+            val singleError = host?.let { errors[it.id] }
+            if (!multi && singleError != null && host != null) ReconnectBanner(host!!.name, singleError) { repo.refreshSessions(reprobe = true) }
 
             PullToRefreshBox(
                 isRefreshing = refreshing,
-                onRefresh = { repo.refreshSessions() },
+                onRefresh = { repo.refreshAll() },
                 modifier = Modifier.fillMaxSize(),
             ) {
                 LazyColumn(
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 96.dp),
                 ) {
-                    val row: @Composable (Session) -> Unit = { s ->
-                        SwipeableSessionRow(
-                            session = s,
-                            onOpen = { onOpenSession(s.id) },
-                            onPin = { repo.updateSession(s.id, UpdateSessionRequest(pinned = !s.pinned)) },
-                            onArchive = { repo.updateSession(s.id, UpdateSessionRequest(archived = !s.archived)) },
-                            onApprove = { yes -> repo.approve(s, yes) },
-                            onRename = { renaming = s },
-                            onEnd = { ending = s },
-                        )
-                    }
-                    if (query.isNotBlank()) {
-                        section("results", "Results", results, row)
-                        if (results.isEmpty()) item("no-results") {
-                            Text("No sessions match \"$query\".", color = c.textFaint, style = ClanType.body, modifier = Modifier.padding(16.dp))
+                    var anyResults = false
+                    var anySessions = false
+                    shown.forEach { h ->
+                        val list = byHost[h.id].orEmpty()
+                        val row: @Composable (Session) -> Unit = { s ->
+                            SwipeableSessionRow(
+                                session = s,
+                                onOpen = { onOpenSession(h.id, s.id) },
+                                onPin = { repo.updateSession(s.id, UpdateSessionRequest(pinned = !s.pinned), hostId = h.id) },
+                                onArchive = { repo.updateSession(s.id, UpdateSessionRequest(archived = !s.archived), hostId = h.id) },
+                                onApprove = { yes -> repo.approve(s, yes, hostId = h.id) },
+                                onRename = { renaming = HostSession(h.id, s) },
+                                onEnd = { ending = HostSession(h.id, s) },
+                                onContinue = if (hosts.size > 1) ({ moving = HostSession(h.id, s) }) else null,
+                            )
                         }
-                    } else {
-                        if (sessions.isEmpty() && error == null) {
-                            item("empty") {
-                                EmptyState(
-                                    icon = Icons.Outlined.Terminal,
-                                    title = "No sessions yet",
-                                    description = "Start an agent in a workspace on ${host?.name ?: "this computer"}.",
-                                    action = { ClanButton("New session", { showNew = true }, kind = ButtonKind.Primary, icon = Icons.Outlined.Add) },
+                        val results = if (q.isEmpty()) emptyList() else list.filter(::matches)
+                        if (q.isNotEmpty() && results.isEmpty()) return@forEach
+                        anyResults = anyResults || results.isNotEmpty()
+                        anySessions = anySessions || list.isNotEmpty()
+                        if (multi) {
+                            item("m-${h.id}") {
+                                val device = h.connectId?.let { cid -> devices.firstOrNull { it.hostId == cid } }
+                                MachineHeader(
+                                    name = h.name,
+                                    icon = device?.let { platformIcon(it.platform) } ?: Icons.Outlined.Computer,
+                                    dot = when {
+                                        hostStatus[h.id] != null -> reachabilityColor(hostStatus[h.id]?.reachability)
+                                        device != null && ConnectApi.isOnline(device.lastSeen) -> c.green
+                                        else -> c.border
+                                    },
+                                    route = if (h.connectId != null) routes[h.connectId]?.kind else RouteKind.Direct,
+                                    count = list.count { !it.archived },
+                                    open = h.id == host?.id,
+                                    error = errors[h.id],
+                                    onClick = { repo.selectHost(h.id) },
+                                    onRetry = { repo.selectHost(h.id); repo.refreshSessions(reprobe = true) },
                                 )
                             }
                         }
-                        section("attention", "Needs attention", groups.attention, row)
-                        section("pinned", "Pinned", groups.pinned, row)
-                        groups.projects.forEach { (project, list) -> section("p-$project", project, list, row) }
-                        if (groups.archived.isNotEmpty()) {
-                            item("archived-header") {
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(ClanRadius.row))
-                                        .clickable { showArchived = !showArchived }
-                                        .padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("Archived", style = ClanType.label.copy(fontWeight = FontWeight.SemiBold), color = c.textFaint)
-                                    Spacer(Modifier.width(4.dp))
-                                    Icon(
-                                        Icons.Outlined.ExpandMore,
-                                        null,
-                                        tint = c.textFaint,
-                                        modifier = Modifier.size(14.dp).rotate(if (showArchived) 0f else -90f),
-                                    )
-                                    Spacer(Modifier.weight(1f))
-                                    if (!showArchived) Text("${groups.archived.size}", color = c.textFaint, fontSize = 11.sp)
-                                }
-                            }
-                            if (showArchived) {
-                                items(groups.archived, key = { "archived-${it.id}" }) { s ->
-                                    Box(Modifier.alpha(0.7f)) { row(s) }
-                                }
-                            }
+                        val prefix = h.id
+                        if (q.isNotEmpty()) {
+                            section("$prefix-results", if (multi) null else "Results", results, row)
+                        } else {
+                            sessionGroups(
+                                prefix = prefix,
+                                list = list,
+                                row = row,
+                                archivedOpen = prefix in openArchived,
+                                onToggleArchived = { openArchived = if (prefix in openArchived) openArchived - prefix else openArchived + prefix },
+                            )
+                        }
+                    }
+                    if (q.isNotEmpty() && !anyResults) item("no-results") {
+                        Text("No sessions match \"$query\".", color = c.textFaint, style = ClanType.body, modifier = Modifier.padding(16.dp))
+                    }
+                    // No empty state when every machine failed: their errors say what to do.
+                    val anyReachable = if (multi) shown.any { errors[it.id] == null } else singleError == null
+                    if (q.isEmpty() && !anySessions && anyReachable) {
+                        item("empty") {
+                            EmptyState(
+                                icon = Icons.Outlined.Terminal,
+                                title = "No sessions yet",
+                                description = "Start an agent in a workspace on ${host?.name ?: "this computer"}.",
+                                action = { ClanButton("New session", { showNew = true }, kind = ButtonKind.Primary, icon = Icons.Outlined.Add) },
+                            )
                         }
                     }
                 }
@@ -260,40 +296,166 @@ fun SessionsScreen(
         NewSessionSheet(
             repo = repo,
             onDismiss = { showNew = false },
-            onCreated = { s -> showNew = false; onOpenSession(s.id) },
+            onCreated = { hostId, s -> showNew = false; onOpenSession(hostId, s.id) },
         )
     }
-    renaming?.let { s ->
-        RenameDialog(s.name, onDismiss = { renaming = null }) { name ->
-            repo.updateSession(s.id, UpdateSessionRequest(name = name), "Couldn't rename")
+    renaming?.let { r ->
+        RenameDialog(r.session.name, onDismiss = { renaming = null }) { name ->
+            repo.updateSession(r.session.id, UpdateSessionRequest(name = name), "Couldn't rename", hostId = r.hostId)
             renaming = null
         }
     }
-    ending?.let { s ->
+    moving?.let { r ->
+        ContinueOnDialog(
+            repo = repo,
+            sourceHostId = r.hostId,
+            session = r.session,
+            onDismiss = { moving = null },
+            onDone = { target, id -> moving = null; onOpenSession(target, id) },
+        )
+    }
+    ending?.let { r ->
         AlertDialog(
             onDismissRequest = { ending = null },
             containerColor = c.surface,
-            title = { Text("End ${s.name}?", color = c.text) },
+            title = { Text("End ${r.session.name}?", color = c.text) },
             text = { Text("This kills the tmux session and the agent running in it.", color = c.textMuted) },
             confirmButton = {
-                TextButton(onClick = { repo.deleteSession(s.id); ending = null }) { Text("End session", color = c.red) }
+                TextButton(onClick = { repo.deleteSession(r.session.id, hostId = r.hostId); ending = null }) { Text("End session", color = c.red) }
             },
             dismissButton = { TextButton(onClick = { ending = null }) { Text("Cancel", color = c.textMuted) } },
         )
     }
 }
 
+/** One machine's sessions: Needs attention, Pinned, one group per project, then a collapsible Archived. */
+private fun LazyListScope.sessionGroups(
+    prefix: String,
+    list: List<Session>,
+    row: @Composable (Session) -> Unit,
+    archivedOpen: Boolean,
+    onToggleArchived: () -> Unit,
+) {
+    val groups = group(list)
+    section("$prefix-attention", "Needs attention", groups.attention, row)
+    section("$prefix-pinned", "Pinned", groups.pinned, row)
+    groups.projects.forEach { (project, sessions) -> section("$prefix-p-$project", project, sessions, row) }
+    if (groups.archived.isEmpty()) return
+    item("$prefix-archived-header") {
+        val c = Clan.colors
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(ClanRadius.row))
+                .clickable(onClick = onToggleArchived)
+                .padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Archived", style = ClanType.label.copy(fontWeight = FontWeight.SemiBold), color = c.textFaint)
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Outlined.ExpandMore,
+                null,
+                tint = c.textFaint,
+                modifier = Modifier.size(14.dp).rotate(if (archivedOpen) 0f else -90f),
+            )
+            Spacer(Modifier.weight(1f))
+            if (!archivedOpen) Text("${groups.archived.size}", color = c.textFaint, fontSize = 11.sp)
+        }
+    }
+    if (archivedOpen) {
+        items(groups.archived, key = { "$prefix-archived-${it.id}" }) { s ->
+            Box(Modifier.alpha(0.7f)) { row(s) }
+        }
+    }
+}
+
 private fun LazyListScope.section(
     key: String,
-    title: String,
+    title: String?,
     list: List<Session>,
     row: @Composable (Session) -> Unit,
 ) {
     if (list.isEmpty()) return
-    item("h-$key") {
+    if (title != null) item("h-$key") {
         SectionLabel(title, Modifier.padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 6.dp))
     }
     items(list, key = { "$key-${it.id}" }) { row(it) }
+}
+
+/** Machine header in the all-machines list: icon, name, online dot, route badge, count, error. */
+@Composable
+private fun MachineHeader(
+    name: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    dot: androidx.compose.ui.graphics.Color,
+    route: RouteKind?,
+    count: Int,
+    open: Boolean,
+    error: String?,
+    onClick: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val c = Clan.colors
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp)
+            .clip(RoundedCornerShape(ClanRadius.row))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, tint = c.textMuted, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                name,
+                color = c.text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(8.dp))
+            Dot(dot)
+            if (route != null) {
+                Spacer(Modifier.width(8.dp))
+                Badge(route.label, routeTone(route))
+            }
+            Spacer(Modifier.weight(1f))
+            if (open) {
+                Icon(Icons.Outlined.Check, "Open computer (new sessions start here)", tint = c.accent, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(6.dp))
+            }
+            if (count > 0) Text("$count", color = c.textFaint, fontSize = 11.sp)
+        }
+        if (error != null) {
+            Row(Modifier.padding(start = 24.dp, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.WifiOff, null, tint = c.textFaint, modifier = Modifier.size(12.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(error, color = c.textFaint, style = ClanType.meta, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                TextButton(onClick = onRetry) { Text("Retry", color = c.accent, fontSize = 12.sp) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SharedBanner(count: Int, onDismiss: () -> Unit) {
+    val c = Clan.colors
+    Row(
+        Modifier.fillMaxWidth().background(c.accentSoft).padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            if (count == 1) "1 shared image: open a session to attach it." else "$count shared images: open a session to attach them.",
+            color = c.text,
+            style = ClanType.meta,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onDismiss) { Text("Discard", color = c.textMuted, fontSize = 12.sp) }
+    }
 }
 
 @Composable
@@ -323,6 +485,7 @@ private fun SwipeableSessionRow(
     onApprove: (Boolean) -> Unit,
     onRename: () -> Unit,
     onEnd: () -> Unit,
+    onContinue: (() -> Unit)? = null,
 ) {
     val c = Clan.colors
     val state = rememberSwipeToDismissBoxState()
@@ -361,7 +524,7 @@ private fun SwipeableSessionRow(
             }
         },
     ) {
-        SessionRow(session, onOpen, onPin, onArchive, onApprove, onRename, onEnd)
+        SessionRow(session, onOpen, onPin, onArchive, onApprove, onRename, onEnd, onContinue)
     }
 }
 
@@ -375,6 +538,7 @@ private fun SessionRow(
     onApprove: (Boolean) -> Unit,
     onRename: () -> Unit,
     onEnd: () -> Unit,
+    onContinue: (() -> Unit)?,
 ) {
     val c = Clan.colors
     var menu by remember { mutableStateOf(false) }
@@ -437,6 +601,9 @@ private fun SessionRow(
             DropdownMenuItem(text = { Text(if (session.pinned) "Unpin" else "Pin", color = c.text) }, onClick = { menu = false; onPin() })
             DropdownMenuItem(text = { Text(if (session.archived) "Unarchive" else "Archive", color = c.text) }, onClick = { menu = false; onArchive() })
             DropdownMenuItem(text = { Text("Rename", color = c.text) }, onClick = { menu = false; onRename() })
+            if (onContinue != null) {
+                DropdownMenuItem(text = { Text("Continue on…", color = c.text) }, onClick = { menu = false; onContinue() })
+            }
             DropdownMenuItem(text = { Text("End session…", color = c.red) }, onClick = { menu = false; onEnd() })
         }
     }

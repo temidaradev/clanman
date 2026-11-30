@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.Host
+import dev.clanman.android.data.model.SyncAccount
+import dev.clanman.android.data.model.SyncDevice
 import dev.clanman.android.ui.theme.ThemeId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -31,7 +33,7 @@ data class AppSettings(
     val showTips: Boolean = true,
     val showElapsed: Boolean = true,
     val mirrorAgentStatus: Boolean = true,
-    val pollSeconds: Int = 3,
+    val pollSeconds: Int = 4,
 ) {
     val effectiveVerbs get() = verbs.ifEmpty { DEFAULT_VERBS }
 
@@ -68,10 +70,14 @@ class SettingsStore(private val context: Context) {
         val hosts = stringPreferencesKey("hosts")
         val currentHost = stringPreferencesKey("current_host")
         val onboarded = booleanPreferencesKey("onboarded")
+        val connectServer = stringPreferencesKey("connect_server")
+        val connectAccount = stringPreferencesKey("connect_account")
+        val connectDevices = stringPreferencesKey("connect_devices")
     }
 
     private val listSer = ListSerializer(String.serializer())
     private val hostsSer = ListSerializer(Host.serializer())
+    private val devicesSer = ListSerializer(SyncDevice.serializer())
 
     val settings: Flow<AppSettings> = context.clanDataStore.data.map { p ->
         AppSettings(
@@ -82,7 +88,7 @@ class SettingsStore(private val context: Context) {
             showTips = p[K.showTips] ?: true,
             showElapsed = p[K.showElapsed] ?: true,
             mirrorAgentStatus = p[K.mirror] ?: true,
-            pollSeconds = (p[K.poll] ?: 3).coerceIn(1, 30),
+            pollSeconds = (p[K.poll] ?: 4).coerceIn(1, 30),
         )
     }
 
@@ -92,6 +98,15 @@ class SettingsStore(private val context: Context) {
 
     val currentHostId: Flow<String?> = context.clanDataStore.data.map { it[K.currentHost] }
     val onboarded: Flow<Boolean> = context.clanDataStore.data.map { it[K.onboarded] ?: false }
+
+    /** Clanman Connect: the remembered server URL, signed-in account and last device list. */
+    val connectServer: Flow<String?> = context.clanDataStore.data.map { it[K.connectServer] }
+    val connectAccount: Flow<SyncAccount?> = context.clanDataStore.data.map { p ->
+        p[K.connectAccount]?.let { runCatching { ClanJson.decodeFromString(SyncAccount.serializer(), it) }.getOrNull() }
+    }
+    val connectDevices: Flow<List<SyncDevice>> = context.clanDataStore.data.map { p ->
+        p[K.connectDevices]?.let { runCatching { ClanJson.decodeFromString(devicesSer, it) }.getOrNull() } ?: emptyList()
+    }
 
     private fun decodeList(s: String) = runCatching { ClanJson.decodeFromString(listSer, s) }.getOrNull()
 
@@ -119,5 +134,10 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveHosts(hosts: List<Host>) = set { it[K.hosts] = ClanJson.encodeToString(hostsSer, hosts) }
+    suspend fun setConnectServer(url: String) = set { it[K.connectServer] = url }
+    suspend fun setConnectAccount(a: SyncAccount?) = set {
+        if (a == null) it.remove(K.connectAccount) else it[K.connectAccount] = ClanJson.encodeToString(SyncAccount.serializer(), a)
+    }
+    suspend fun setConnectDevices(d: List<SyncDevice>) = set { it[K.connectDevices] = ClanJson.encodeToString(devicesSer, d) }
     suspend fun setCurrentHost(id: String?) = set { if (id == null) it.remove(K.currentHost) else it[K.currentHost] = id }
 }

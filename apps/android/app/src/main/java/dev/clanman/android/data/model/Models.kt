@@ -203,7 +203,22 @@ data class UpdateSessionRequest(
 data class SendKeysRequest(val keys: String, @EncodeDefault val enter: Boolean = true)
 
 @Serializable
-data class SendPromptRequest(val prompt: String)
+data class SendPromptRequest(
+    val prompt: String,
+    /** Paths returned by `POST /sessions/{id}/attachments`; omitted when empty. */
+    val attachments: List<String> = emptyList(),
+)
+
+/** A file uploaded for a session (`POST /api/v1/sessions/{id}/attachments`). */
+@Serializable
+data class AttachmentInfo(
+    val name: String = "",
+    /** Absolute path on the session's machine (inside `.clanman/attachments/`). */
+    val path: String = "",
+    val size: Long = 0,
+    val mime: String? = null,
+    @SerialName("is_image") val isImage: Boolean = false,
+)
 
 // ---------------------------------------------------------------- Chat
 
@@ -330,12 +345,84 @@ data class RemoteHostsResponse(
     @SerialName("tailscale_login") val tailscaleLogin: String? = null,
 )
 
+/** `GET /api/v1/harnesses`: an agent CLI on that machine and whether it's installed / logged in. */
+@Serializable
+data class HarnessInfo(
+    @Serializable(with = HarnessSerializer::class) val kind: String,
+    @SerialName("display_name") val displayName: String = "",
+    val available: Boolean = false,
+    @SerialName("logged_in") val loggedIn: Boolean = false,
+    @SerialName("auth_summary") val authSummary: String? = null,
+)
+
+/** `GET /api/v1/profiles` (only the fields the form needs). */
+@Serializable
+data class ProviderProfile(
+    val id: String,
+    val name: String = "",
+    val description: String? = null,
+)
+
+/** `POST /api/v1/sessions/import` result: the continued session and anything to look at. */
+@Serializable
+data class ImportSessionResponse(
+    val session: Session,
+    @SerialName("workspace_path") val workspacePath: String = "",
+    val warnings: List<String> = emptyList(),
+)
+
+// ---------------------------------------------------------------- Clanman Connect (sync server)
+
+@Serializable
+data class SyncAccount(
+    val id: String = "",
+    val email: String = "",
+    val name: String = "",
+    val provider: String = "",
+)
+
+/** One machine registered on the account (`GET /api/v1/devices`). */
+@Serializable
+data class SyncDevice(
+    @SerialName("host_id") val hostId: String = "",
+    val hostname: String = "",
+    val platform: String = "",
+    val endpoints: List<String> = emptyList(),
+    @SerialName("last_seen") val lastSeen: String? = null,
+)
+
+@Serializable
+data class OAuthStartRequest(val hostname: String)
+
+@Serializable
+data class OAuthStartResponse(
+    @SerialName("device_code") val deviceCode: String,
+    @SerialName("user_code") val userCode: String,
+    @SerialName("verification_url") val verificationUrl: String,
+    @SerialName("expires_at") val expiresAt: String? = null,
+)
+
+@Serializable
+data class OAuthPollRequest(@SerialName("device_code") val deviceCode: String)
+
+@Serializable
+data class OAuthPollResponse(
+    val completed: Boolean = false,
+    @SerialName("access_token") val accessToken: String? = null,
+    val account: SyncAccount? = null,
+)
+
 // ---------------------------------------------------------------- Hosts (local)
 
-/** A daemon the phone knows about. The token lives in Keystore-encrypted storage, not here. */
+/**
+ * A daemon the phone knows about. The token lives in Keystore-encrypted storage, not here.
+ * [connectId] is set for machines that come from a Clanman Connect account (never persisted
+ * in the manual host list); their [baseUrl] is the route currently in use.
+ */
 @Serializable
 data class Host(
     val id: String,
     val name: String,
     val baseUrl: String,
+    val connectId: String? = null,
 )
