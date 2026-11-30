@@ -45,6 +45,8 @@ pub enum AuthKind {
     Local,
     /// An account token from another machine signed in to the same Clanman account.
     Account,
+    /// Another machine on the tailnet, logged in as the same Tailscale user.
+    Tailnet,
 }
 
 /// Bearer token auth middleware for `clanmand`.
@@ -87,6 +89,18 @@ pub async fn require_auth(
             req.extensions_mut().insert(kind);
             return next.run(req).await;
         }
+    }
+
+    // Zero-config remote access: same Tailscale user on the other end.
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    if let Some(ip) = peer_ip
+        && st.remote.verify_tailnet_peer(ip).await
+    {
+        req.extensions_mut().insert(AuthKind::Tailnet);
+        return next.run(req).await;
     }
 
     (

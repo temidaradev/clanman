@@ -663,9 +663,9 @@ impl ClanmanApp {
                     .justify_between()
                     .child(ui::card_header(
                         Some((IconName::Cloud, t.accent())),
-                        "Account sync",
+                        "Advanced: self-hosted sync server",
                         Some(
-                            "Sign in with OAuth device login to sync hosts across devices.".into(),
+                            "Only for machines that can't use Tailscale. Run clanman-sync somewhere every machine can reach.".into(),
                         ),
                         &t,
                     ))
@@ -1072,6 +1072,7 @@ impl ClanmanApp {
                             "Drive your sessions from anywhere: account sync, direct transports, and mobile pairing.",
                             &t,
                         ))
+                        .child(self.render_machines_card(cx))
                         .child(sync_card)
                         .children(transports)
                         .children(pairing),
@@ -1373,5 +1374,122 @@ impl ClanmanApp {
                         .child(about_card),
                 ),
             )
+    }
+
+    /// "Your machines": zero-config discovery over Tailscale (same Tailscale user)
+    /// plus any sync-server hosts, each with a Connect button.
+    fn render_machines_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let hosts = self.hosts.clone();
+        let ts_running = hosts.as_ref().is_some_and(|h| h.tailscale_running);
+        let ts_login = hosts.as_ref().and_then(|h| h.tailscale_login.clone());
+        let machines: Vec<clanman_protocol::RemoteHost> =
+            hosts.map(|h| h.hosts).unwrap_or_default();
+        let active_id = self.active_host.as_ref().map(|h| h.host_id.clone());
+
+        ui::card(&t)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(ui::card_header(
+                        Some((IconName::Monitor, t.accent())),
+                        "Your machines",
+                        Some(if ts_running {
+                            format!(
+                                "Connected as {} via Tailscale. No sign-in needed.",
+                                ts_login.unwrap_or_else(|| "your Tailscale account".into())
+                            )
+                            .into()
+                        } else {
+                            "Start Tailscale on each computer with the same login to see them here.".into()
+                        }),
+                        &t,
+                    ))
+                    .child(
+                        ui::button("machines-refresh", Some(IconName::RefreshCw), "Rescan", Btn::Ghost, &t)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_hosts(cx))),
+                    ),
+            )
+            .when(!ts_running, |el| {
+                el.child(ui::callout(
+                    IconName::Info,
+                    t.accent(),
+                    "Clanman uses your Tailscale login as your account: machines logged in as the same Tailscale user can see and drive each other's sessions. Install Tailscale on both computers, sign in with the same account, and run clanmand on each.",
+                    &t,
+                ))
+                .child(
+                    div().flex().gap_2().child(
+                        ui::button("open-tailscale", Some(IconName::ExternalLink), "Get Tailscale", Btn::Secondary, &t)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("https://tailscale.com/download");
+                            })),
+                    ),
+                )
+            })
+            .child(div().flex().flex_col().children(machines.into_iter().map(|h| {
+                let driving = active_id.as_deref() == Some(h.host_id.as_str());
+                let target = h.clone();
+                let connect_id = SharedString::from(format!("machine-connect-{}", h.host_id));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(t.border())
+                    .child(ui::icon(
+                        if h.platform.contains("ios") || h.platform.contains("android") {
+                            IconName::Smartphone
+                        } else {
+                            IconName::Monitor
+                        },
+                        15.0,
+                        t.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().child(h.hostname.clone()))
+                            .child(
+                                div()
+                                    .font_family(ui::MONO)
+                                    .text_xs()
+                                    .text_color(t.text_faint())
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(h.endpoints.first().cloned().unwrap_or_default()),
+                            ),
+                    )
+                    .child(ui::badge(
+                        match h.via.as_str() {
+                            "tailscale" => "Tailscale",
+                            "sync" => "Sync",
+                            _ => "Local",
+                        },
+                        t.text_muted(),
+                        &t,
+                    ))
+                    .child(ui::status_dot(if h.online { t.green() } else { t.text_faint() }, false))
+                    .map(|el| {
+                        if h.is_self {
+                            el.child(ui::badge("This machine", t.accent(), &t))
+                        } else if driving {
+                            el.child(ui::badge("Connected", t.green(), &t))
+                        } else {
+                            el.child(
+                                ui::button(connect_id, Some(IconName::Plug), "Connect", Btn::Secondary, &t)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_host(Some(target.clone()), cx);
+                                    })),
+                            )
+                        }
+                    })
+            })))
     }
 }

@@ -33,6 +33,29 @@ pub struct RemoteManager {
     sync: RwLock<SyncSession>,
     /// Account tokens presented by other machines → (accepted?, checked at).
     token_cache: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Tailscale peer IPs → (same Tailscale user?, checked at).
+    tailnet_cache: Mutex<HashMap<std::net::IpAddr, (bool, Instant)>>,
+    /// Same-user tailnet machines running clanmand (discovery is a few probes).
+    tailnet_hosts_cache: Mutex<Option<(Vec<RemoteHost>, Instant)>>,
+}
+
+/// A same-user Tailscale peer list stays fresh for this long.
+const TAILNET_HOSTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Parsed `tailscale status --json`, just the parts used for identity/discovery.
+struct TailnetSnapshot {
+    self_user_id: i64,
+    self_login: Option<String>,
+    peers: Vec<TailnetPeer>,
+}
+
+struct TailnetPeer {
+    hostname: String,
+    os: String,
+    dns_name: Option<String>,
+    ipv4: Option<String>,
+    online: bool,
+    user_id: i64,
 }
 
 /// How long a verified (or rejected) account token is trusted before re-checking.
@@ -74,7 +97,110 @@ impl RemoteManager {
                 account: saved_account,
             }),
             token_cache: Mutex::new(HashMap::new()),
+            tailnet_cache: Mutex::new(HashMap::new()),
+            tailnet_hosts_cache: Mutex::new(None),
         }
+    }
+
+    /// Zero-config access: accept a request arriving over Tailscale when
+    /// `tailscale whois` says the sender is logged in as the same Tailscale user
+    /// as this machine. Your Tailscale login is your Clanman identity.
+    pub async fn verify_tailnet_peer(&self, ip: std::net::IpAddr) -> bool {
+        if !is_tailscale_ip(ip) {
+            return false;
+        }
+        if let Some((ok, at)) = self.tailnet_cache.lock().unwrap().get(&ip)
+            && at.elapsed() < TOKEN_CACHE_TTL
+        {
+            return *ok;
+        }
+        let Some(snap) = tailnet_snapshot().await else {
+            return false;
+        };
+        let Some(bin) = resolve_binary("tailscale") else {
+            return false;
+        };
+        let ok = match Command::new(bin)
+            .args(["whois", "--json", &ip.to_string()])
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => serde_json::from_slice::<Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v.pointer("/UserProfile/ID").and_then(|id| id.as_i64()))
+                .is_some_and(|id| id == snap.self_user_id),
+            _ => false,
+        };
+        self.tailnet_cache
+            .lock()
+            .unwrap()
+            .insert(ip, (ok, Instant::now()));
+        ok
+    }
+
+    /// Same-user tailnet machines that answer clanmand's health check.
+    async fn tailnet_hosts(&self) -> Vec<RemoteHost> {
+        if let Some((hosts, at)) = self.tailnet_hosts_cache.lock().unwrap().as_ref()
+            && at.elapsed() < TAILNET_HOSTS_TTL
+        {
+            return hosts.clone();
+        }
+        let Some(snap) = tailnet_snapshot().await else {
+            return Vec::new();
+        };
+        let port = self.port;
+        let probes = snap
+            .peers
+            .into_iter()
+            .filter(|p| p.online && p.user_id == snap.self_user_id && p.ipv4.is_some())
+            .map(|p| {
+                let http = self.http.clone();
+                let TailnetPeer {
+                    hostname,
+                    os,
+                    dns_name: dns,
+                    ipv4: ip,
+                    ..
+                } = p;
+                async move {
+                    let ip = ip?;
+                    let url = format!("http://{ip}:{port}");
+                    let ok = tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
+                        http.get(format!("{url}/api/v1/health")).send(),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?
+                    .status()
+                    .is_success();
+                    if !ok {
+                        return None;
+                    }
+                    let mut endpoints = Vec::new();
+                    if let Some(dns) = dns {
+                        endpoints.push(format!("http://{}:{port}", dns.trim_end_matches('.')));
+                    }
+                    endpoints.push(url);
+                    Some(RemoteHost {
+                        host_id: format!("tailscale-{hostname}"),
+                        hostname,
+                        platform: os,
+                        endpoints,
+                        last_seen: Utc::now(),
+                        online: true,
+                        is_self: false,
+                        via: "tailscale".into(),
+                    })
+                }
+            });
+        let hosts: Vec<RemoteHost> = futures_util::future::join_all(probes)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        *self.tailnet_hosts_cache.lock().unwrap() = Some((hosts.clone(), Instant::now()));
+        hosts
     }
 
     /// Accept a bearer token from another machine if the sync server says it
@@ -153,8 +279,40 @@ impl RemoteManager {
                 platform: d.platform,
                 endpoints: d.endpoints,
                 last_seen: d.last_seen,
+                via: "sync".into(),
             })
             .collect();
+
+        // This machine is always listed, signed in or not.
+        if !hosts.iter().any(|h| h.is_self) {
+            hosts.push(RemoteHost {
+                host_id: self.host_id.clone(),
+                hostname: self.hostname.clone(),
+                platform: std::env::consts::OS.to_string(),
+                endpoints: self.collect_endpoints().await,
+                last_seen: now,
+                online: true,
+                is_self: true,
+                via: "local".into(),
+            });
+        }
+        // Same-user Tailscale machines need no sign-in. A sync entry for the same
+        // machine wins only if Tailscale didn't find it.
+        for ts in self.tailnet_hosts().await {
+            let dup = hosts
+                .iter()
+                .any(|h| h.hostname.eq_ignore_ascii_case(&ts.hostname));
+            if !dup {
+                hosts.push(ts);
+            } else if let Some(h) = hosts
+                .iter_mut()
+                .find(|h| !h.is_self && h.hostname.eq_ignore_ascii_case(&ts.hostname))
+            {
+                // Prefer the token-free Tailscale route for a machine found both ways.
+                *h = ts;
+            }
+        }
+        let tailnet = tailnet_snapshot().await;
         // This machine first, then online hosts, then by name.
         hosts.sort_by(|a, b| {
             b.is_self
@@ -167,6 +325,8 @@ impl RemoteManager {
             access_token: snap.access_token,
             sync_server_url: Some(snap.server_url),
             hosts,
+            tailscale_running: tailnet.is_some(),
+            tailscale_login: tailnet.and_then(|t| t.self_login),
         }
     }
 
@@ -346,6 +506,76 @@ impl RemoteManager {
     }
 }
 
+/// Tailscale CGNAT range (100.64.0.0/10) or its IPv6 ULA prefix (fd7a:115c:a1e0::/48).
+fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0b1100_0000) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// `tailscale status --json` when Tailscale is running, else `None`.
+async fn tailnet_snapshot() -> Option<TailnetSnapshot> {
+    let bin = resolve_binary("tailscale")?;
+    let out = Command::new(bin)
+        .args(["status", "--json"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if v.get("BackendState").and_then(|s| s.as_str()) != Some("Running") {
+        return None;
+    }
+    let self_user_id = v.pointer("/Self/UserID")?.as_i64()?;
+    let self_login = v
+        .get("User")
+        .and_then(|u| u.get(self_user_id.to_string()))
+        .and_then(|u| u.get("LoginName"))
+        .and_then(|l| l.as_str())
+        .map(str::to_string);
+    let peers = v
+        .get("Peer")
+        .and_then(|p| p.as_object())
+        .map(|peers| {
+            peers
+                .values()
+                .map(|p| {
+                    let str_of = |k: &str| p.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                    TailnetPeer {
+                        hostname: str_of("HostName").unwrap_or_default(),
+                        os: str_of("OS").unwrap_or_default(),
+                        dns_name: str_of("DNSName"),
+                        ipv4: p
+                            .get("TailscaleIPs")
+                            .and_then(|a| a.as_array())
+                            .and_then(|a| {
+                                a.iter()
+                                    .find_map(|x| x.as_str().filter(|s| s.contains('.')))
+                            })
+                            .map(str::to_string),
+                        online: p.get("Online").and_then(|x| x.as_bool()).unwrap_or(false),
+                        user_id: p.get("UserID").and_then(|x| x.as_i64()).unwrap_or(-1),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(TailnetSnapshot {
+        self_user_id,
+        self_login,
+        peers,
+    })
+}
+
 /// The local address the OS would use for outbound traffic. Connecting a UDP
 /// socket only selects a route; no packet is sent.
 fn primary_lan_ip() -> Option<std::net::IpAddr> {
@@ -402,5 +632,20 @@ async fn detect_cloudflare() -> CloudflareStatus {
         available,
         running: false,
         public_url: std::env::var("CLANMAN_CLOUDFLARE_URL").ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tailscale_ip;
+
+    #[test]
+    fn recognises_tailscale_addresses() {
+        assert!(is_tailscale_ip("100.123.176.23".parse().unwrap()));
+        assert!(is_tailscale_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_tailscale_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_tailscale_ip("10.144.229.213".parse().unwrap()));
+        assert!(is_tailscale_ip("fd7a:115c:a1e0::f34:b017".parse().unwrap()));
+        assert!(!is_tailscale_ip("::1".parse().unwrap()));
     }
 }

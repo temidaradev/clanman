@@ -86,6 +86,10 @@ pub struct RemoteHost {
     pub online: bool,
     /// This daemon's own machine.
     pub is_self: bool,
+    /// How it was found: `"tailscale"` (same Tailscale user, no sign-in needed;
+    /// connect without a token) or `"sync"` (Clanman Sync account; use `access_token`).
+    #[serde(default)]
+    pub via: String,
 }
 
 /// Everything a local app needs to reach the other machines on the account.
@@ -98,4 +102,10 @@ pub struct RemoteHostsResponse {
     pub access_token: Option<String>,
     pub sync_server_url: Option<String>,
     pub hosts: Vec<RemoteHost>,
+    /// Tailscale is up on this machine (enables zero-config discovery + access).
+    #[serde(default)]
+    pub tailscale_running: bool,
+    /// The Tailscale login that acts as your Clanman identity.
+    #[serde(default)]
+    pub tailscale_login: Option<String>,
 }

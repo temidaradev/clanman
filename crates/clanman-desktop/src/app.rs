@@ -60,7 +60,9 @@ pub struct ActiveHost {
     pub host_id: String,
     pub hostname: String,
     pub base_url: String,
-    pub token: String,
+    /// Account token for Clanman Sync hosts; `None` for Tailscale hosts, which
+    /// authorize by Tailscale identity.
+    pub token: Option<String>,
 }
 
 pub struct AttachFailure {
@@ -206,10 +208,16 @@ impl ClanmanApp {
             .masked(true)
         });
 
-        let default_sync =
-            std::env::var("CLANMAN_SYNC_URL").unwrap_or_else(|_| "http://127.0.0.1:7430".into());
-        let input_sync_url =
-            cx.new(|cx| TextInput::new("in-sync-url", "http://127.0.0.1:7430", default_sync, cx));
+        // Only needed for the advanced self-hosted sync server; never default to localhost.
+        let default_sync = std::env::var("CLANMAN_SYNC_URL").unwrap_or_default();
+        let input_sync_url = cx.new(|cx| {
+            TextInput::new(
+                "in-sync-url",
+                "http://your-sync-server:7430",
+                default_sync,
+                cx,
+            )
+        });
 
         let input_orch_name =
             cx.new(|cx| TextInput::new("in-orch-name", "Mission name", "Feature Mission", cx));
@@ -689,7 +697,7 @@ impl ClanmanApp {
     /// machine on the account (authenticated with the account token).
     pub fn api_client(&self) -> ClanmanClient {
         match &self.active_host {
-            Some(h) => ClanmanClient::with_token(h.base_url.clone(), Some(h.token.clone())),
+            Some(h) => ClanmanClient::with_token(h.base_url.clone(), h.token.clone()),
             None => ClanmanClient::new(self.base_url.clone()),
         }
     }
@@ -720,10 +728,21 @@ impl ClanmanApp {
             self.reset_for_host_change(cx);
             return;
         };
-        let Some(token) = self.hosts.as_ref().and_then(|h| h.access_token.clone()) else {
-            self.set_banner("Sign in to Clanman Sync first (Remote & Sync).", true);
-            cx.notify();
-            return;
+        // Tailscale machines authorize by Tailscale identity; sync machines need the token.
+        let token = if host.via == "tailscale" {
+            None
+        } else {
+            match self.hosts.as_ref().and_then(|h| h.access_token.clone()) {
+                Some(t) => Some(t),
+                None => {
+                    self.set_banner(
+                        "That machine was found via a sync server you're no longer signed in to.",
+                        true,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
         };
         self.connecting_host = Some(host.hostname.clone());
         cx.notify();
