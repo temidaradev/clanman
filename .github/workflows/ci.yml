@@ -78,11 +78,10 @@ jobs:
         run: swift build --product ClanmanMac
 
       - name: Build shared UI for iOS Simulator
+        # -quiet prints only warnings and errors, so failures are readable in the log.
         run: |
-          xcodebuild build \
+          xcodebuild build -quiet \
             -scheme ClanmanUI \
             -destination 'generic/platform=iOS Simulator' \
             -skipPackagePluginValidation \
-            CODE_SIGNING_ALLOWED=NO \
-            | tail -n 20
-          test "${PIPESTATUS[0]}" -eq 0
+            CODE_SIGNING_ALLOWED=NO

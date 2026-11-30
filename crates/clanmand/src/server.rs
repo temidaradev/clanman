@@ -212,6 +212,18 @@ async fn update_session(
     if let Err(e) = st.store.upsert_session(&session) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    // Claude chat goes through the live TUI, so switch the model there too.
+    let model_changed = changes.iter().any(|c| c.starts_with("model"));
+    if model_changed
+        && matches!(session.harness, clanman_protocol::HarnessKind::Claude)
+        && st.tmux.pane_alive(&session.tmux_session).await
+    {
+        let model = session.model_override.as_deref().unwrap_or("default");
+        let _ = st
+            .tmux
+            .paste_and_submit(&session.tmux_session, &format!("/model {model}"))
+            .await;
+    }
     if !changes.is_empty() {
         let _ = st.store.append_chat_turn(
             id,

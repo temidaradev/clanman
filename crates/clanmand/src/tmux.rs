@@ -190,6 +190,59 @@ impl TmuxManager {
         Ok(())
     }
 
+    /// True when the session's pane still runs its program (not exited/dead).
+    pub async fn pane_alive(&self, session_name: &str) -> bool {
+        match self
+            .cmd()
+            .args(["display-message", "-p", "-t", session_name, "#{pane_dead}"])
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "0",
+            _ => false,
+        }
+    }
+
+    /// Type `text` into the pane as one bracketed paste (multi-line prompts stay a
+    /// single message) and submit it with Enter.
+    pub async fn paste_and_submit(&self, session_name: &str, text: &str) -> Result<()> {
+        let buffer = format!("clanman-{session_name}");
+        let run = |args: Vec<&str>| {
+            let mut c = self.cmd();
+            c.args(args);
+            c
+        };
+        let out = run(vec!["set-buffer", "-b", &buffer, "--", text])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "tmux set-buffer failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let out = run(vec![
+            "paste-buffer",
+            "-p",
+            "-d",
+            "-b",
+            &buffer,
+            "-t",
+            session_name,
+        ])
+        .output()
+        .await?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "tmux paste-buffer failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        // Let the TUI finish ingesting the paste before submitting.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        self.send_keys(session_name, "", true).await
+    }
+
     pub async fn capture_pane(&self, session_name: &str, last_lines: usize) -> Result<String> {
         let start = format!("-{last_lines}");
         let out = self

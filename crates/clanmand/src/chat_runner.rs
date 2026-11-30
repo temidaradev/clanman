@@ -48,6 +48,61 @@ pub fn spawn_structured_turn(
         ));
     }
 
+    // Claude sessions run an interactive TUI in tmux whose transcript the Chat view
+    // already renders. Send the message *into that TUI* so Chat and Terminal are the
+    // same conversation. Running `claude -p --resume <id>` instead would fork it into
+    // a second, headless agent working on the same repo at the same time.
+    if matches!(session.harness, HarnessKind::Claude) {
+        let tmux = state.tmux.clone();
+        let tmux_name = session.tmux_session.clone();
+        let sid = session.id;
+        let st = state.clone();
+        tokio::spawn(async move {
+            if tmux.pane_alive(&tmux_name).await {
+                // Never type into a dialog (folder trust, permission menu…): Enter
+                // would pick its highlighted option, e.g. "No, exit".
+                let pane = tmux.capture_pane(&tmux_name, 40).await.unwrap_or_default();
+                if !tui_input_ready(&pane) {
+                    let _ = st
+                        .store
+                        .append_chat_turn(sid, ChatRole::User, None, &prompt);
+                    let _ = st.store.append_chat_turn(
+                        sid,
+                        ChatRole::Status,
+                        Some("Error"),
+                        "Claude is waiting on a dialog in the terminal (folder trust or a permission prompt). Answer it in Terminal, then send your message again.",
+                    );
+                    return;
+                }
+                if let Err(e) = tmux.paste_and_submit(&tmux_name, &prompt).await {
+                    let _ = st
+                        .store
+                        .append_chat_turn(sid, ChatRole::User, None, &prompt);
+                    let _ = st.store.append_chat_turn(
+                        sid,
+                        ChatRole::Status,
+                        Some("Error"),
+                        &format!("Couldn't send to the terminal session: {e}"),
+                    );
+                }
+                return;
+            }
+            // TUI has exited: fall back to a structured headless turn.
+            let _ = st
+                .store
+                .append_chat_turn(sid, ChatRole::User, None, &prompt);
+            st.chat.set_working(sid, true);
+            let profile = profile;
+            if let Err(e) = run_claude_stream(&st, &session, profile.as_ref(), &prompt).await {
+                let _ =
+                    st.store
+                        .append_chat_turn(sid, ChatRole::Status, Some("Error"), &e.to_string());
+            }
+            st.chat.set_working(sid, false);
+        });
+        return Ok(());
+    }
+
     // Record the user message immediately
     state
         .store
@@ -908,6 +963,21 @@ pub fn parse_tui_activity(pane: &str) -> TuiActivity {
     }
 }
 
+/// Claude Code's prompt box is a `❯` line framed by two horizontal rules. Menus
+/// (trust dialog, permission prompts) also use `❯` as a cursor, but without the
+/// rules, so this tells "ready for a message" apart from "a dialog is open".
+pub fn tui_input_ready(pane: &str) -> bool {
+    let lines: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let is_rule = |l: &str| l.starts_with('─') && l.chars().all(|c| c == '─');
+    lines
+        .windows(3)
+        .any(|w| is_rule(w[0]) && w[1].starts_with('❯') && is_rule(w[2]))
+}
+
 /// Resolve a workspace to the real directory Claude Code sees as its cwd:
 /// symlinks resolved (`/tmp` → `/private/tmp`) and no trailing slash.
 pub fn canonical_dir(path: &str) -> String {
@@ -959,6 +1029,14 @@ mod tests {
             Some("Synthesizing\u{2026} (32m 36s \u{b7} \u{2193} 105.9k tokens)")
         );
         assert_eq!(a.tip.as_deref(), Some("Use /btw to ask a side question"));
+    }
+
+    #[test]
+    fn detects_prompt_box_vs_dialog() {
+        let prompt = "output\n\u{2500}\u{2500}\u{2500}\n\u{276f}\u{a0}\n\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on\n";
+        assert!(tui_input_ready(prompt));
+        let trust = "\u{2500}\u{2500}\u{2500}\n Accessing workspace:\n Security guide\n \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm\n";
+        assert!(!tui_input_ready(trust));
     }
 
     #[test]
