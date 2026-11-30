@@ -1,6 +1,10 @@
-use clanman_protocol::{AgentRole, HarnessKind, SessionStatus, TMUX_SOCKET_NAME};
+use clanman_protocol::{
+    AgentRole, ApprovalFormat, HarnessKind, Session, SessionStatus, TMUX_SOCKET_NAME,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::app::{ActiveTab, ClanmanApp, InspectorTab};
 
@@ -12,6 +16,7 @@ impl ClanmanApp {
             rgb(0xef4444)
         };
         let proxy_running = self.cliproxy.as_ref().map(|c| c.running).unwrap_or(false);
+        let sync_connected = self.remote.as_ref().map(|r| r.sync_connected).unwrap_or(false);
 
         div()
             .h(px(48.0))
@@ -54,36 +59,52 @@ impl ClanmanApp {
                         }),
                         cx,
                     ))
-                    .child(self.nav_tab("Remote", ActiveTab::Remote, None, cx)),
+                    .child(self.nav_tab(
+                        "Remote & Sync",
+                        ActiveTab::Remote,
+                        Some(if sync_connected {
+                            rgb(0x22c55e)
+                        } else {
+                            rgb(0x6b7280)
+                        }),
+                        cx,
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("open-new-session")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x2563eb))
-                            .hover(|s| s.bg(rgb(0x1d4ed8)))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .child(if self.show_new_session_panel {
-                                "Close Composer"
-                            } else {
-                                "+ New Session"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab = ActiveTab::Sessions;
-                                this.show_new_session_panel = !this.show_new_session_panel;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(self.small_btn(
+                        "toggle-inspector",
+                        if self.inspector_open {
+                            "Hide Inspector"
+                        } else {
+                            "Show Inspector"
+                        },
+                        rgb(0x1b2030),
+                        rgb(0xd4d4d8),
+                        cx.listener(|this, _, _, cx| {
+                            this.inspector_open = !this.inspector_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.small_btn(
+                        "open-new-session",
+                        if self.show_new_session_panel {
+                            "Close Composer"
+                        } else {
+                            "+ New Session"
+                        },
+                        rgb(0x2563eb),
+                        rgb(0xffffff),
+                        cx.listener(|this, _, _, cx| {
+                            this.active_tab = ActiveTab::Sessions;
+                            this.show_new_session_panel = !this.show_new_session_panel;
+                            this.launch_error = None;
+                            cx.notify();
+                        }),
+                    )),
             )
     }
 
@@ -124,9 +145,50 @@ impl ClanmanApp {
     }
 
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_id = self.selected_session_id;
+        let mut attention_sessions: Vec<Session> = Vec::new();
+        let mut by_project: BTreeMap<String, Vec<Session>> = BTreeMap::new();
+
+        for s in &self.sessions {
+            if matches!(s.status, SessionStatus::NeedsAttention { .. }) {
+                attention_sessions.push(s.clone());
+            } else {
+                let project = project_label(&s.workspace_path);
+                by_project.entry(project).or_default().push(s.clone());
+            }
+        }
+
+        let attention_cards: Vec<AnyElement> = attention_sessions
+            .into_iter()
+            .map(|s| self.render_session_card(s, true, cx).into_any_element())
+            .collect();
+        let attention_count = attention_cards.len();
+
+        let project_sections: Vec<AnyElement> = by_project
+            .into_iter()
+            .map(|(project, list)| {
+                let cards: Vec<AnyElement> = list
+                    .into_iter()
+                    .map(|s| self.render_session_card(s, false, cx).into_any_element())
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x71717a))
+                            .child(project.to_uppercase()),
+                    )
+                    .children(cards)
+                    .into_any_element()
+            })
+            .collect();
+
         div()
-            .w(px(270.0))
+            .id("sidebar-scroll")
+            .w(px(276.0))
             .h_full()
             .bg(rgb(0x0f1118))
             .border_r_1()
@@ -134,7 +196,8 @@ impl ClanmanApp {
             .flex()
             .flex_col()
             .p_3()
-            .gap_2()
+            .gap_3()
+            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
@@ -145,98 +208,137 @@ impl ClanmanApp {
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0x9ca3af))
-                            .child(format!("TMUX SESSIONS ({})", self.sessions.len())),
+                            .child(format!("SESSIONS ({})", self.sessions.len())),
                     )
+                    .child(self.small_btn(
+                        "sidebar-refresh",
+                        "Refresh",
+                        rgb(0x1a1e2c),
+                        rgb(0x9ca3af),
+                        cx.listener(|this, _, _, cx| {
+                            this.refresh_all(cx);
+                        }),
+                    )),
+            )
+            // Pinned "Needs Attention" section at the very top
+            .when(attention_count > 0, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xfbbf24))
+                                .child(format!("NEEDS ATTENTION ({attention_count})")),
+                        )
+                        .children(attention_cards),
+                )
+            })
+            // Remaining sessions grouped by Project
+            .children(project_sections)
+    }
+
+    fn render_session_card(
+        &self,
+        session: Session,
+        is_attention: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_selected = self.selected_session_id == Some(session.id);
+        let status_dot = match &session.status {
+            SessionStatus::Running => rgb(0x22c55e),
+            SessionStatus::NeedsAttention { .. } => rgb(0xf59e0b),
+            SessionStatus::Exited { .. } => rgb(0x6b7280),
+            _ => rgb(0x3b82f6),
+        };
+        let prompt_snippet = match &session.status {
+            SessionStatus::NeedsAttention {
+                prompt_snippet,
+                reason,
+                ..
+            } => {
+                let first_line = prompt_snippet
+                    .lines()
+                    .last()
+                    .unwrap_or(reason.as_str())
+                    .trim();
+                Some(first_line.to_string())
+            }
+            _ => None,
+        };
+        let s_click = session.clone();
+
+        div()
+            .id(SharedString::from(format!("sess-{}", session.id)))
+            .p_2p5()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if is_selected {
+                rgb(0x1f2537)
+            } else if is_attention {
+                rgb(0x261c0d)
+            } else {
+                rgb(0x141722)
+            })
+            .hover(|s| s.bg(rgb(0x1b2030)))
+            .border_1()
+            .border_color(if is_selected {
+                rgb(0x3b82f6)
+            } else if is_attention {
+                rgb(0xb45309)
+            } else {
+                rgb(0x202434)
+            })
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_session(&s_click, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(7.0)).rounded_full().bg(status_dot))
                     .child(
                         div()
-                            .id("sidebar-refresh")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x1a1e2c))
-                            .hover(|s| s.bg(rgb(0x252b3d)))
                             .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .cursor_pointer()
-                            .child("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_all(cx);
-                            })),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(session.name.clone()),
                     ),
             )
-            .children(self.sessions.iter().cloned().map(|session| {
-                let is_selected = selected_id == Some(session.id);
-                let status_dot = match session.status {
-                    SessionStatus::Running => rgb(0x22c55e),
-                    SessionStatus::NeedsAttention { .. } => rgb(0xf59e0b),
-                    SessionStatus::Exited { .. } => rgb(0x6b7280),
-                    _ => rgb(0x3b82f6),
-                };
-                let sid = session.id;
-                let s_click = session.clone();
-
+            .child(
                 div()
-                    .id(SharedString::from(format!("sess-{}", session.id)))
-                    .p_2p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if is_selected { rgb(0x1f2537) } else { rgb(0x141722) })
-                    .hover(|s| s.bg(rgb(0x1b2030)))
-                    .border_1()
-                    .border_color(if is_selected { rgb(0x3b82f6) } else { rgb(0x202434) })
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_session(&s_click, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().size(px(7.0)).rounded_full().bg(status_dot))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
-                                            .child(session.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("kill-{sid}")))
-                                    .px_1()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(rgb(0x7f1d1d)).text_color(rgb(0xfca5a5)))
-                                    .text_xs()
-                                    .text_color(rgb(0x71717a))
-                                    .child("x")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.kill_session(sid, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .child(session.harness.as_str().to_uppercase())
-                            .child("•")
-                            .child(session.profile_id.clone().unwrap_or_else(|| "native".into()))
-                            .when_some(session.branch.clone(), |el, br| el.child(format!("• {br}"))),
-                    )
-            }))
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(rgb(0x9ca3af))
+                    .child(session.harness.as_str().to_uppercase())
+                    .child("•")
+                    .child(session.profile_id.clone().unwrap_or_else(|| "native".into()))
+                    .when_some(session.branch.clone(), |el, br| el.child(format!("• {br}"))),
+            )
+            .when_some(prompt_snippet, |el, snippet| {
+                el.child(
+                    div()
+                        .mt_0p5()
+                        .px_1p5()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(0x1c1408))
+                        .text_xs()
+                        .text_color(rgb(0xfde68a))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(snippet),
+                )
+            })
     }
 
     pub fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -251,7 +353,22 @@ impl ClanmanApp {
     fn render_sessions_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self
             .selected_session_id
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .cloned();
+
+        let yes_no_prompt = selected.as_ref().and_then(|s| match &s.status {
+            SessionStatus::NeedsAttention {
+                response_format: Some(ApprovalFormat::YesNo),
+                prompt_snippet,
+                ..
+            } => Some(prompt_snippet.clone()),
+            _ => None,
+        });
+
+        let confirming_this = selected
+            .as_ref()
+            .map(|s| self.confirming_end_session == Some(s.id))
+            .unwrap_or(false);
 
         div()
             .flex_1()
@@ -262,10 +379,12 @@ impl ClanmanApp {
             .when(self.show_new_session_panel, |el| {
                 el.child(self.render_new_session_panel(cx))
             })
-            .when_some(selected, |el, s| {
+            .when_some(selected.clone(), |el, s| {
+                let sid = s.id;
+                let has_wt = s.worktree_path.is_some();
                 el.child(
                     div()
-                        .h(px(36.0))
+                        .h(px(38.0))
                         .w_full()
                         .px_3()
                         .bg(rgb(0x131620))
@@ -279,10 +398,10 @@ impl ClanmanApp {
                                 .text_xs()
                                 .text_color(rgb(0xd4d4d8))
                                 .child(format!(
-                                    "tmux -L {} attach -t {}  |  {}",
+                                    "{}  •  tmux -L {} attach -t {}",
+                                    s.worktree_path.as_deref().unwrap_or(&s.workspace_path),
                                     TMUX_SOCKET_NAME,
                                     s.tmux_session,
-                                    s.worktree_path.as_deref().unwrap_or(&s.workspace_path)
                                 )),
                         )
                         .child(
@@ -291,27 +410,199 @@ impl ClanmanApp {
                                 .items_center()
                                 .gap_2()
                                 .child(self.small_btn(
-                                    "btn-approve",
-                                    "Approve (y)",
-                                    rgb(0x14532d),
-                                    rgb(0x86efac),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.send_quick_keys("y", true, cx);
+                                    "btn-open-prompt",
+                                    "Open prompt",
+                                    rgb(0x1e3a8a),
+                                    rgb(0xbfdbfe),
+                                    cx.listener(|this, _, window, cx| {
+                                        if let Some(term) = &this.active_terminal {
+                                            let fh = term.read(cx).focus_handle();
+                                            window.focus(&fh, cx);
+                                        }
                                     }),
                                 ))
-                                .child(self.small_btn(
-                                    "btn-deny",
-                                    "Deny (n)",
-                                    rgb(0x7f1d1d),
-                                    rgb(0xfca5a5),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.send_quick_keys("n", true, cx);
-                                    }),
-                                )),
+                                .when(yes_no_prompt.is_some(), |el| {
+                                    el.child(self.small_btn(
+                                        "btn-approve",
+                                        "Approve (y)",
+                                        rgb(0x14532d),
+                                        rgb(0x86efac),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.send_quick_keys("y", true, cx);
+                                        }),
+                                    ))
+                                    .child(self.small_btn(
+                                        "btn-deny",
+                                        "Deny (n)",
+                                        rgb(0x7f1d1d),
+                                        rgb(0xfca5a5),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.send_quick_keys("n", true, cx);
+                                        }),
+                                    ))
+                                })
+                                .when(!confirming_this, |el| {
+                                    el.child(self.small_btn(
+                                        "btn-end-session",
+                                        "End session…",
+                                        rgb(0x27272a),
+                                        rgb(0xfca5a5),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.confirming_end_session = Some(sid);
+                                            this.end_remove_worktree = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }),
                         ),
                 )
+                // Confirmation bar for End session…
+                .when(confirming_this, |el| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(0x2b1215))
+                            .border_b_1()
+                            .border_color(rgb(0x991b1b))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(format!(
+                                "End session '{}' and kill tmux session '{}'?",
+                                s.name, s.tmux_session
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(has_wt, |el| {
+                                        el.child(self.small_btn(
+                                            "toggle-rm-wt",
+                                            if self.end_remove_worktree {
+                                                "Remove worktree: YES"
+                                            } else {
+                                                "Remove worktree: NO"
+                                            },
+                                            rgb(0x3f1d20),
+                                            rgb(0xfecaca),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.end_remove_worktree =
+                                                    !this.end_remove_worktree;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .child(self.small_btn(
+                                        "confirm-end-yes",
+                                        "Confirm End",
+                                        rgb(0xdc2626),
+                                        rgb(0xffffff),
+                                        cx.listener(move |this, _, _, cx| {
+                                            let rm_wt = this.end_remove_worktree;
+                                            this.kill_session(sid, rm_wt, cx);
+                                        }),
+                                    ))
+                                    .child(self.small_btn(
+                                        "confirm-end-cancel",
+                                        "Cancel",
+                                        rgb(0x27272a),
+                                        rgb(0xd4d4d8),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.confirming_end_session = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                })
             })
-            .child(if let Some(term) = &self.active_terminal {
+            .child(if let Some(fail) = &self.attach_failure {
+                let retry_sid = fail.session_id;
+                let retry_tmux = fail.tmux_session.clone();
+                let copy_cmd = format!("clanman attach {}", &fail.session_id.simple().to_string()[..8]);
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .gap_3()
+                    .child(
+                        div()
+                            .p_5()
+                            .max_w(px(540.0))
+                            .rounded_md()
+                            .bg(rgb(0x141722))
+                            .border_1()
+                            .border_color(rgb(0x991b1b))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xfca5a5))
+                                    .child("Could not attach embedded terminal"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xd4d4d8))
+                                    .child(fail.error.clone()),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(rgb(0x0b0d12))
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(rgb(0x93c5fd))
+                                    .child(copy_cmd.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.small_btn(
+                                        "retry-attach",
+                                        "Retry Attach",
+                                        rgb(0x2563eb),
+                                        rgb(0xffffff),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.attach_terminal_for_session(
+                                                retry_sid,
+                                                retry_tmux.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(self.small_btn(
+                                        "copy-attach-cmd",
+                                        "Copy `clanman attach`",
+                                        rgb(0x1f2937),
+                                        rgb(0xe4e4e7),
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_cmd.clone(),
+                                            ));
+                                            this.set_banner(
+                                                "Copied `clanman attach` command to clipboard.",
+                                                false,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            } else if let Some(term) = &self.active_terminal {
                 div().flex_1().w_full().child(term.clone()).into_any_element()
             } else {
                 div()
@@ -323,7 +614,7 @@ impl ClanmanApp {
                     .gap_3()
                     .text_color(rgb(0x9ca3af))
                     .child(if self.daemon_online {
-                        "Click '+ New Session' to start Claude, Codex, or Agy inside tmux."
+                        "Click '+ New Session' to start an installed agent inside tmux."
                     } else {
                         "Starting local clanmand daemon..."
                     })
@@ -348,10 +639,36 @@ impl ClanmanApp {
                     .text_color(rgb(0xf4f4f5))
                     .child("NEW TMUX SESSION"),
             )
+            .when_some(self.launch_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(rgb(0x450a0a))
+                        .border_1()
+                        .border_color(rgb(0x991b1b))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(rgb(0xfca5a5))
+                        .child(format!("Launch failed: {err}"))
+                        .child(self.small_btn(
+                            "retry-launch-btn",
+                            "Retry",
+                            rgb(0xdc2626),
+                            rgb(0xffffff),
+                            cx.listener(|this, _, _, cx| {
+                                this.launch_session_from_form(cx);
+                            }),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .gap_3()
+                    .items_end()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
@@ -361,9 +678,18 @@ impl ClanmanApp {
                             .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Workspace Path"))
                             .child(self.input_workspace.clone()),
                     )
+                    .child(self.small_btn(
+                        "browse-folder",
+                        "Browse…",
+                        rgb(0x1f2937),
+                        rgb(0xe4e4e7),
+                        cx.listener(|this, _, _, cx| {
+                            this.pick_workspace_folder(cx);
+                        }),
+                    ))
                     .child(
                         div()
-                            .w(px(200.0))
+                            .w(px(190.0))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -372,7 +698,7 @@ impl ClanmanApp {
                     )
                     .child(
                         div()
-                            .w(px(220.0))
+                            .w(px(210.0))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -380,6 +706,40 @@ impl ClanmanApp {
                             .child(self.input_model_override.clone()),
                     ),
             )
+            // Recent projects quick-pick chips
+            .when(!self.recent_projects.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(rgb(0x71717a)).child("Recent:"))
+                        .children(self.recent_projects.iter().take(5).enumerate().map(
+                            |(idx, proj)| {
+                                let p_clone = proj.clone();
+                                let short = project_label(proj);
+                                div()
+                                    .id(SharedString::from(format!("recent-proj-{idx}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x1b2030))
+                                    .hover(|s| s.bg(rgb(0x273046)))
+                                    .text_xs()
+                                    .text_color(rgb(0x93c5fd))
+                                    .cursor_pointer()
+                                    .child(short)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.input_workspace.update(cx, |i, cx| {
+                                            i.set_value(p_clone.clone(), cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -389,12 +749,13 @@ impl ClanmanApp {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Harness:"))
                             .child(self.harness_pill("Claude", HarnessKind::Claude, cx))
                             .child(self.harness_pill("Codex", HarnessKind::Codex, cx))
                             .child(self.harness_pill("Agy", HarnessKind::Agy, cx))
-                            .child(div().ml_3().text_xs().text_color(rgb(0x9ca3af)).child("Profile:"))
+                            .child(div().ml_2().text_xs().text_color(rgb(0x9ca3af)).child("Profile:"))
                             .children(self.profiles.iter().map(|p| {
                                 let pid = p.id.clone();
                                 let active = self.new_sess_profile_id == pid;
@@ -413,49 +774,38 @@ impl ClanmanApp {
                                         cx.notify();
                                     }))
                             }))
-                            .child(
-                                div()
-                                    .id("wt-check")
-                                    .ml_3()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if self.new_sess_worktree {
-                                        rgb(0x14532d)
-                                    } else {
-                                        rgb(0x1b2030)
-                                    })
-                                    .text_color(rgb(0xe4e4e7))
-                                    .child(if self.new_sess_worktree {
-                                        "Git Worktree: ON"
-                                    } else {
-                                        "Git Worktree: OFF"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.new_sess_worktree = !this.new_sess_worktree;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.small_btn(
+                                "wt-check",
+                                if self.new_sess_worktree {
+                                    "Git Worktree: ON"
+                                } else {
+                                    "Git Worktree: OFF"
+                                },
+                                if self.new_sess_worktree {
+                                    rgb(0x14532d)
+                                } else {
+                                    rgb(0x1b2030)
+                                },
+                                rgb(0xe4e4e7),
+                                cx.listener(|this, _, _, cx| {
+                                    this.new_sess_worktree = !this.new_sess_worktree;
+                                    cx.notify();
+                                }),
+                            )),
                     )
-                    .child(
-                        div()
-                            .id("launch-session-submit")
-                            .px_4()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(rgb(0x22c55e))
-                            .hover(|s| s.bg(rgb(0x16a34a)))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x052e16))
-                            .cursor_pointer()
-                            .child("Launch Session")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.launch_session_from_form(cx);
-                            })),
-                    ),
+                    .child(self.small_btn(
+                        "launch-session-submit",
+                        if self.launching_session {
+                            "Launching…"
+                        } else {
+                            "Launch Session"
+                        },
+                        rgb(0x22c55e),
+                        rgb(0x052e16),
+                        cx.listener(|this, _, _, cx| {
+                            this.launch_session_from_form(cx);
+                        }),
+                    )),
             )
     }
 
@@ -466,6 +816,18 @@ impl ClanmanApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.new_sess_harness == kind;
+        let available = self
+            .harnesses
+            .iter()
+            .find(|h| h.kind == kind)
+            .map(|h| h.available)
+            .unwrap_or(true);
+        let text = if available {
+            label.to_string()
+        } else {
+            format!("{label} (missing)")
+        };
+
         div()
             .id(SharedString::from(format!("h-pill-{label}")))
             .px_2p5()
@@ -473,10 +835,20 @@ impl ClanmanApp {
             .rounded_md()
             .cursor_pointer()
             .text_xs()
-            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
             .bg(if active { rgb(0x3b82f6) } else { rgb(0x1b2030) })
-            .text_color(if active { rgb(0xffffff) } else { rgb(0x9ca3af) })
-            .child(label)
+            .text_color(if active {
+                rgb(0xffffff)
+            } else if available {
+                rgb(0xd4d4d8)
+            } else {
+                rgb(0x71717a)
+            })
+            .child(text)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.new_sess_harness = kind.clone();
                 cx.notify();
@@ -489,12 +861,14 @@ impl ClanmanApp {
         let running = cp.as_ref().map(|c| c.running).unwrap_or(false);
 
         div()
+            .id("cliproxy-scroll")
             .flex_1()
             .h_full()
             .p_5()
             .flex()
             .flex_col()
             .gap_4()
+            .overflow_y_scroll()
             .bg(rgb(0x0b0d12))
             .text_color(rgb(0xe4e4e7))
             .child(
@@ -517,7 +891,7 @@ impl ClanmanApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x9ca3af))
-                                    .child("Auto-discovers ~/.cli-proxy-api/config.yaml, manages local proxy, and opens 1-click OAuth logins."),
+                                    .child("Auto-discovers ~/.cli-proxy-api/config.yaml, connects to local or LAN proxy, and opens 1-click OAuth logins."),
                             ),
                     )
                     .child(
@@ -569,7 +943,6 @@ impl ClanmanApp {
                             }),
                     ),
             )
-            // Custom URL / API Key Connect Card
             .child(
                 div()
                     .p_4()
@@ -631,7 +1004,6 @@ impl ClanmanApp {
                             )),
                     ),
             )
-            // One-click OAuth Subscriptions Card
             .child(
                 div()
                     .p_4()
@@ -691,7 +1063,6 @@ impl ClanmanApp {
                             )),
                     ),
             )
-            // Models & Connected Accounts
             .when_some(cp, |el, st| {
                 el.child(
                     div()
@@ -705,16 +1076,17 @@ impl ClanmanApp {
                         .gap_2()
                         .text_xs()
                         .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .child(format!("DISCOVERED MODELS ({}) — click to prefill", st.available_models.len())),
+                            div().font_weight(FontWeight::BOLD).child(format!(
+                                "DISCOVERED MODELS ({}) — click to prefill",
+                                st.available_models.len()
+                            )),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_1p5()
-                                .children(st.available_models.iter().take(24).map(|m| {
+                                .children(st.available_models.iter().map(|m| {
                                     let model_name = m.clone();
                                     div()
                                         .id(SharedString::from(format!("model-{model_name}")))
@@ -743,12 +1115,14 @@ impl ClanmanApp {
 
     fn render_orchestration_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("orch-scroll")
             .flex_1()
             .h_full()
             .p_5()
             .flex()
             .flex_col()
             .gap_4()
+            .overflow_y_scroll()
             .bg(rgb(0x0b0d12))
             .child(
                 div()
@@ -771,16 +1145,8 @@ impl ClanmanApp {
                         div()
                             .flex()
                             .gap_3()
-                            .child(
-                                div()
-                                    .w(px(220.0))
-                                    .child(self.input_orch_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(self.input_orch_goal.clone()),
-                            )
+                            .child(div().w(px(220.0)).child(self.input_orch_name.clone()))
+                            .child(div().flex_1().child(self.input_orch_goal.clone()))
                             .child(self.small_btn(
                                 "orch-launch-god",
                                 "+ Launch God Agent",
@@ -909,36 +1275,154 @@ impl ClanmanApp {
     }
 
     fn render_remote_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sync_account = self.remote.as_ref().and_then(|r| r.sync_account.clone());
+        let synced_devices = self
+            .remote
+            .as_ref()
+            .map(|r| r.synced_devices.clone())
+            .unwrap_or_default();
+
         div()
+            .id("remote-scroll")
             .flex_1()
             .h_full()
             .p_5()
             .flex()
             .flex_col()
             .gap_4()
+            .overflow_y_scroll()
             .bg(rgb(0x0b0d12))
             .text_color(rgb(0xe4e4e7))
             .child(
                 div()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Remote Control & OAuth Device Sync (T3 Connect-style)"),
+            )
+            // OAuth Account Sync Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(rgb(0x141722))
+                    .border_1()
+                    .border_color(rgb(0x232736))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Remote Control (Tailscale, Cloudflare Tunnel & Account Sync)"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("ACCOUNT SYNC (OAUTH DEVICE LOGIN)"),
+                            )
+                            .when_some(sync_account.clone(), |el, acct| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x86efac))
+                                                .child(format!("Signed in as {} ({})", acct.name, acct.email)),
+                                        )
+                                        .child(self.small_btn(
+                                            "oauth-logout",
+                                            "Sign Out",
+                                            rgb(0x7f1d1d),
+                                            rgb(0xfca5a5),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.logout_sync_oauth(cx);
+                                            }),
+                                        )),
+                                )
+                            }),
                     )
-                    .child(self.small_btn(
-                        "gen-pair-btn",
-                        "Generate Mobile Pairing Token",
-                        rgb(0x2563eb),
-                        rgb(0xffffff),
-                        cx.listener(|this, _, _, cx| {
-                            this.generate_pairing(cx);
-                        }),
-                    )),
+                    .when(sync_account.is_none(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x9ca3af))
+                                                .child("Clanman Sync Server URL"),
+                                        )
+                                        .child(self.input_sync_url.clone()),
+                                )
+                                .child(self.small_btn(
+                                    "oauth-sync-start",
+                                    "Sign in with OAuth",
+                                    rgb(0x2563eb),
+                                    rgb(0xffffff),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.start_sync_oauth(cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    .when_some(self.pending_oauth.clone(), |el, pend| {
+                        el.child(
+                            div()
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(0x172554))
+                                .border_1()
+                                .border_color(rgb(0x3b82f6))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .text_xs()
+                                .child(format!("Device Code: {}", pend.user_code))
+                                .child(format!("Verify in browser: {}", pend.verification_url))
+                                .child("Waiting for browser approval..."),
+                        )
+                    })
+                    .when(!synced_devices.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x9ca3af))
+                                        .child(format!("SYNCED DEVICES ({})", synced_devices.len())),
+                                )
+                                .children(synced_devices.into_iter().map(|d| {
+                                    div()
+                                        .p_2()
+                                        .rounded_sm()
+                                        .bg(rgb(0x0b0d12))
+                                        .text_xs()
+                                        .child(format!(
+                                            "{} ({}) — {}",
+                                            d.hostname,
+                                            d.platform,
+                                            d.endpoints.join(", ")
+                                        ))
+                                })),
+                        )
+                    }),
             )
+            // Tailscale / Cloudflare / Direct QR Pairing Card
             .when_some(self.remote.clone(), |el, r| {
                 el.child(
                     div()
@@ -951,6 +1435,22 @@ impl ClanmanApp {
                         .flex_col()
                         .gap_2()
                         .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().font_weight(FontWeight::BOLD).child("DIRECT TRANSPORTS & QR PAIRING"))
+                                .child(self.small_btn(
+                                    "gen-pair-btn",
+                                    "Generate Mobile Pairing Token",
+                                    rgb(0x1f2937),
+                                    rgb(0xe4e4e7),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.generate_pairing(cx);
+                                    }),
+                                )),
+                        )
                         .child(format!("Host       : {} ({})", r.hostname, r.host_id))
                         .child(format!(
                             "Tailscale  : running={}  ip={}  dns={}",
@@ -962,12 +1462,6 @@ impl ClanmanApp {
                             "Cloudflare : installed={}  url={}",
                             r.cloudflare.available,
                             r.cloudflare.public_url.as_deref().unwrap_or("-")
-                        ))
-                        .child(format!(
-                            "Sync Server: {}",
-                            r.sync_server_url
-                                .as_deref()
-                                .unwrap_or("Not configured (set CLANMAN_SYNC_URL)")
                         )),
                 )
             })
@@ -993,7 +1487,7 @@ impl ClanmanApp {
 
     pub fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(340.0))
+            .w(px(380.0))
             .h_full()
             .bg(rgb(0x0f1118))
             .border_l_1()
@@ -1040,6 +1534,7 @@ impl ClanmanApp {
             .child(match self.inspector_tab {
                 InspectorTab::Diffs => {
                     if let Some(diff) = &self.active_diff {
+                        let selected_file = self.selected_diff_file.clone();
                         div()
                             .flex_1()
                             .flex()
@@ -1049,52 +1544,101 @@ impl ClanmanApp {
                             .text_xs()
                             .text_color(rgb(0xd4d4d8))
                             .child(format!(
-                                "Branch: {}  ({} files)",
+                                "Branch: {}  ({} files — click a file to review)",
                                 diff.branch.as_deref().unwrap_or("-"),
                                 diff.files.len()
                             ))
-                            .children(diff.files.iter().take(12).map(|f| {
+                            // Scrollable full file list (no 12-file limit!)
+                            .child(
                                 div()
+                                    .id("diff-files-scroll")
+                                    .max_h(px(220.0))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x141722))
-                                    .child(format!("[{}] {}", f.status, f.path))
-                                    .child(format!("+{} -{}", f.insertions, f.deletions))
-                            }))
-                            .when(!diff.unified_diff.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .mt_2()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(rgb(0x0b0d12))
-                                        .border_1()
-                                        .border_color(rgb(0x202434))
-                                        .font_family("Menlo")
-                                        .flex()
-                                        .flex_col()
-                                        .overflow_hidden()
-                                        .children(diff.unified_diff.lines().take(40).map(|line| {
-                                            let color = if line.starts_with('+') && !line.starts_with("+++") {
-                                                rgb(0x4ade80)
-                                            } else if line.starts_with('-') && !line.starts_with("---") {
-                                                rgb(0xf87171)
-                                            } else if line.starts_with("@@") {
-                                                rgb(0x60a5fa)
+                                    .flex_col()
+                                    .gap_1()
+                                    .overflow_y_scroll()
+                                    .children(diff.files.iter().enumerate().map(|(idx, f)| {
+                                        let is_sel = selected_file.as_deref() == Some(f.path.as_str());
+                                        let fpath = f.path.clone();
+                                        let tag = if f.untracked {
+                                            "NEW"
+                                        } else if f.staged {
+                                            "STAGED"
+                                        } else {
+                                            f.status.as_str()
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("diff-file-{idx}")))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(if is_sel {
+                                                rgb(0x1e3a8a)
                                             } else {
-                                                rgb(0xa1a1aa)
-                                            };
-                                            div()
-                                                .whitespace_nowrap()
-                                                .text_color(color)
-                                                .child(line.to_string())
-                                        })),
-                                )
-                            })
+                                                rgb(0x141722)
+                                            })
+                                            .hover(|s| s.bg(rgb(0x1f2537)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_diff_file(fpath.clone(), cx);
+                                            }))
+                                            .child(format!("[{tag}] {}", f.path))
+                                            .child(format!("+{} -{}", f.insertions, f.deletions))
+                                    })),
+                            )
+                            // Scrollable full patch viewer for selected file
+                            .child(
+                                div()
+                                    .id("diff-patch-scroll")
+                                    .flex_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x0b0d12))
+                                    .border_1()
+                                    .border_color(rgb(0x202434))
+                                    .font_family("Menlo")
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .child(if self.loading_file_patch {
+                                        div()
+                                            .text_color(rgb(0x9ca3af))
+                                            .child("Loading patch...")
+                                            .into_any_element()
+                                    } else if let Some(patch) = &self.active_file_patch {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .children(patch.patch.lines().map(|line| {
+                                                let color = if line.starts_with('+')
+                                                    && !line.starts_with("+++")
+                                                {
+                                                    rgb(0x4ade80)
+                                                } else if line.starts_with('-')
+                                                    && !line.starts_with("---")
+                                                {
+                                                    rgb(0xf87171)
+                                                } else if line.starts_with("@@") {
+                                                    rgb(0x60a5fa)
+                                                } else {
+                                                    rgb(0xa1a1aa)
+                                                };
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_color(color)
+                                                    .child(line.to_string())
+                                            }))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_color(rgb(0x71717a))
+                                            .child("Select any file above to inspect its full staged, unstaged, or untracked patch.")
+                                            .into_any_element()
+                                    }),
+                            )
                             .into_any_element()
                     } else {
                         div()
@@ -1150,4 +1694,13 @@ impl ClanmanApp {
             .child(label)
             .on_click(on_click)
     }
+}
+
+fn project_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| path.to_string())
 }

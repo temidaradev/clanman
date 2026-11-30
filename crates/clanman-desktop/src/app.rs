@@ -1,12 +1,13 @@
 use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
-    CreateSessionRequest, GitDiffSummary, HarnessInfo, HarnessKind, Orchestration,
-    OrchestrationDetail, PairingPayload, ProviderProfile, RemoteStatus, Session,
-    SpawnAgentRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
+    CreateSessionRequest, GitDiffSummary, GitFilePatch, HarnessInfo, HarnessKind,
+    OAuthStartResponse, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
+    RemoteStatus, Session, SpawnAgentRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -28,6 +29,12 @@ pub enum InspectorTab {
     Harnesses,
 }
 
+pub struct AttachFailure {
+    pub session_id: Uuid,
+    pub tmux_session: String,
+    pub error: String,
+}
+
 pub struct ClanmanApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub base_url: String,
@@ -35,23 +42,39 @@ pub struct ClanmanApp {
     pub daemon_online: bool,
     pub active_tab: ActiveTab,
     pub inspector_tab: InspectorTab,
+    pub inspector_open: bool,
 
     // Live daemon state
     pub sessions: Vec<Session>,
     pub selected_session_id: Option<Uuid>,
     pub active_terminal: Option<Entity<TmuxTerminal>>,
+    pub attach_failure: Option<AttachFailure>,
+    pub confirming_end_session: Option<Uuid>,
+    pub end_remove_worktree: bool,
+
+    // Race-free Diff Inspector state (always tagged with owning session_id)
+    pub active_diff_session_id: Option<Uuid>,
     pub active_diff: Option<GitDiffSummary>,
+    pub selected_diff_file: Option<String>,
+    pub active_file_patch: Option<GitFilePatch>,
+    pub loading_file_patch: bool,
+
     pub harnesses: Vec<HarnessInfo>,
+    pub harness_defaulted: bool,
     pub profiles: Vec<ProviderProfile>,
     pub cliproxy: Option<CliProxyStatus>,
     pub remote: Option<RemoteStatus>,
     pub pairing: Option<PairingPayload>,
+    pub pending_oauth: Option<OAuthStartResponse>,
     pub orchestrations: Vec<Orchestration>,
     pub selected_orch: Option<OrchestrationDetail>,
     pub status_banner: Option<(String, bool)>,
 
-    // Interactive New Session form
+    // Interactive New Session composer
     pub show_new_session_panel: bool,
+    pub launching_session: bool,
+    pub launch_error: Option<String>,
+    pub recent_projects: Vec<String>,
     pub new_sess_harness: HarnessKind,
     pub new_sess_profile_id: String,
     pub new_sess_worktree: bool,
@@ -62,6 +85,9 @@ pub struct ClanmanApp {
     // Interactive CLIProxyAPI Connect form
     pub input_proxy_url: Entity<TextInput>,
     pub input_proxy_key: Entity<TextInput>,
+
+    // Interactive Remote OAuth Sync form
+    pub input_sync_url: Entity<TextInput>,
 
     // Interactive Orchestration forms
     pub orch_god_harness: HarnessKind,
@@ -85,12 +111,23 @@ impl ClanmanApp {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
 
+        let mut recent_projects = load_recent_projects();
+        if !recent_projects.contains(&cwd) {
+            recent_projects.insert(0, cwd.clone());
+        }
+
         let input_workspace =
             cx.new(|cx| TextInput::new("in-workspace", "/path/to/repo", cwd.clone(), cx));
         let input_session_name =
             cx.new(|cx| TextInput::new("in-sess-name", "optional session name", "", cx));
-        let input_model_override =
-            cx.new(|cx| TextInput::new("in-model", "optional model override (e.g. gpt-5-codex)", "", cx));
+        let input_model_override = cx.new(|cx| {
+            TextInput::new(
+                "in-model",
+                "optional model override (e.g. gpt-5-codex)",
+                "",
+                cx,
+            )
+        });
 
         let input_proxy_url = cx.new(|cx| {
             TextInput::new(
@@ -104,6 +141,11 @@ impl ClanmanApp {
             TextInput::new("in-proxy-key", "CLIProxyAPI client API key (optional)", "", cx)
                 .masked(true)
         });
+
+        let default_sync =
+            std::env::var("CLANMAN_SYNC_URL").unwrap_or_else(|_| "http://127.0.0.1:7430".into());
+        let input_sync_url =
+            cx.new(|cx| TextInput::new("in-sync-url", "http://127.0.0.1:7430", default_sync, cx));
 
         let input_orch_name =
             cx.new(|cx| TextInput::new("in-orch-name", "Mission name", "Feature Mission", cx));
@@ -127,19 +169,32 @@ impl ClanmanApp {
             daemon_online: false,
             active_tab: ActiveTab::Sessions,
             inspector_tab: InspectorTab::Diffs,
+            inspector_open: true,
             sessions: Vec::new(),
             selected_session_id: None,
             active_terminal: None,
+            attach_failure: None,
+            confirming_end_session: None,
+            end_remove_worktree: false,
+            active_diff_session_id: None,
             active_diff: None,
+            selected_diff_file: None,
+            active_file_patch: None,
+            loading_file_patch: false,
             harnesses: Vec::new(),
+            harness_defaulted: false,
             profiles: Vec::new(),
             cliproxy: None,
             remote: None,
             pairing: None,
+            pending_oauth: None,
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
             show_new_session_panel: false,
+            launching_session: false,
+            launch_error: None,
+            recent_projects,
             new_sess_harness: HarnessKind::Claude,
             new_sess_profile_id: "native".into(),
             new_sess_worktree: false,
@@ -148,6 +203,7 @@ impl ClanmanApp {
             input_model_override,
             input_proxy_url,
             input_proxy_key,
+            input_sync_url,
             orch_god_harness: HarnessKind::Claude,
             input_orch_name,
             input_orch_goal,
@@ -157,7 +213,6 @@ impl ClanmanApp {
             input_spawn_task,
         };
 
-        // Attempt auto-start of local `clanmand` if not already running, then refresh.
         app.ensure_daemon_and_refresh(cx);
 
         cx.spawn(async move |this, cx| loop {
@@ -179,7 +234,7 @@ impl ClanmanApp {
         cx.spawn(async move |this, cx| {
             let started = rt
                 .spawn(async move {
-                    let probe = ClanmanClient::new(base_url.clone());
+                    let probe = ClanmanClient::new(base_url);
                     if probe.health().await.unwrap_or(false) {
                         return false;
                     }
@@ -191,7 +246,6 @@ impl ClanmanApp {
                 .unwrap_or(false);
 
             let _ = this.update(cx, |app, cx| {
-                // Reload client so freshly generated auth.token is picked up.
                 app.client = ClanmanClient::new(app.base_url.clone());
                 if started {
                     app.set_banner("Auto-started local clanmand daemon.", false);
@@ -206,11 +260,45 @@ impl ClanmanApp {
         self.status_banner = Some((msg.into(), is_error));
     }
 
+    pub fn pick_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Workspace Folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let path_str = first.display().to_string();
+                    let _ = this.update(cx, |app, cx| {
+                        app.input_workspace
+                            .update(cx, |i, cx| i.set_value(path_str.clone(), cx));
+                        app.record_recent_project(&path_str);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn record_recent_project(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return;
+        }
+        self.recent_projects.retain(|p| p != trimmed);
+        self.recent_projects.insert(0, trimmed.to_string());
+        self.recent_projects.truncate(8);
+        save_recent_projects(&self.recent_projects);
+    }
+
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let client = ClanmanClient::new(self.base_url.clone());
         self.client = client.clone();
-        let selected_id = self.selected_session_id;
+        let requested_session_id = self.selected_session_id;
         let selected_orch_id = self.selected_orch.as_ref().map(|o| o.orchestration.id);
 
         cx.spawn(async move |this, cx| {
@@ -218,7 +306,17 @@ impl ClanmanApp {
                 .spawn(async move {
                     let online = client.health().await.unwrap_or(false);
                     if !online {
-                        return (false, vec![], vec![], vec![], None, None, vec![], None, None);
+                        return (
+                            false,
+                            vec![],
+                            vec![],
+                            vec![],
+                            None,
+                            None,
+                            vec![],
+                            None,
+                            None,
+                        );
                     }
                     let sessions = client.list_sessions().await.unwrap_or_default();
                     let harnesses = client.list_harnesses().await.unwrap_or_default();
@@ -226,7 +324,7 @@ impl ClanmanApp {
                     let cliproxy = client.cliproxy_status().await.ok();
                     let remote = client.remote_status().await.ok();
                     let orchestrations = client.list_orchestrations().await.unwrap_or_default();
-                    let diff = match selected_id {
+                    let diff = match requested_session_id {
                         Some(id) => client.session_diff(id).await.ok(),
                         None => None,
                     };
@@ -264,14 +362,43 @@ impl ClanmanApp {
             {
                 let _ = this.update(cx, |app, cx| {
                     app.daemon_online = online;
+
+                    // Merge session workspaces into recent projects
+                    for s in &sessions {
+                        if !app.recent_projects.contains(&s.workspace_path) {
+                            app.recent_projects.push(s.workspace_path.clone());
+                        }
+                    }
+                    app.recent_projects.truncate(8);
+
+                    // Default to an installed harness on first discovery
+                    if !app.harness_defaulted && !harnesses.is_empty() {
+                        app.harness_defaulted = true;
+                        let current_installed = harnesses
+                            .iter()
+                            .any(|h| h.kind == app.new_sess_harness && h.available);
+                        if !current_installed {
+                            if let Some(first_avail) = harnesses.iter().find(|h| h.available) {
+                                app.new_sess_harness = first_avail.kind.clone();
+                                app.orch_god_harness = first_avail.kind.clone();
+                                app.spawn_harness = first_avail.kind.clone();
+                            }
+                        }
+                    }
+
                     app.sessions = sessions;
                     app.harnesses = harnesses;
                     app.profiles = profiles;
                     app.cliproxy = cliproxy;
                     app.remote = remote;
                     app.orchestrations = orchestrations;
-                    app.active_diff = diff;
                     app.selected_orch = orch_detail;
+
+                    // Apply diff ONLY if the user is still viewing the session that requested it!
+                    if app.selected_session_id == requested_session_id {
+                        app.active_diff_session_id = requested_session_id;
+                        app.active_diff = diff;
+                    }
 
                     if app.selected_session_id.is_none() {
                         if let Some(first) = app.sessions.first().cloned() {
@@ -286,7 +413,20 @@ impl ClanmanApp {
     }
 
     pub fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
+        let changed = self.selected_session_id != Some(session.id);
         self.selected_session_id = Some(session.id);
+        self.confirming_end_session = None;
+
+        if changed {
+            // Clear stale diff & patch immediately when switching sessions
+            self.active_diff_session_id = None;
+            self.active_diff = None;
+            self.selected_diff_file = None;
+            self.active_file_patch = None;
+            self.loading_file_patch = false;
+            self.fetch_diff_for_session(session.id, cx);
+        }
+
         let needs_reattach = self
             .active_terminal
             .as_ref()
@@ -294,17 +434,94 @@ impl ClanmanApp {
             .unwrap_or(true);
 
         if needs_reattach {
-            let tmux_name = session.tmux_session.clone();
-            let term = cx.new(|cx| {
-                TmuxTerminal::attach(tmux_name, cx).expect("failed to attach tmux pty")
-            });
-            self.active_terminal = Some(term);
+            self.attach_terminal_for_session(session.id, session.tmux_session.clone(), cx);
         }
         self.active_tab = ActiveTab::Sessions;
         cx.notify();
     }
 
+    pub fn attach_terminal_for_session(
+        &mut self,
+        session_id: Uuid,
+        tmux_session: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_failure = None;
+        match try_create_terminal(tmux_session.clone(), 112, 36, cx) {
+            Ok(term) => {
+                self.active_terminal = Some(term);
+                self.attach_failure = None;
+            }
+            Err(err) => {
+                self.active_terminal = None;
+                self.attach_failure = Some(AttachFailure {
+                    session_id,
+                    tmux_session,
+                    error: err.to_string(),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn fetch_diff_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.session_diff(session_id).await })
+                .await;
+            if let Ok(Ok(diff)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if app.selected_session_id == Some(session_id) {
+                        app.active_diff_session_id = Some(session_id);
+                        app.active_diff = Some(diff);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn select_diff_file(&mut self, file_path: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id else {
+            return;
+        };
+        self.selected_diff_file = Some(file_path.clone());
+        self.loading_file_patch = true;
+        self.active_file_patch = None;
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        let req_path = file_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.session_file_patch(session_id, &req_path).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                // Guard against stale response after switching session or file
+                if app.selected_session_id == Some(session_id)
+                    && app.selected_diff_file.as_deref() == Some(file_path.as_str())
+                {
+                    app.loading_file_patch = false;
+                    match res {
+                        Ok(Ok(patch)) => app.active_file_patch = Some(patch),
+                        Ok(Err(e)) => app.set_banner(format!("Failed to load patch: {e}"), true),
+                        Err(e) => app.set_banner(format!("Patch task error: {e}"), true),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn launch_session_from_form(&mut self, cx: &mut Context<Self>) {
+        if self.launching_session {
+            return;
+        }
         let workspace = self.input_workspace.read(cx).value().trim().to_string();
         let workspace_path = if workspace.is_empty() {
             ".".into()
@@ -322,7 +539,7 @@ impl ClanmanApp {
 
         let req = CreateSessionRequest {
             name,
-            workspace_path,
+            workspace_path: workspace_path.clone(),
             harness: self.new_sess_harness.clone(),
             profile_id: Some(self.new_sess_profile_id.clone()),
             model_override,
@@ -331,11 +548,9 @@ impl ClanmanApp {
             initial_prompt: None,
         };
 
-        self.show_new_session_panel = false;
-        self.set_banner(
-            format!("Launching {} session...", self.new_sess_harness.display_name()),
-            false,
-        );
+        // Keep form open until request succeeds!
+        self.launching_session = true;
+        self.launch_error = None;
         cx.notify();
 
         let rt = self.rt.clone();
@@ -343,14 +558,23 @@ impl ClanmanApp {
         cx.spawn(async move |this, cx| {
             let res = rt.spawn(async move { client.create_session(&req).await }).await;
             let _ = this.update(cx, |app, cx| {
+                app.launching_session = false;
                 match res {
                     Ok(Ok(session)) => {
+                        app.show_new_session_panel = false;
+                        app.launch_error = None;
+                        app.record_recent_project(&session.workspace_path);
                         app.set_banner(format!("Started {}", session.name), false);
                         app.select_session(&session, cx);
                         app.refresh_all(cx);
                     }
-                    Ok(Err(e)) => app.set_banner(format!("Launch failed: {e}"), true),
-                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                    Ok(Err(e)) => {
+                        // Keep form open with exact daemon error message for retry
+                        app.launch_error = Some(e.to_string());
+                    }
+                    Err(e) => {
+                        app.launch_error = Some(format!("Task error: {e}"));
+                    }
                 }
                 cx.notify();
             });
@@ -358,17 +582,31 @@ impl ClanmanApp {
         .detach();
     }
 
-    pub fn kill_session(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn kill_session(&mut self, id: Uuid, remove_worktree: bool, cx: &mut Context<Self>) {
+        self.confirming_end_session = None;
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let _ = rt.spawn(async move { client.kill_session(id, false).await }).await;
+            let res = rt
+                .spawn(async move { client.kill_session(id, remove_worktree).await })
+                .await;
             let _ = this.update(cx, |app, cx| {
-                if app.selected_session_id == Some(id) {
-                    app.selected_session_id = None;
-                    app.active_terminal = None;
+                match res {
+                    Ok(Ok(())) => {
+                        if app.selected_session_id == Some(id) {
+                            app.selected_session_id = None;
+                            app.active_terminal = None;
+                            app.attach_failure = None;
+                            app.active_diff = None;
+                            app.active_file_patch = None;
+                        }
+                        app.set_banner("Session ended.", false);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("End session failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
                 }
-                app.refresh_all(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -380,10 +618,16 @@ impl ClanmanApp {
         };
         let rt = self.rt.clone();
         let client = self.client.clone();
-        cx.spawn(async move |_, _| {
-            let _ = rt
+        cx.spawn(async move |this, cx| {
+            let res = rt
                 .spawn(async move { client.send_keys(id, keys, enter).await })
                 .await;
+            if let Ok(Err(e)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(format!("Send keys failed: {e}"), true);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -397,7 +641,9 @@ impl ClanmanApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn(async move { client.cliproxy_autoconfig().await }).await;
+            let res = rt
+                .spawn(async move { client.cliproxy_autoconfig().await })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(resp)) => {
@@ -433,7 +679,9 @@ impl ClanmanApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn(async move { client.cliproxy_connect(&req).await }).await;
+            let res = rt
+                .spawn(async move { client.cliproxy_connect(&req).await })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(resp)) => {
@@ -467,7 +715,11 @@ impl ClanmanApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(())) => app.set_banner(
-                        if start { "Started CLIProxyAPI." } else { "Stopped CLIProxyAPI." },
+                        if start {
+                            "Started CLIProxyAPI."
+                        } else {
+                            "Stopped CLIProxyAPI."
+                        },
                         false,
                     ),
                     Ok(Err(e)) => app.set_banner(format!("CLIProxy error: {e}"), true),
@@ -483,7 +735,10 @@ impl ClanmanApp {
     pub fn cliproxy_launch_oauth(&mut self, provider: &'static str, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let client = self.client.clone();
-        self.set_banner(format!("Opening interactive CLIProxy {provider} flow..."), false);
+        self.set_banner(
+            format!("Opening interactive CLIProxy {provider} flow..."),
+            false,
+        );
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -494,7 +749,10 @@ impl ClanmanApp {
                 match res {
                     Ok(Ok(session)) => {
                         app.set_banner(
-                            format!("Opened '{}' — finish OAuth in the terminal/browser.", session.name),
+                            format!(
+                                "Opened '{}' — finish OAuth in the terminal/browser.",
+                                session.name
+                            ),
                             false,
                         );
                         app.select_session(&session, cx);
@@ -509,12 +767,104 @@ impl ClanmanApp {
         .detach();
     }
 
+    // ---- Remote OAuth Device Sync Actions ----
+
+    pub fn start_sync_oauth(&mut self, cx: &mut Context<Self>) {
+        let sync_url = {
+            let u = self.input_sync_url.read(cx).value().trim().to_string();
+            if u.is_empty() { None } else { Some(u) }
+        };
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner("Starting OAuth device login for Clanman Sync...", false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.remote_oauth_start(sync_url).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(start)) => {
+                        // Open browser automatically on macOS
+                        let _ = std::process::Command::new("open")
+                            .arg(&start.verification_url)
+                            .spawn();
+                        let device_code = start.device_code.clone();
+                        app.set_banner(
+                            format!(
+                                "Opened browser for OAuth login (code: {}). Waiting for approval...",
+                                start.user_code
+                            ),
+                            false,
+                        );
+                        app.pending_oauth = Some(start);
+                        app.poll_sync_oauth_loop(device_code, cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("OAuth start failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn poll_sync_oauth_loop(&mut self, device_code: String, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            for _ in 0..90 {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let c = client.clone();
+                let dc = device_code.clone();
+                let res = rt.spawn(async move { c.remote_oauth_poll(&dc).await }).await;
+                if let Ok(Ok(polled)) = res {
+                    if polled.completed {
+                        let _ = this.update(cx, |app, cx| {
+                            app.pending_oauth = None;
+                            let who = polled
+                                .account
+                                .as_ref()
+                                .map(|a| format!("{} ({})", a.name, a.email))
+                                .unwrap_or_else(|| "account".into());
+                            app.set_banner(format!("Signed in & syncing devices as {who}."), false);
+                            app.refresh_all(cx);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn logout_sync_oauth(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt.spawn(async move { client.remote_sync_logout().await }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.pending_oauth = None;
+                app.set_banner("Signed out of Clanman Sync.", false);
+                app.refresh_all(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---- Orchestration Actions ----
 
     pub fn create_orchestration_from_form(&mut self, cx: &mut Context<Self>) {
         let name = {
             let v = self.input_orch_name.read(cx).value().trim().to_string();
-            if v.is_empty() { "Clanman Mission".into() } else { v }
+            if v.is_empty() {
+                "Clanman Mission".into()
+            } else {
+                v
+            }
         };
         let goal = {
             let v = self.input_orch_goal.read(cx).value().trim().to_string();
@@ -571,11 +921,19 @@ impl ClanmanApp {
         };
         let title = {
             let v = self.input_spawn_title.read(cx).value().trim().to_string();
-            if v.is_empty() { "Worker Agent".into() } else { v }
+            if v.is_empty() {
+                "Worker Agent".into()
+            } else {
+                v
+            }
         };
         let task_prompt = {
             let v = self.input_spawn_task.read(cx).value().trim().to_string();
-            if v.is_empty() { "Assist the God Agent with the current mission.".into() } else { v }
+            if v.is_empty() {
+                "Assist the God Agent with the current mission.".into()
+            } else {
+                v
+            }
         };
 
         let req = SpawnAgentRequest {
@@ -601,7 +959,14 @@ impl ClanmanApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok((node, _session))) => {
-                        app.set_banner(format!("Spawned [{}] {}", node.role.as_str().to_uppercase(), node.title), false);
+                        app.set_banner(
+                            format!(
+                                "Spawned [{}] {}",
+                                node.role.as_str().to_uppercase(),
+                                node.title
+                            ),
+                            false,
+                        );
                         app.input_spawn_title.update(cx, |i, cx| i.set_value("", cx));
                         app.input_spawn_task.update(cx, |i, cx| i.set_value("", cx));
                         app.refresh_all(cx);
@@ -632,7 +997,22 @@ impl ClanmanApp {
 }
 
 impl Render for ClanmanApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Dynamically resize the active PTY to match the actual available terminal pane bounds!
+        let vp = window.viewport_size();
+        let sidebar_w = 276.0_f32;
+        let inspector_w = if self.inspector_open { 380.0_f32 } else { 0.0_f32 };
+        let header_h = 48.0_f32
+            + if self.status_banner.is_some() { 28.0 } else { 0.0 }
+            + if self.show_new_session_panel { 190.0 } else { 0.0 }
+            + 38.0;
+        let pane_w = (f32::from(vp.width) - sidebar_w - inspector_w).max(320.0);
+        let pane_h = (f32::from(vp.height) - header_h).max(220.0);
+
+        if let Some(term) = &self.active_terminal {
+            term.update(cx, |t, _| t.resize_for_pane(pane_w, pane_h));
+        }
+
         div()
             .size_full()
             .flex()
@@ -659,7 +1039,7 @@ impl Render for ClanmanApp {
                                 .id("dismiss-banner")
                                 .cursor_pointer()
                                 .px_1()
-                                .child("x")
+                                .child("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.status_banner = None;
                                     cx.notify();
@@ -675,8 +1055,64 @@ impl Render for ClanmanApp {
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
                     .child(self.render_center(cx))
-                    .child(self.render_inspector(cx)),
+                    .when(self.inspector_open, |el| el.child(self.render_inspector(cx))),
             )
+    }
+}
+
+fn try_create_terminal(
+    tmux_session: String,
+    cols: u16,
+    rows: u16,
+    cx: &mut Context<ClanmanApp>,
+) -> anyhow::Result<Entity<TmuxTerminal>> {
+    // Validate tmux session exists before spawning PTY attach so errors are clean and never panic.
+    let check = std::process::Command::new("tmux")
+        .args([
+            "-L",
+            clanman_protocol::TMUX_SOCKET_NAME,
+            "has-session",
+            "-t",
+            &tmux_session,
+        ])
+        .output();
+    match check {
+        Ok(out) if !out.status.success() => {
+            return Err(anyhow::anyhow!(
+                "tmux session '{tmux_session}' is not running (it may have exited or been killed)."
+            ));
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!("failed to run tmux: {e}"));
+        }
+        _ => {}
+    }
+
+    let attached = TmuxTerminal::open_pty(tmux_session, cols, rows)?;
+    Ok(cx.new(|cx| TmuxTerminal::from_pty(attached, cx)))
+}
+
+fn recent_projects_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman")
+        .join("recent_projects.json")
+}
+
+fn load_recent_projects() -> Vec<String> {
+    std::fs::read_to_string(recent_projects_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_recent_projects(projects: &[String]) {
+    let path = recent_projects_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(projects) {
+        let _ = std::fs::write(path, json);
     }
 }
 

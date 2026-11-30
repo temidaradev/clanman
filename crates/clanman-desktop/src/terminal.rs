@@ -1,5 +1,5 @@
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 const TERM_BG: u32 = 0x0b0d12;
 const TERM_FG: u32 = 0xe4e4e7;
+const CHAR_WIDTH_PX: f32 = 7.4;
+const LINE_HEIGHT_PX: f32 = 17.0;
 
 struct SimpleSize {
     cols: usize,
@@ -50,16 +52,33 @@ pub struct TmuxTerminal {
     tmux_session: String,
     term: Arc<Mutex<Term<VoidListener>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    _master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     focus_handle: FocusHandle,
+    cols: u16,
+    rows: u16,
+    /// Optional row range selection for easy copy (`Cmd+C`).
+    selection_start_row: Option<usize>,
+    selection_end_row: Option<usize>,
+    selecting: bool,
+}
+
+pub struct AttachedPty {
+    tmux_session: String,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
     cols: u16,
     rows: u16,
 }
 
 impl TmuxTerminal {
-    pub fn attach(tmux_session: String, cx: &mut Context<Self>) -> anyhow::Result<Self> {
-        let cols: u16 = 112;
-        let rows: u16 = 38;
+    pub fn open_pty(
+        tmux_session: String,
+        initial_cols: u16,
+        initial_rows: u16,
+    ) -> anyhow::Result<AttachedPty> {
+        let cols = initial_cols.clamp(40, 260);
+        let rows = initial_rows.clamp(12, 120);
 
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -82,18 +101,27 @@ impl TmuxTerminal {
         let _child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
-        let mut reader = pair.master.try_clone_reader()?;
+        let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
 
+        Ok(AttachedPty {
+            tmux_session,
+            reader,
+            writer,
+            master: pair.master,
+            cols,
+            rows,
+        })
+    }
+
+    pub fn from_pty(mut attached: AttachedPty, cx: &mut Context<Self>) -> Self {
         let size = SimpleSize {
-            cols: cols as usize,
-            rows: rows as usize,
+            cols: attached.cols as usize,
+            rows: attached.rows as usize,
         };
-        let term = Arc::new(Mutex::new(Term::new(
-            TermConfig::default(),
-            &size,
-            VoidListener,
-        )));
+        let mut cfg = TermConfig::default();
+        cfg.scrolling_history = 10_000;
+        let term = Arc::new(Mutex::new(Term::new(cfg, &size, VoidListener)));
 
         let term_reader = term.clone();
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -102,7 +130,7 @@ impl TmuxTerminal {
             let mut parser: Processor = Processor::new();
             let mut buf = [0u8; 8192];
             loop {
-                match reader.read(&mut buf) {
+                match attached.reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if let Ok(mut guard) = term_reader.lock() {
@@ -124,25 +152,105 @@ impl TmuxTerminal {
         })
         .detach();
 
-        Ok(Self {
-            tmux_session,
+        Self {
+            tmux_session: attached.tmux_session,
             term,
-            writer: Arc::new(Mutex::new(writer)),
-            _master: Arc::new(Mutex::new(pair.master)),
+            writer: Arc::new(Mutex::new(attached.writer)),
+            master: Arc::new(Mutex::new(attached.master)),
             focus_handle: cx.focus_handle(),
-            cols,
-            rows,
-        })
+            cols: attached.cols,
+            rows: attached.rows,
+            selection_start_row: None,
+            selection_end_row: None,
+            selecting: false,
+        }
     }
 
     pub fn tmux_session(&self) -> &str {
         &self.tmux_session
     }
 
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    /// Resize both the underlying PTY and `alacritty_terminal` grid to match the current pane size.
+    pub fn resize_for_pane(&mut self, pane_width_px: f32, pane_height_px: f32) {
+        let usable_w = (pane_width_px - 24.0).max(300.0);
+        let usable_h = (pane_height_px - 24.0).max(200.0);
+        let new_cols = ((usable_w / CHAR_WIDTH_PX).floor() as u16).clamp(40, 260);
+        let new_rows = ((usable_h / LINE_HEIGHT_PX).floor() as u16).clamp(12, 120);
+
+        if new_cols == self.cols && new_rows == self.rows {
+            return;
+        }
+        self.cols = new_cols;
+        self.rows = new_rows;
+
+        if let Ok(master) = self.master.lock() {
+            let _ = master.resize(PtySize {
+                rows: new_rows,
+                cols: new_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        if let Ok(mut term) = self.term.lock() {
+            term.resize(SimpleSize {
+                cols: new_cols as usize,
+                rows: new_rows as usize,
+            });
+        }
+    }
+
     pub fn write_bytes(&self, bytes: &[u8]) {
         if let Ok(mut w) = self.writer.lock() {
             let _ = w.write_all(bytes);
             let _ = w.flush();
+        }
+    }
+
+    fn copy_selected_or_visible(&self, cx: &mut Context<Self>) {
+        let (rows, _) = self.snapshot_rows();
+        let range = match (self.selection_start_row, self.selection_end_row) {
+            (Some(a), Some(b)) => a.min(b)..=a.max(b),
+            _ => 0..=rows.len().saturating_sub(1),
+        };
+        let mut out = Vec::new();
+        for idx in range {
+            if let Some(spans) = rows.get(idx) {
+                let line: String = spans.iter().map(|s| s.text.as_str()).collect();
+                out.push(line.trim_end().to_string());
+            }
+        }
+        let text = out.join("\n").trim_end().to_string();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn scroll_bottom(&self, cx: &mut Context<Self>) {
+        if let Ok(mut guard) = self.term.lock() {
+            guard.scroll_display(Scroll::Bottom);
+        }
+        cx.notify();
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = match event.delta {
+            ScrollDelta::Lines(p) => p.y.round() as i32 * 3,
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / LINE_HEIGHT_PX).round() as i32,
+        };
+        if delta_y != 0 {
+            if let Ok(mut guard) = self.term.lock() {
+                guard.scroll_display(Scroll::Delta(delta_y));
+            }
+            cx.notify();
         }
     }
 
@@ -154,7 +262,14 @@ impl TmuxTerminal {
     ) {
         let ks = &event.keystroke;
 
-        // Cmd+V paste on macOS
+        // Cmd+C copy
+        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("c") {
+            self.copy_selected_or_visible(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+V paste
         if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard() {
                 if let Some(text) = item.text() {
@@ -164,6 +279,15 @@ impl TmuxTerminal {
             cx.stop_propagation();
             return;
         }
+
+        // Typing jumps back to live bottom of scrollback
+        if let Ok(mut guard) = self.term.lock() {
+            if guard.grid().display_offset() > 0 {
+                guard.scroll_display(Scroll::Bottom);
+            }
+        }
+        self.selection_start_row = None;
+        self.selection_end_row = None;
 
         if ks.modifiers.control {
             if let Some(ch) = ks.key.chars().next() {
@@ -206,20 +330,22 @@ impl TmuxTerminal {
         }
     }
 
-    fn snapshot_rows(&self) -> Vec<Vec<TermSpan>> {
+    fn snapshot_rows(&self) -> (Vec<Vec<TermSpan>>, usize) {
         let guard = self.term.lock().unwrap();
         let grid = guard.grid();
+        let display_offset = grid.display_offset();
         let cursor = grid.cursor.point;
         let cursor_row = cursor.line.0;
         let cursor_col = cursor.column.0;
 
         let mut rows = Vec::with_capacity(self.rows as usize);
         for row in 0..(self.rows as i32) {
+            let line_idx = Line(row - display_offset as i32);
             let mut spans: Vec<TermSpan> = Vec::new();
             for col in 0..(self.cols as usize) {
-                let cell = &grid[Line(row)][Column(col)];
+                let cell = &grid[line_idx][Column(col)];
                 let c = if cell.c == '\0' { ' ' } else { cell.c };
-                let is_cursor = row == cursor_row && col == cursor_col;
+                let is_cursor = display_offset == 0 && row == cursor_row && col == cursor_col;
                 let inverse = cell.flags.contains(Flags::INVERSE);
 
                 let (fg, bg) = if is_cursor {
@@ -252,7 +378,6 @@ impl TmuxTerminal {
                 spans.push(TermSpan { text, style });
             }
 
-            // Trim trailing empty default-background spans for fast rendering
             while let Some(last) = spans.last() {
                 if last.style.bg.is_none()
                     && !last.style.is_cursor
@@ -265,14 +390,18 @@ impl TmuxTerminal {
             }
             rows.push(spans);
         }
-        rows
+        (rows, display_offset)
     }
 }
 
 impl Render for TmuxTerminal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.snapshot_rows();
+        let (rows, display_offset) = self.snapshot_rows();
         let focus_handle = self.focus_handle.clone();
+        let sel_range = match (self.selection_start_row, self.selection_end_row) {
+            (Some(a), Some(b)) => Some(a.min(b)..=a.max(b)),
+            _ => None,
+        };
 
         div()
             .id("tmux-terminal")
@@ -283,7 +412,15 @@ impl Render for TmuxTerminal {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.selecting = false;
+                }),
+            )
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -293,14 +430,56 @@ impl Render for TmuxTerminal {
             .font_family("Menlo")
             .text_xs()
             .overflow_hidden()
-            .children(rows.into_iter().map(|spans| {
+            .when(display_offset > 0, |el| {
+                el.child(
+                    div()
+                        .id("scroll-bottom-pill")
+                        .mb_1()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(0x1e3a8a))
+                        .text_xs()
+                        .text_color(rgb(0xbfdbfe))
+                        .cursor_pointer()
+                        .child(format!(
+                            "Scrollback (+{display_offset} lines) — Click to jump to bottom"
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.scroll_bottom(cx);
+                        })),
+                )
+            })
+            .children(rows.into_iter().enumerate().map(|(row_idx, spans)| {
+                let is_selected = sel_range
+                    .as_ref()
+                    .map(|r| r.contains(&row_idx))
+                    .unwrap_or(false);
                 div()
-                    .h(px(17.0))
+                    .id(SharedString::from(format!("trow-{row_idx}")))
+                    .h(px(LINE_HEIGHT_PX))
                     .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .whitespace_nowrap()
+                    .when(is_selected, |el| el.bg(rgb(0x1d3557)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.selecting = true;
+                            this.selection_start_row = Some(row_idx);
+                            this.selection_end_row = Some(row_idx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.selecting && this.selection_end_row != Some(row_idx) {
+                            this.selection_end_row = Some(row_idx);
+                            cx.notify();
+                        }
+                    }))
                     .children(if spans.is_empty() {
                         vec![div().child(" ").into_any_element()]
                     } else {
