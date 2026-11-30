@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A diamond mark (the sidebar brand glyph) in the Midnight accent. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/midnight_accent"
+        android:pathData="M54,30 L78,54 L54,78 L30,54 Z" />
+    <path
+        android:fillColor="@color/midnight_panel"
+        android:pathData="M54,44 L64,54 L54,64 L44,54 Z" />
+</vector>

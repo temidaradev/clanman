@@ -1,0 +1,230 @@
+package dev.clanman.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.screens.detail.SessionDetailScreen
+import dev.clanman.android.ui.screens.detail.SubagentTranscriptScreen
+import dev.clanman.android.ui.screens.hosts.HostsScreen
+import dev.clanman.android.ui.screens.hosts.OnboardingScreen
+import dev.clanman.android.ui.screens.sessions.SessionsScreen
+import dev.clanman.android.ui.screens.settings.SettingsScreen
+import dev.clanman.android.ui.screens.usage.UsageScreen
+import dev.clanman.android.ui.theme.Clan
+import dev.clanman.android.ui.theme.ClanRadius
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+
+@Serializable object SessionsRoute
+@Serializable object UsageRoute
+@Serializable object SettingsRoute
+@Serializable object HostsRoute
+@Serializable data class SessionRoute(val id: String)
+@Serializable data class SubagentRoute(val sessionId: String, val agentId: String, val title: String)
+
+private data class TopLevel(val route: Any, val label: String, val icon: ImageVector)
+
+private val topLevel = listOf(
+    TopLevel(SessionsRoute, "Sessions", Icons.Outlined.ViewAgenda),
+    TopLevel(UsageRoute, "Usage", Icons.Outlined.DataUsage),
+    TopLevel(SettingsRoute, "Settings", Icons.Outlined.Settings),
+)
+
+@Composable
+fun ClanmanRoot(repo: ClanmanRepository, versionName: String) {
+    val c = Clan.colors
+    val loaded by repo.loaded.collectAsState()
+    val hosts by repo.hosts.collectAsState()
+
+    if (!loaded) {
+        Box(Modifier.fillMaxSize().background(c.canvas))
+        return
+    }
+    if (hosts.isEmpty()) {
+        OnboardingScreen(repo)
+        return
+    }
+
+    val nav = rememberNavController()
+    val snackbar = remember { SnackbarHostState() }
+    val backStack by nav.currentBackStackEntryAsState()
+    val dest = backStack?.destination
+    val showBar = dest != null && topLevel.any { t ->
+        when (t.route) {
+            SessionsRoute -> dest.hasRoute<SessionsRoute>()
+            UsageRoute -> dest.hasRoute<UsageRoute>()
+            else -> dest.hasRoute<SettingsRoute>()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        launch { repo.messages.collect { snackbar.showSnackbar(it, withDismissAction = true) } }
+        launch {
+            repo.attention.collect { ev ->
+                val res = snackbar.showSnackbar(
+                    message = "${ev.session.name} needs attention",
+                    actionLabel = "Open",
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+                if (res == SnackbarResult.ActionPerformed) nav.navigate(SessionRoute(ev.session.id))
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = c.canvas,
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(snackbar) { data ->
+                ClanToast(data.visuals.message, data.visuals.actionLabel, onAction = { data.performAction() }, onClose = { data.dismiss() })
+            }
+        },
+        bottomBar = {
+            if (showBar) {
+                Column {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
+                    NavigationBar(containerColor = c.panel, tonalElevation = 0.dp) {
+                        topLevel.forEach { t ->
+                            val selected = when (t.route) {
+                                SessionsRoute -> dest.hasRoute<SessionsRoute>()
+                                UsageRoute -> dest.hasRoute<UsageRoute>()
+                                else -> dest.hasRoute<SettingsRoute>()
+                            }
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = {
+                                    nav.navigate(t.route) {
+                                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = { Icon(t.icon, null) },
+                                label = { Text(t.label, fontSize = 11.sp) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = c.text,
+                                    selectedTextColor = c.text,
+                                    indicatorColor = c.elevated,
+                                    unselectedIconColor = c.textFaint,
+                                    unselectedTextColor = c.textFaint,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
+        NavHost(
+            navController = nav,
+            startDestination = SessionsRoute,
+            modifier = Modifier.fillMaxSize().padding(padding).background(c.canvas),
+        ) {
+            composable<SessionsRoute> {
+                Box(Modifier.statusBarsPadding()) {
+                    SessionsScreen(
+                        repo = repo,
+                        onOpenSession = { nav.navigate(SessionRoute(it)) },
+                        onManageHosts = { nav.navigate(HostsRoute) },
+                    )
+                }
+            }
+            composable<UsageRoute> { Box(Modifier.statusBarsPadding()) { UsageScreen(repo) } }
+            composable<SettingsRoute> {
+                Box(Modifier.statusBarsPadding()) {
+                    SettingsScreen(repo, onManageHosts = { nav.navigate(HostsRoute) }, versionName = versionName)
+                }
+            }
+            composable<HostsRoute> {
+                Box(Modifier.navigationBarsPadding()) { HostsScreen(repo, onBack = { nav.popBackStack() }) }
+            }
+            composable<SessionRoute> { entry ->
+                val route = entry.toRoute<SessionRoute>()
+                Box(Modifier.navigationBarsPadding()) {
+                    SessionDetailScreen(
+                        repo = repo,
+                        sessionId = route.id,
+                        onBack = { nav.popBackStack() },
+                        onOpenSubagent = { agentId, title -> nav.navigate(SubagentRoute(route.id, agentId, title)) },
+                    )
+                }
+            }
+            composable<SubagentRoute> { entry ->
+                val r = entry.toRoute<SubagentRoute>()
+                SubagentTranscriptScreen(repo, r.sessionId, r.agentId, r.title, onBack = { nav.popBackStack() })
+            }
+        }
+    }
+}
+
+/** Toast: floating card, radius 10, surface bg + 3dp accent stripe, message, action, close. */
+@Composable
+private fun ClanToast(message: String, action: String?, onAction: () -> Unit, onClose: () -> Unit) {
+    val c = Clan.colors
+    val shape = RoundedCornerShape(ClanRadius.panelBox)
+    Row(
+        Modifier
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .fillMaxWidth()
+            .shadow(16.dp, shape)
+            .clip(shape)
+            .background(c.surface)
+            .border(1.dp, c.cardOutline, shape)
+            .height(androidx.compose.foundation.layout.IntrinsicSize.Min),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(3.dp).fillMaxHeight().background(c.accent))
+        Spacer(Modifier.width(12.dp))
+        Text(message, color = c.text, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(vertical = 12.dp))
+        if (action != null) TextButton(onClick = onAction) { Text(action, color = c.accent, fontSize = 13.sp) }
+        TextButton(onClick = onClose) { Text("✕", color = c.textFaint, fontSize = 13.sp) }
+    }
+}

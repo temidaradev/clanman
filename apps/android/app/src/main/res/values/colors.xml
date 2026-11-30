@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="midnight_canvas">#FF0F1014</color>
+    <color name="midnight_accent">#FF7C8CFF</color>
+    <color name="midnight_panel">#FF0B0C0F</color>
+</resources>

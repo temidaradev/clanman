@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- clanmand speaks plain HTTP/WS; traffic is expected to ride Tailscale (WireGuard) or a LAN. -->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <!-- Hosts are user-entered (tailnet names, 100.x IPs, LAN IPs), so this can't be scoped to domains. -->
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

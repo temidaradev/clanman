@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Midnight canvas behind the first Compose frame; Compose draws everything else. -->
+    <style name="Theme.Clanman" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/midnight_canvas</item>
+    </style>
+</resources>
