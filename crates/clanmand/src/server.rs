@@ -37,6 +37,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/capture", get(capture_pane))
         .route("/api/v1/sessions/{id}/diff", get(session_diff))
+        .route("/api/v1/sessions/{id}/diff/file", get(session_file_patch))
         .route("/api/v1/sessions/{id}/pty", get(session_pty_ws))
         .route("/api/v1/profiles", get(list_profiles).post(upsert_profile))
         .route("/api/v1/profiles/{id}", delete(delete_profile))
@@ -49,6 +50,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/cliproxy/login-session", post(cliproxy_login_session))
         .route("/api/v1/remote/status", get(remote_status))
         .route("/api/v1/remote/pair", post(create_pairing))
+        .route("/api/v1/remote/oauth/start", post(remote_oauth_start))
+        .route("/api/v1/remote/oauth/poll", post(remote_oauth_poll))
+        .route("/api/v1/remote/oauth/logout", post(remote_oauth_logout))
         .route(
             "/api/v1/orchestrations",
             get(list_orchestrations).post(create_orchestration),
@@ -200,6 +204,35 @@ async fn session_diff(
     (StatusCode::OK, Json(serde_json::json!(diff)))
 }
 
+#[derive(Deserialize)]
+struct FilePatchQuery {
+    path: String,
+}
+
+async fn session_file_patch(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<FilePatchQuery>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let dir = session
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&session.workspace_path);
+    match git::file_patch(dir, &q.path).await {
+        Ok(patch) => (StatusCode::OK, Json(serde_json::json!(patch))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
 async fn list_profiles(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     match st.store.list_profiles() {
         Ok(p) => (StatusCode::OK, Json(serde_json::json!(p))),
@@ -312,6 +345,47 @@ async fn remote_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse 
 
 async fn create_pairing(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(st.remote.create_pairing().await)
+}
+
+#[derive(Deserialize)]
+struct OAuthStartBody {
+    sync_url: Option<String>,
+}
+
+async fn remote_oauth_start(
+    State(st): State<Arc<DaemonState>>,
+    Json(body): Json<OAuthStartBody>,
+) -> impl IntoResponse {
+    match st.remote.oauth_start(body.sync_url).await {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthPollBody {
+    device_code: String,
+}
+
+async fn remote_oauth_poll(
+    State(st): State<Arc<DaemonState>>,
+    Json(body): Json<OAuthPollBody>,
+) -> impl IntoResponse {
+    match st.remote.oauth_poll(&body.device_code).await {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn remote_oauth_logout(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    st.remote.sync_logout();
+    Json(serde_json::json!({ "ok": true }))
 }
 
 // ---- Orchestration Mode ----

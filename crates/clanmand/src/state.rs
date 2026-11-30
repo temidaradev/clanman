@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use clanman_protocol::{
-    CliProxyAutoConfigResponse, CliProxyConnectRequest, CreateSessionRequest, DaemonEvent,
-    HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session, SessionStatus,
+    ApprovalFormat, CliProxyAutoConfigResponse, CliProxyConnectRequest, CreateSessionRequest,
+    DaemonEvent, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session,
+    SessionStatus,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -295,23 +296,19 @@ impl DaemonState {
                     };
                 } else {
                     let tail = self.tmux.capture_pane(&session.tmux_session, 15).await?;
-                    if let Some(reason) = detect_attention_prompt(&tail) {
+                    if let Some((reason, snippet, response_format)) =
+                        detect_attention_prompt(&tail)
+                    {
                         session.status = SessionStatus::NeedsAttention {
                             reason: reason.clone(),
+                            prompt_snippet: snippet.clone(),
+                            response_format,
                         };
                         if previous != session.status {
                             self.emit(DaemonEvent::AttentionRequired {
                                 session_id: session.id,
                                 reason,
-                                snippet: tail
-                                    .lines()
-                                    .rev()
-                                    .take(6)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
+                                snippet,
                             });
                         }
                     } else {
@@ -367,15 +364,37 @@ fn expand_path(raw: &str) -> String {
     raw.to_string()
 }
 
-fn detect_attention_prompt(tail: &str) -> Option<String> {
-    let lower = tail.to_ascii_lowercase();
-    if lower.contains("do you want to proceed?")
-        || lower.contains("allow this tool")
-        || lower.contains("[y/n]")
+fn detect_attention_prompt(tail: &str) -> Option<(String, String, Option<ApprovalFormat>)> {
+    let non_empty: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let recent: Vec<&str> = non_empty.iter().rev().take(6).copied().collect::<Vec<_>>().into_iter().rev().collect();
+    let snippet = recent.join("\n");
+    let lower = snippet.to_ascii_lowercase();
+
+    if lower.contains("[y/n]")
         || lower.contains("(y/n)")
-        || lower.contains("press enter to continue")
+        || lower.contains("do you want to proceed?")
+        || lower.contains("allow this tool")
     {
-        return Some("Agent is waiting for approval/input".into());
+        return Some((
+            "Waiting for confirmation (y/n)".into(),
+            snippet,
+            Some(ApprovalFormat::YesNo),
+        ));
+    }
+
+    if lower.contains("press enter to continue")
+        || lower.contains("waiting for input")
+        || lower.contains("enter your")
+        || lower.contains("select an option")
+    {
+        return Some(("Waiting for input".into(), snippet, None));
     }
     None
 }

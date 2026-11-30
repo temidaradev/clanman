@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
-use clanman_protocol::{GitDiffSummary, GitFileChange};
+use clanman_protocol::{GitDiffSummary, GitFileChange, GitFilePatch};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -29,7 +30,11 @@ pub async fn current_branch(dir: &str) -> Option<String> {
     }
 }
 
-pub async fn create_worktree(repo_dir: &str, slug: &str, branch: Option<&str>) -> Result<(PathBuf, String)> {
+pub async fn create_worktree(
+    repo_dir: &str,
+    slug: &str,
+    branch: Option<&str>,
+) -> Result<(PathBuf, String)> {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("clanman")
@@ -92,7 +97,7 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
     let branch = current_branch(dir).await;
 
     let status_out = Command::new("git")
-        .args(["-C", dir, "status", "--porcelain"])
+        .args(["-C", dir, "status", "--porcelain", "-uall"])
         .output()
         .await
         .ok();
@@ -103,50 +108,72 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
             if line.len() < 4 {
                 continue;
             }
-            let status = line[..2].trim().to_string();
-            let path = line[3..].trim().to_string();
+            let x = line.as_bytes()[0] as char;
+            let y = line.as_bytes()[1] as char;
+            let raw_path = line[3..].trim();
+            // Handle rename syntax `old -> new`
+            let path = raw_path
+                .split(" -> ")
+                .last()
+                .unwrap_or(raw_path)
+                .trim_matches('"')
+                .to_string();
+            let untracked = x == '?' && y == '?';
+            let staged = !untracked && x != ' ';
+            let status = if untracked {
+                "??".into()
+            } else {
+                line[..2].trim().to_string()
+            };
             files.push(GitFileChange {
                 path,
                 status,
                 insertions: 0,
                 deletions: 0,
+                staged,
+                untracked,
             });
         }
     }
 
-    // Parse numstat for insertions/deletions
-    if let Ok(numstat) = Command::new("git")
-        .args(["-C", dir, "diff", "--numstat"])
-        .output()
-        .await
-    {
-        for line in String::from_utf8_lossy(&numstat.stdout).lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() == 3 {
-                let ins = parts[0].parse::<u32>().unwrap_or(0);
-                let del = parts[1].parse::<u32>().unwrap_or(0);
-                if let Some(f) = files.iter_mut().find(|f| f.path == parts[2]) {
-                    f.insertions = ins;
-                    f.deletions = del;
+    // Collect numstat from both unstaged (`git diff`) and staged (`git diff --cached`)
+    let mut stats: HashMap<String, (u32, u32)> = HashMap::new();
+    for args in [
+        vec!["-C", dir, "diff", "--numstat"],
+        vec!["-C", dir, "diff", "--cached", "--numstat"],
+    ] {
+        if let Ok(numstat) = Command::new("git").args(&args).output().await {
+            for line in String::from_utf8_lossy(&numstat.stdout).lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() == 3 {
+                    let ins = parts[0].parse::<u32>().unwrap_or(0);
+                    let del = parts[1].parse::<u32>().unwrap_or(0);
+                    let entry = stats.entry(parts[2].to_string()).or_insert((0, 0));
+                    entry.0 += ins;
+                    entry.1 += del;
                 }
             }
         }
     }
 
-    let diff_out = Command::new("git")
-        .args(["-C", dir, "diff"])
-        .output()
-        .await
-        .ok();
-    let mut unified_diff = diff_out
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    for f in &mut files {
+        if let Some((ins, del)) = stats.get(&f.path) {
+            f.insertions = *ins;
+            f.deletions = *del;
+        } else if f.untracked {
+            let full = Path::new(dir).join(&f.path);
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                f.insertions = content.lines().count() as u32;
+            }
+        }
+    }
 
-    // Cap diff payload at 128 KiB to keep UI & mobile snappy
+    // Combined diff (HEAD covers staged + unstaged; fall back to plain diff + cached if unborn HEAD)
+    let mut unified_diff = run_git_diff_all(dir).await;
     const MAX_DIFF_BYTES: usize = 128 * 1024;
     if unified_diff.len() > MAX_DIFF_BYTES {
         unified_diff.truncate(MAX_DIFF_BYTES);
-        unified_diff.push_str("\n... [diff truncated] ...\n");
+        unified_diff.push_str("\n... [diff truncated — click a file for its full patch] ...\n");
     }
 
     GitDiffSummary {
@@ -157,4 +184,110 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
         files,
         unified_diff,
     }
+}
+
+/// Return the full reviewable unified patch for a single file (works for staged, unstaged, and untracked new files).
+pub async fn file_patch(dir: &str, rel_path: &str) -> Result<GitFilePatch> {
+    if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
+        return Err(anyhow!("invalid relative file path"));
+    }
+
+    // 1. Try `git diff HEAD -- <path>` (combines staged + unstaged changes cleanly)
+    let head_diff = Command::new("git")
+        .args(["-C", dir, "diff", "HEAD", "--", rel_path])
+        .output()
+        .await?;
+    if head_diff.status.success() {
+        let txt = String::from_utf8_lossy(&head_diff.stdout).to_string();
+        if !txt.trim().is_empty() {
+            return Ok(GitFilePatch {
+                path: rel_path.to_string(),
+                patch: txt,
+            });
+        }
+    }
+
+    // 2. Fallback for repos with no HEAD commit yet: combine cached + working tree diff
+    let mut combined = String::new();
+    for extra in [&["diff", "--cached", "--", rel_path][..], &["diff", "--", rel_path][..]] {
+        let mut args = vec!["-C", dir];
+        args.extend_from_slice(extra);
+        if let Ok(out) = Command::new("git").args(&args).output().await {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if !s.trim().is_empty() {
+                    combined.push_str(&s);
+                }
+            }
+        }
+    }
+    if !combined.trim().is_empty() {
+        return Ok(GitFilePatch {
+            path: rel_path.to_string(),
+            patch: combined,
+        });
+    }
+
+    // 3. Untracked new file: synthesize a clean unified `+` patch
+    let full_path = Path::new(dir).join(rel_path);
+    if full_path.is_file() {
+        match std::fs::read(&full_path) {
+            Ok(bytes) => {
+                if bytes.iter().take(4096).any(|&b| b == 0) {
+                    return Ok(GitFilePatch {
+                        path: rel_path.to_string(),
+                        patch: format!("Binary file {rel_path} ({} bytes)", bytes.len()),
+                    });
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                let mut patch = format!(
+                    "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n",
+                    lines.len()
+                );
+                for line in lines.iter().take(1500) {
+                    patch.push('+');
+                    patch.push_str(line);
+                    patch.push('\n');
+                }
+                if lines.len() > 1500 {
+                    patch.push_str("... [file truncated at 1500 lines] ...\n");
+                }
+                return Ok(GitFilePatch {
+                    path: rel_path.to_string(),
+                    patch,
+                });
+            }
+            Err(e) => return Err(anyhow!("failed to read {rel_path}: {e}")),
+        }
+    }
+
+    Ok(GitFilePatch {
+        path: rel_path.to_string(),
+        patch: format!("No diff available for {rel_path}."),
+    })
+}
+
+async fn run_git_diff_all(dir: &str) -> String {
+    if let Ok(out) = Command::new("git")
+        .args(["-C", dir, "diff", "HEAD"])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).to_string();
+        }
+    }
+    let mut combined = String::new();
+    for args in [
+        vec!["-C", dir, "diff", "--cached"],
+        vec!["-C", dir, "diff"],
+    ] {
+        if let Ok(out) = Command::new("git").args(&args).output().await {
+            if out.status.success() {
+                combined.push_str(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    combined
 }
