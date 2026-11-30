@@ -15,6 +15,7 @@ impl ClanmanApp {
             ActiveTab::Agents => self.render_agents_view(cx).into_any_element(),
             ActiveTab::CliProxy => self.render_cliproxy_view(cx).into_any_element(),
             ActiveTab::Remote => self.render_remote_view(cx).into_any_element(),
+            ActiveTab::Settings => self.render_settings_view(cx).into_any_element(),
         }
     }
 

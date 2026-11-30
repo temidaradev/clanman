@@ -31,6 +31,7 @@ pub enum ActiveTab {
     Agents,
     CliProxy,
     Remote,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1532,6 +1533,78 @@ impl Render for ClanmanApp {
             .text_color(t.text())
             .text_sm()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                // App shortcuts on the platform modifier (⌘ on macOS, Ctrl elsewhere).
+                let m = ev.keystroke.modifiers;
+                if m.secondary(cx) {
+                    let key = ev.keystroke.key.as_str();
+                    let handled = match (key, m.shift, m.alt) {
+                        ("n", false, false) => {
+                            this.active_tab = ActiveTab::Sessions;
+                            this.open_new_session(cx);
+                            true
+                        }
+                        (",", false, false) => {
+                            this.active_tab = ActiveTab::Settings;
+                            true
+                        }
+                        ("r", false, false) => {
+                            this.refresh_all(cx);
+                            true
+                        }
+                        ("t", true, false) => {
+                            this.session_view_mode = match this.session_view_mode {
+                                SessionViewMode::Chat => SessionViewMode::Terminal,
+                                SessionViewMode::Terminal => SessionViewMode::Chat,
+                            };
+                            true
+                        }
+                        ("d", true, false) => {
+                            this.inspector_open = true;
+                            this.inspector_tab = InspectorTab::Diffs;
+                            true
+                        }
+                        ("i", false, true) => {
+                            this.inspector_open = !this.inspector_open;
+                            true
+                        }
+                        ("j", false, false) => {
+                            // Next session that needs you.
+                            let next = this
+                                .sessions
+                                .iter()
+                                .filter(|s| {
+                                    !s.archived
+                                        && matches!(
+                                            s.status,
+                                            clanman_protocol::SessionStatus::NeedsAttention { .. }
+                                        )
+                                })
+                                .find(|s| Some(s.id) != this.selected_session_id)
+                                .cloned();
+                            if let Some(s) = next {
+                                this.select_session(&s, cx);
+                            }
+                            true
+                        }
+                        (d, false, false) if d.len() == 1 && ("1"..="9").contains(&d) => {
+                            // Nth session, most recent first (archived excluded).
+                            let mut visible: Vec<&Session> =
+                                this.sessions.iter().filter(|s| !s.archived).collect();
+                            visible.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
+                            let idx = d.parse::<usize>().unwrap_or(1) - 1;
+                            if let Some(s) = visible.get(idx).map(|s| (*s).clone()) {
+                                this.select_session(&s, cx);
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
                 if ev.keystroke.key == "escape"
                     && (this.show_new_session_panel || this.show_theme_menu || this.show_host_menu)
                 {

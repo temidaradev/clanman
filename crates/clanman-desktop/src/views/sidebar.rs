@@ -510,6 +510,18 @@ impl ClanmanApp {
                             })),
                     )
                     .child(
+                        ui::icon_button(
+                            "sidebar-settings",
+                            IconName::Settings,
+                            self.active_tab == ActiveTab::Settings,
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_tab = ActiveTab::Settings;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         ui::icon_button("sidebar-refresh", IconName::RefreshCw, false, &t)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_all(cx);

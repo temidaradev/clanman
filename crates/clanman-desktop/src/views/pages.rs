@@ -1078,4 +1078,300 @@ impl ClanmanApp {
                 ),
             )
     }
+
+    // ======================================================================================
+    // Settings
+    // ======================================================================================
+    pub(super) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let ind = self.indicator.clone();
+
+        let themes =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(crate::theme::ThemeKind::ALL.iter().map(|kind| {
+                    let kind = *kind;
+                    let p = kind.palette();
+                    let active = kind == self.theme;
+                    div()
+                        .id(SharedString::from(format!("settings-theme-{}", kind.id())))
+                        .w(px(150.0))
+                        .p_2()
+                        .rounded(px(10.0))
+                        .bg(p.canvas())
+                        .border_1()
+                        .border_color(if active {
+                            t.accent()
+                        } else {
+                            p.border_strong()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(div().h(px(26.0)).w(px(30.0)).rounded(px(5.0)).bg(p.panel()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(26.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.surface())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px_1p5()
+                                        .child(div().size(px(6.0)).rounded_full().bg(p.accent()))
+                                        .child(div().size(px(6.0)).rounded_full().bg(p.green()))
+                                        .child(div().size(px(6.0)).rounded_full().bg(p.purple())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(p.text())
+                                .child(kind.name())
+                                .when(active, |el| {
+                                    el.child(ui::icon(IconName::Check, 12.0, p.accent()))
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_theme(kind, cx)))
+                }));
+
+        let style_track = ui::segmented_track(&t).children(
+            crate::indicator::SpinnerStyle::ALL.iter().map(|style| {
+                let style = *style;
+                ui::segment(
+                    SharedString::from(format!("spinner-{}", style.label())),
+                    None,
+                    style.label(),
+                    ind.style == style,
+                    &t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.indicator.style = style;
+                    crate::indicator::save_settings(&this.indicator);
+                    cx.notify();
+                }))
+            }),
+        );
+
+        let indicator_card = ui::card(&t)
+            .child(ui::card_header(
+                Some((IconName::Sparkles, t.accent())),
+                "Working indicator",
+                Some("Shown in chat while the agent works. Mirrors Claude's own status line when available.".into()),
+                &t,
+            ))
+            .child(ui::field("Spinner", style_track, &t))
+            .child(
+                div()
+                    .flex()
+                    .gap_6()
+                    .child(
+                        ui::switch("settings-elapsed", ind.show_elapsed, "Show elapsed time", &t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.indicator.show_elapsed = !this.indicator.show_elapsed;
+                                crate::indicator::save_settings(&this.indicator);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::switch("settings-tips", ind.show_tips, "Show tips", &t).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.indicator.show_tips = !this.indicator.show_tips;
+                                crate::indicator::save_settings(&this.indicator);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(t.text_faint())
+                            .child(format!(
+                                "{} verbs · {} tips · edit them in {}",
+                                ind.verbs.len(),
+                                ind.tips.len(),
+                                crate::indicator::settings_path().display()
+                            )),
+                    )
+                    .child(
+                        ui::button("settings-edit-indicator", Some(IconName::FileText), "Edit file", Btn::Ghost, &t)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let path = crate::indicator::settings_path();
+                                cx.open_url(&format!("file://{}", path.display()));
+                            })),
+                    )
+                    .child(
+                        ui::button("settings-reload-indicator", Some(IconName::RefreshCw), "Reload", Btn::Ghost, &t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.indicator = crate::indicator::load_settings();
+                                this.set_banner("Reloaded indicator settings.", false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::button("settings-reset-indicator", None, "Reset", Btn::Ghost, &t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.indicator = Default::default();
+                                crate::indicator::save_settings(&this.indicator);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+
+        let account = self.hosts.as_ref().and_then(|h| h.account.clone());
+        let mono = |s: String| {
+            div()
+                .font_family(ui::MONO)
+                .text_xs()
+                .text_color(t.text())
+                .child(s)
+        };
+        let connection_card = ui::card(&t)
+            .child(ui::card_header(
+                Some((IconName::Network, t.cyan())),
+                "Connection",
+                Some("Which daemon this window drives, and your Clanman account.".into()),
+                &t,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(ui::kv_row(
+                        "Driving",
+                        mono(match &self.active_host {
+                            Some(h) => format!("{} · {}", h.hostname, h.base_url),
+                            None => format!("This machine · {}", self.base_url),
+                        }),
+                        &t,
+                    ))
+                    .child(ui::kv_row(
+                        "Daemon",
+                        ui::status_pill(
+                            if self.daemon_online {
+                                "Online"
+                            } else {
+                                "Offline"
+                            },
+                            if self.daemon_online {
+                                t.green()
+                            } else {
+                                t.red()
+                            },
+                            &t,
+                        ),
+                        &t,
+                    ))
+                    .child(ui::kv_row(
+                        "Account",
+                        mono(
+                            account
+                                .map(|a| format!("{} ({})", a.name, a.email))
+                                .unwrap_or_else(|| "Not signed in".into()),
+                        ),
+                        &t,
+                    ))
+                    .child(ui::kv_row(
+                        "Sync server",
+                        mono(
+                            self.hosts
+                                .as_ref()
+                                .and_then(|h| h.sync_server_url.clone())
+                                .unwrap_or_else(|| "-".into()),
+                        ),
+                        &t,
+                    )),
+            )
+            .child(
+                div().flex().justify_end().child(
+                    ui::button(
+                        "settings-open-remote",
+                        Some(IconName::Globe),
+                        "Account & devices",
+                        Btn::Secondary,
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_tab = ActiveTab::Remote;
+                        cx.notify();
+                    })),
+                ),
+            );
+
+        let data_dir = dirs::data_local_dir()
+            .map(|d| d.join("clanman").display().to_string())
+            .unwrap_or_else(|| "-".into());
+        let about_card = ui::card(&t)
+            .child(ui::card_header(
+                Some((IconName::Info, t.text_muted())),
+                "About",
+                None,
+                &t,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(ui::kv_row(
+                        "Version",
+                        mono(env!("CARGO_PKG_VERSION").to_string()),
+                        &t,
+                    ))
+                    .child(ui::kv_row("Data", mono(data_dir), &t))
+                    .child(ui::kv_row(
+                        "Source",
+                        mono("github.com/temidaradev/clanman".into()),
+                        &t,
+                    )),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.page_toolbar(IconName::Settings, "Settings", cx))
+            .child(
+                page_body("settings-scroll").child(
+                    page_column()
+                        .child(ui::page_header(
+                            "Settings",
+                            "Appearance, chat, connection and app info.",
+                            &t,
+                        ))
+                        .child(
+                            ui::card(&t)
+                                .child(ui::card_header(
+                                    Some((IconName::Palette, t.purple())),
+                                    "Appearance",
+                                    Some("Theme for the whole app, including the terminal.".into()),
+                                    &t,
+                                ))
+                                .child(themes),
+                        )
+                        .child(indicator_card)
+                        .child(connection_card)
+                        .child(about_card),
+                ),
+            )
+    }
 }

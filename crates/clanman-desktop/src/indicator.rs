@@ -37,6 +37,22 @@ impl SpinnerStyle {
         }
     }
 
+    pub const ALL: [SpinnerStyle; 4] = [
+        SpinnerStyle::Claude,
+        SpinnerStyle::Braille,
+        SpinnerStyle::Dots,
+        SpinnerStyle::Arc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SpinnerStyle::Claude => "Claude ✻",
+            SpinnerStyle::Braille => "Braille ⠋",
+            SpinnerStyle::Dots => "Dots …",
+            SpinnerStyle::Arc => "Arc ◜",
+        }
+    }
+
     /// Frame to draw `elapsed` after the turn started.
     pub fn frame(self, elapsed: Duration) -> &'static str {
         let frames = self.frames();
@@ -133,6 +149,17 @@ pub fn settings_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("clanman")
         .join("indicator.json")
+}
+
+/// Persist settings (pretty JSON, so the file stays hand-editable).
+pub fn save_settings(settings: &IndicatorSettings) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 /// Load settings, writing the defaults on first run so users have a file to edit.
