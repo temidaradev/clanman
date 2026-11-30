@@ -1,0 +1,69 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderBackend {
+    /// Use the harness's own native subscription / login directly without proxying.
+    Native,
+    /// Route the harness through a local or remote CLIProxyAPI instance.
+    CliProxy {
+        base_url: String,
+        api_key: String,
+        /// Optional model alias exposed by CLIProxyAPI (e.g. "gpt-5-codex", "claude-sonnet-4-5").
+        default_model: Option<String>,
+        /// Target wire compatibility ("anthropic" | "openai" | "auto").
+        protocol: ProxyProtocol,
+    },
+    /// Direct custom OpenAI/Anthropic-compatible endpoint + API key.
+    CustomEndpoint {
+        base_url: String,
+        api_key: String,
+        default_model: Option<String>,
+        protocol: ProxyProtocol,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+    #[default]
+    Auto,
+    Anthropic,
+    OpenAi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub backend: ProviderBackend,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProxyStatus {
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub running: bool,
+    pub managed_by_daemon: bool,
+    pub base_url: String,
+    pub available_models: Vec<String>,
+    pub accounts: Vec<CliProxyAccount>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProxyAccount {
+    pub provider: String,
+    pub label: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProxyLoginRequest {
+    /// Provider name supported by CLIProxyAPI (e.g., "claude", "codex", "gemini", "antigravity").
+    pub provider: String,
+}

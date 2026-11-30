@@ -1,0 +1,60 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::HarnessKind;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Starting,
+    Running,
+    Idle,
+    NeedsAttention { reason: String },
+    Exited { code: i32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: Uuid,
+    pub name: String,
+    pub tmux_session: String,
+    pub workspace_path: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub harness: HarnessKind,
+    pub profile_id: Option<String>,
+    pub model_override: Option<String>,
+    pub status: SessionStatus,
+    pub created_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub name: Option<String>,
+    pub workspace_path: String,
+    pub harness: HarnessKind,
+    pub profile_id: Option<String>,
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+    pub worktree_branch: Option<String>,
+    pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendKeysRequest {
+    pub keys: String,
+    #[serde(default = "default_true")]
+    pub enter: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameSessionRequest {
+    pub name: String,
+}
