@@ -17,13 +17,25 @@ OUT="$(mkdir -p "${2:-$ROOT/dist}" && cd "${2:-$ROOT/dist}" && pwd)"
 APP="$OUT/Clanman.app"
 
 cd "$ROOT/apps/apple"
-ARCH_FLAGS=(--arch arm64 --arch x86_64)
-swift build -c release --product ClanmanMac "${ARCH_FLAGS[@]}"
-BIN_DIR="$(swift build -c release --product ClanmanMac "${ARCH_FLAGS[@]}" --show-bin-path)"
+# Build each architecture with SwiftPM's native build system, then merge with
+# lipo. (A multi-`--arch` build goes through xcbuild, which fails on SwiftTerm's
+# build-tool plugin with some Xcode versions.)
+# Some SwiftPM versions share one output dir across triples, so copy each slice
+# out right after it's built.
+SLICE_DIR="$(mktemp -d)"
+SLICES=()
+for triple in arm64-apple-macosx x86_64-apple-macosx; do
+  swift build -c release --product ClanmanMac --triple "$triple"
+  bin="$(swift build -c release --product ClanmanMac --triple "$triple" --show-bin-path)/ClanmanMac"
+  cp "$bin" "$SLICE_DIR/ClanmanMac-$triple"
+  SLICES+=("$SLICE_DIR/ClanmanMac-$triple")
+done
+UNIVERSAL="$SLICE_DIR/ClanmanMac"
+lipo -create "${SLICES[@]}" -output "$UNIVERSAL"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN_DIR/ClanmanMac" "$APP/Contents/MacOS/Clanman"
+cp "$UNIVERSAL" "$APP/Contents/MacOS/Clanman"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
