@@ -54,6 +54,8 @@ public struct PendingPrompt: Identifiable, Equatable {
     public let text: String
     /// Number of user turns in the transcript when this was sent.
     public let baseUserTurns: Int
+    /// File names of the attachments sent with it (shown as chips on the pending bubble).
+    public var attachmentNames: [String] = []
 }
 
 /// A daemon the app can bind to: this Mac, a machine on the account, or one added by hand.
@@ -153,6 +155,8 @@ public final class ClanmanViewModel: ObservableObject {
     @Published public var isErrorBanner = false
     /// Session to select when the toast is clicked (notification fallback).
     @Published public var bannerSessionID: String?
+    /// Host of `bannerSessionID` (nil = the bound host).
+    var bannerHostID: String?
 
     // New Session form
     @Published public var newWorkspace = FileManager.default.currentDirectoryPath
@@ -234,9 +238,52 @@ public final class ClanmanViewModel: ObservableObject {
     var subagentTask: Task<Void, Never>?
     var subagentChatTask: Task<Void, Never>?
 
-    /// Statuses from the previous poll (for attention / finished notifications).
+    /// Statuses from the previous poll (for attention / finished notifications), keyed by
+    /// `hostKey(sessionID, hostID:)` so every machine keeps its own baseline.
     var previousStatuses: [String: SessionStatusInfo] = [:]
-    var notifiedBaseline = false
+    /// Hosts whose first session list has been seen (no notifications for that one).
+    var notifiedHosts: Set<String> = []
+
+    // MARK: Attachments
+    /// Files waiting in the composer (each uploads as soon as it's added).
+    @Published public var composerAttachments: [ComposerAttachment] = []
+    var attachmentTasks: [UUID: Task<UploadedAttachment, Error>] = [:]
+
+    // MARK: All machines
+    /// Sessions and reachability of every machine except the bound one (which lives in
+    /// `sessions` / `daemonOnline`), keyed by host id.
+    @Published public var machines: [String: MachineState] = [:]
+    /// nil = automatic (all machines when more than one is reachable).
+    @Published public var allMachinesPreference: Bool? {
+        didSet {
+            if let allMachinesPreference {
+                UserDefaults.standard.set(allMachinesPreference, forKey: SettingsKey.sidebarAllMachines)
+            } else {
+                UserDefaults.standard.removeObject(forKey: SettingsKey.sidebarAllMachines)
+            }
+        }
+    }
+    /// Per-host clients bound to the endpoint that last answered.
+    var machineClients: [String: ClanmanAPI] = [:]
+    /// Diff badges and subagent lists of hosts that aren't bound right now.
+    var hostCaches: [String: HostScopedCache] = [:]
+    var machinePoll: [String: MachinePoll] = [:]
+    var machineInFlight: Set<String> = []
+    var machinesTask: Task<Void, Never>?
+    /// Harnesses / profiles / CLIProxy / orchestrations change rarely: fetched every ~15s.
+    var lastStaticFetch: Date?
+
+    // MARK: Moving sessions / new session on any machine
+    /// "Continue on…" confirmation sheet.
+    @Published public var continueOnRequest: ContinueOnRequest?
+    /// The move in progress (drives the sheet's progress line).
+    @Published public var sessionMove: SessionMove?
+    /// Machine the New Session sheet launches on (nil = the bound one).
+    @Published public var newSessionHostID: String?
+    /// Agents / profiles / models of `newSessionHostID` when it isn't the bound machine.
+    @Published public var newSessionTarget: MachineCatalog?
+    /// Keeps the toast up until it's closed (e.g. import warnings).
+    @Published public var bannerPersistent = false
 
     var api: ClanmanAPI
     #if os(macOS)
@@ -264,9 +311,14 @@ public final class ClanmanViewModel: ObservableObject {
         if let raw = defaults.dictionary(forKey: SettingsKey.lastViewed) as? [String: Double] {
             lastViewed = raw.mapValues { Date(timeIntervalSince1970: $0) }
         }
+        if defaults.object(forKey: SettingsKey.sidebarAllMachines) != nil {
+            allMachinesPreference = defaults.bool(forKey: SettingsKey.sidebarAllMachines)
+        }
         loadManualHosts()
         restoreHost()
-        SessionNotifier.shared.configure(onOpen: { [weak self] id in self?.openSessionFromNotification(id) })
+        SessionNotifier.shared.configure(onOpen: { [weak self] id, hostID in
+            self?.openSessionFromNotification(id, hostID: hostID)
+        })
     }
 
     static let lastHarnessKey = "clanman.newSession.harness"
@@ -288,7 +340,9 @@ public final class ClanmanViewModel: ObservableObject {
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     await self?.refreshAll()
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    // The selected machine: ~2.5s direct, ~4s through the sync relay.
+                    let relay = Self.isRelayEndpoint(self?.connectedEndpoint)
+                    try? await Task.sleep(nanoseconds: relay ? 4_000_000_000 : 2_500_000_000)
                 }
             }
         }
@@ -328,36 +382,66 @@ public final class ClanmanViewModel: ObservableObject {
                 }
             }
         }
+        if machinesTask == nil {
+            // Ticks every second; each other machine is refreshed every ~15s (backing off
+            // while it's unreachable). The bound machine rides on the main loop.
+            machinesTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    self?.machinesTick()
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        }
     }
 
     // MARK: - UI helpers (no networking)
 
-    /// Non-archived sessions.
+    /// Non-archived sessions of the bound machine.
     public var activeSessions: [ClanmanSession] { sessions.filter { !$0.isArchived } }
 
+    /// Sessions in scope for the sidebar: every reachable machine in "All machines" mode,
+    /// else the bound machine.
+    public var scopedSessions: [ClanmanSession] {
+        showsAllMachines ? machineGroups.filter { $0.reachable == true }.flatMap(\.sessions) : sessions
+    }
+
+    /// Needs attention, across machines in "All machines" mode.
     public var attentionSessions: [ClanmanSession] {
-        Self.sortedByActivity(activeSessions.filter { $0.status?.needsAttention == true })
+        Self.sortedByActivity(scopedSessions.filter { !$0.isArchived && $0.status?.needsAttention == true })
     }
 
-    public var pinnedSessions: [ClanmanSession] {
-        Self.sortedByActivity(activeSessions.filter(\.isPinned))
-    }
+    public var pinnedSessions: [ClanmanSession] { Self.pinned(sessions) }
 
-    public var archivedSessions: [ClanmanSession] {
-        Self.sortedByActivity(sessions.filter(\.isArchived))
-    }
+    public var archivedSessions: [ClanmanSession] { Self.archived(sessions) }
 
     /// Unpinned, unarchived sessions grouped by project (alphabetical), each group newest first.
-    public var sessionGroups: [(project: String, sessions: [ClanmanSession])] {
-        let grouped = Dictionary(grouping: activeSessions.filter { !$0.isPinned }, by: { $0.projectName })
+    public var sessionGroups: [(project: String, sessions: [ClanmanSession])] { Self.projectGroups(sessions) }
+
+    static func pinned(_ list: [ClanmanSession]) -> [ClanmanSession] {
+        sortedByActivity(list.filter { !$0.isArchived && $0.isPinned })
+    }
+
+    static func archived(_ list: [ClanmanSession]) -> [ClanmanSession] {
+        sortedByActivity(list.filter(\.isArchived))
+    }
+
+    static func projectGroups(_ list: [ClanmanSession]) -> [(project: String, sessions: [ClanmanSession])] {
+        let grouped = Dictionary(grouping: list.filter { !$0.isArchived && !$0.isPinned }, by: { $0.projectName })
         return grouped.keys.sorted().map { key in
-            (key, Self.sortedByActivity(grouped[key] ?? []))
+            (key, sortedByActivity(grouped[key] ?? []))
         }
     }
 
-    /// Flat sidebar order (pinned, then project groups), used by ⌘1…⌘9.
+    /// Pinned, then project groups.
+    static func sidebarOrder(_ list: [ClanmanSession]) -> [ClanmanSession] {
+        pinned(list) + projectGroups(list).flatMap(\.sessions)
+    }
+
+    /// Flat sidebar order (pinned, then project groups; machine by machine in "All machines"
+    /// mode), used by ⌘1…⌘9.
     public var sidebarOrderedSessions: [ClanmanSession] {
-        pinnedSessions + sessionGroups.flatMap(\.sessions)
+        guard showsAllMachines else { return Self.sidebarOrder(sessions) }
+        return machineGroups.filter { $0.reachable == true }.flatMap { Self.sidebarOrder($0.sessions) }
     }
 
     public static func sortedByActivity(_ list: [ClanmanSession]) -> [ClanmanSession] {
@@ -381,11 +465,18 @@ public final class ClanmanViewModel: ObservableObject {
         pendingPrompts.filter { $0.sessionID == selectedSessionID }
     }
 
-    /// Distinct workspace paths from known sessions, most recent first.
-    public var recentWorkspaces: [String] {
+    /// Distinct workspace paths from the New Session target machine's sessions, most recent first.
+    public var recentWorkspaces: [String] { recentWorkspaces(onHost: newSessionHostID) }
+
+    /// Distinct workspace paths from one machine's sessions (nil = the bound one).
+    public func recentWorkspaces(onHost hostID: String?) -> [String] {
+        if let hostID, hostID != currentHost?.id, let target = newSessionTarget, target.hostID == hostID, !target.isLoading {
+            return Array(target.workspaces.prefix(5))
+        }
+        let list = (hostID == nil || hostID == currentHost?.id) ? sessions : (machines[hostID!]?.sessions ?? [])
         var seen = Set<String>()
         var out: [String] = []
-        for s in Self.sortedByActivity(sessions) where !seen.contains(s.workspace_path) {
+        for s in Self.sortedByActivity(list) where !seen.contains(s.workspace_path) {
             seen.insert(s.workspace_path)
             out.append(s.workspace_path)
         }
@@ -410,36 +501,50 @@ public final class ClanmanViewModel: ObservableObject {
         }
     }
 
-    public func openNewSession(workspace: String? = nil, harness: String? = nil, profile: String? = nil, model: String? = nil) {
+    /// Opens the New Session sheet, on `hostID`'s machine (default: the selected session's).
+    public func openNewSession(workspace: String? = nil, harness: String? = nil, profile: String? = nil,
+                               model: String? = nil, hostID: String? = nil) {
         applyNewSessionDefaults()
-        if let workspace { newWorkspace = workspace }
         if let harness { newHarness = harness }
         if let profile { newProfile = profile }
         if let model { newModel = model }
+        // The selected session's machine, else the first one that answers.
+        let fallback = daemonOnline ? currentHost?.id : (reachableMachines.first?.id ?? currentHost?.id)
+        // A plain "New Session" reopens on the machine picked last time; launches from a
+        // project / agent / proxy page stay on the machine that page shows.
+        let plain = workspace == nil && harness == nil && profile == nil && model == nil
+        selectNewSessionMachine(hostID ?? (plain ? rememberedNewSessionMachine : nil) ?? fallback, workspace: workspace)
         // Fall back to an available agent if the remembered one is gone.
-        if !harnesses.isEmpty, !harnesses.contains(where: { $0.binary == newHarness && $0.available }),
-           let first = harnesses.first(where: \.available) {
+        let agents = newSessionHarnesses
+        if !agents.isEmpty, !agents.contains(where: { $0.binary == newHarness && $0.available }),
+           let first = agents.first(where: \.available) {
             newHarness = first.binary
         }
         launchError = nil
         showNewSessionSheet = true
     }
 
-    public func showToast(_ message: String, error: Bool = false, sessionID: String? = nil) {
+    public func showToast(_ message: String, error: Bool = false, sessionID: String? = nil, hostID: String? = nil,
+                          persistent: Bool = false) {
         banner = message
         isErrorBanner = error
+        bannerPersistent = persistent
         bannerSessionID = sessionID
+        bannerHostID = hostID
     }
 
     public func openSettings() { settingsRequest += 1 }
 
     // MARK: - Unread tracking
 
-    func hostKey(_ sessionID: String) -> String { "\(currentHost?.id ?? "none")/\(sessionID)" }
+    /// `host/session` key (the bound host when `hostID` is nil).
+    func hostKey(_ sessionID: String, hostID: String? = nil) -> String {
+        "\(hostID ?? currentHost?.id ?? "none")/\(sessionID)"
+    }
 
     public func isUnread(_ session: ClanmanSession) -> Bool {
         guard session.id != selectedSessionID, let activity = session.lastActivityDate,
-              let viewed = lastViewed[hostKey(session.id)] else { return false }
+              let viewed = lastViewed[hostKey(session.id, hostID: hostID(of: session.id))] else { return false }
         return activity > viewed.addingTimeInterval(1)
     }
 
@@ -449,10 +554,10 @@ public final class ClanmanViewModel: ObservableObject {
     }
 
     /// Sessions seen for the first time start as read (no wall of dots on first launch).
-    func seedLastViewed(for list: [ClanmanSession]) {
+    func seedLastViewed(for list: [ClanmanSession], hostID: String? = nil) {
         var changed = false
-        for s in list where lastViewed[hostKey(s.id)] == nil {
-            lastViewed[hostKey(s.id)] = s.lastActivityDate ?? Date()
+        for s in list where lastViewed[hostKey(s.id, hostID: hostID)] == nil {
+            lastViewed[hostKey(s.id, hostID: hostID)] = s.lastActivityDate ?? Date()
             changed = true
         }
         if changed { persistLastViewed() }
@@ -483,27 +588,32 @@ public final class ClanmanViewModel: ObservableObject {
             processStatusTransitions(list)
             if list != sessions { sessions = list }
         }
-        if let hs = try? await api.listHarnesses() { harnesses = hs }
-        if let ps = try? await api.listProfiles() { profiles = ps }
-        if let cp = try? await api.cliproxyStatus() {
-            cliproxy = cp
-            if !hydratedProxy {
-                proxyURL = cp.base_url
-                hydratedProxy = true
+        if lastStaticFetch.map({ Date().timeIntervalSince($0) > 15 }) ?? true {
+            lastStaticFetch = Date()
+            if let hs = try? await boundAPI.listHarnesses(), boundAPI === api { harnesses = hs }
+            if let ps = try? await boundAPI.listProfiles(), boundAPI === api { profiles = ps }
+            if let cp = try? await boundAPI.cliproxyStatus(), boundAPI === api {
+                cliproxy = cp
+                if !hydratedProxy {
+                    proxyURL = cp.base_url
+                    hydratedProxy = true
+                }
+            }
+            if let os = try? await boundAPI.listOrchestrations(), boundAPI === api {
+                orchestrations = os
+                if let first = os.first, let detail = try? await boundAPI.getOrchestration(id: first.id), boundAPI === api {
+                    selectedOrch = detail
+                }
             }
         }
         // Usage has its own (slower) loop; only kick it off here if we have never loaded it.
         if usage == nil, !usageLoading, (lastUsageAttempt.map { Date().timeIntervalSince($0) > 15 } ?? true) {
             Task { await refreshUsage() }
         }
-        if let os = try? await api.listOrchestrations() {
-            orchestrations = os
-            if let first = os.first, let detail = try? await api.getOrchestration(id: first.id) {
-                selectedOrch = detail
-            }
-        }
+        guard boundAPI === api else { return }
 
-        if selectedSessionID == nil, let first = sidebarOrderedSessions.first {
+        // Only auto-select on the bound machine (never jump to another one).
+        if selectedSessionID == nil, let first = Self.sidebarOrder(sessions).first {
             selectSession(first, switchTab: false)
         }
 
@@ -513,13 +623,13 @@ public final class ClanmanViewModel: ObservableObject {
                lastViewed[hostKey(captured)].map({ Date().timeIntervalSince($0) > 10 }) ?? true {
                 markViewed(captured)
             }
-            if let chat = try? await api.sessionChat(id: captured), selectedSessionID == captured {
+            if let chat = try? await boundAPI.sessionChat(id: captured), boundAPI === api, selectedSessionID == captured {
                 if chat != activeChat { activeChat = chat }
                 reconcilePending(with: chat)
                 updateWorkingClock()
                 noteSubagentToolTurns(in: chat)
             }
-            if let diff = try? await api.sessionDiff(id: captured), selectedSessionID == captured {
+            if let diff = try? await boundAPI.sessionDiff(id: captured), boundAPI === api, selectedSessionID == captured {
                 if diff != activeDiff { activeDiff = diff }
                 diffStats[captured] = DiffStat(insertions: diff.files.reduce(0) { $0 + $1.insertions },
                                                deletions: diff.files.reduce(0) { $0 + $1.deletions })
@@ -557,6 +667,14 @@ public final class ClanmanViewModel: ObservableObject {
     func selectSession(_ session: ClanmanSession, switchTab: Bool) {
         let changed = selectedSessionID != session.id
         if changed, let previous = selectedSessionID { markViewed(previous) }
+        // A session on another machine: bind that machine's client first, so chat, terminal,
+        // diffs, subagents and the model picker all talk to it.
+        if let hid = hostID(of: session.id), hid != currentHost?.id {
+            guard let host = hostTarget(id: hid), activateMachine(host) else {
+                showToast("Can't reach \(machineName(hostID: hid)) right now.", error: true)
+                return
+            }
+        }
         selectedSessionID = session.id
         if switchTab { selectedTab = .sessions }
         markViewed(session.id)
@@ -649,6 +767,11 @@ public final class ClanmanViewModel: ObservableObject {
             archived: fields["archived"] as? Bool
         )
         guard optimistic != session else { return }
+        // Pin / archive / rename from the combined sidebar: PATCH the machine that runs it.
+        if let hid = hostID(of: session.id), hid != currentHost?.id {
+            applyMachineSessionUpdate(session, optimistic: optimistic, hostID: hid, fields: fields, failure: failure)
+            return
+        }
         let previous = sessions
         if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i] = optimistic }
         let boundAPI = api
@@ -717,7 +840,12 @@ public final class ClanmanViewModel: ObservableObject {
         guard let sid = selectedSessionID else { return }
         let trimmed = chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let comments = visibleReviewComments
-        guard !trimmed.isEmpty || !comments.isEmpty else { return }
+        let attachments = visibleComposerAttachments
+        guard !trimmed.isEmpty || !comments.isEmpty || !attachments.isEmpty else { return }
+        if let failed = attachments.first(where: \.isFailed) {
+            showToast("“\(failed.name)” didn't upload. Retry or remove it first.", error: true)
+            return
+        }
         var text = trimmed
         if !comments.isEmpty {
             let lines = comments.map { "- \($0.label) — \($0.text)" }.joined(separator: "\n")
@@ -725,19 +853,25 @@ public final class ClanmanViewModel: ObservableObject {
             reviewComments.removeAll { $0.sessionID == sid }
         }
         chatPrompt = ""
+        composerAttachments.removeAll { $0.sessionID == sid }
         let baseUserTurns = activeChat?.session_id == sid
             ? (activeChat?.turns.filter { $0.role == "user" }.count ?? 0)
             : 0
-        let pending = PendingPrompt(sessionID: sid, text: text.trimmingCharacters(in: .whitespacesAndNewlines), baseUserTurns: baseUserTurns)
+        var pending = PendingPrompt(sessionID: sid, text: text.trimmingCharacters(in: .whitespacesAndNewlines), baseUserTurns: baseUserTurns)
+        pending.attachmentNames = attachments.map(\.name)
         pendingPrompts.append(pending)
         updateWorkingClock()
         chatScrollRequest += 1
-        Task { await sendPending(pending) }
+        let boundAPI = api
+        Task { await sendPending(pending, attachments: attachments, via: boundAPI) }
     }
 
-    private func sendPending(_ pending: PendingPrompt) async {
+    private func sendPending(_ pending: PendingPrompt, attachments: [ComposerAttachment], via client: ClanmanAPI) async {
         do {
-            try await api.sendPrompt(id: pending.sessionID, prompt: pending.text)
+            // Uploads started when the files were added; wait for any still in flight.
+            let paths = try await uploadedPaths(for: attachments)
+            try await client.sendPrompt(id: pending.sessionID, prompt: pending.text, attachments: paths)
+            forgetUploads(attachments)
             await refreshAll()
         } catch {
             pendingPrompts.removeAll { $0.id == pending.id }
@@ -745,6 +879,7 @@ public final class ClanmanViewModel: ObservableObject {
             if selectedSessionID == pending.sessionID && chatPrompt.isEmpty {
                 chatPrompt = pending.text // give the text back so nothing is lost
             }
+            restoreAttachments(attachments)
             showToast("Couldn't send prompt: \(error.localizedDescription)", error: true)
         }
     }
@@ -771,17 +906,20 @@ public final class ClanmanViewModel: ObservableObject {
             guard p.sessionID == chat.session_id else { return false }
             let newer = userTurns.dropFirst(p.baseUserTurns)
             // Exact match, or (if the daemon normalised the text) any new user turn once the run settled.
-            return newer.contains { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == p.text }
+            // The daemon appends "\n\nAttached:\n<paths>" for attachments; compare the text part.
+            return newer.contains { AttachmentRefs.split($0.content).text == p.text }
                 || (!newer.isEmpty && !chat.is_working)
         }
     }
 
-    /// Answers a yes/no approval prompt by typing into the session's tmux pane.
+    /// Answers a yes/no approval prompt by typing into the session's tmux pane (on whichever
+    /// machine runs it).
     public func respondToApproval(_ session: ClanmanSession, approve: Bool) async {
+        let target = client(for: session)
         do {
-            try await api.sendKeys(id: session.id, keys: approve ? "y" : "n", enter: true)
+            try await target.api.sendKeys(id: session.id, keys: approve ? "y" : "n", enter: true)
             showToast(approve ? "Approved in \(session.name)" : "Denied in \(session.name)")
-            await refreshAll()
+            await refreshAfterChange(onHost: target.hostID)
         } catch {
             showToast("Couldn't send response: \(error.localizedDescription)", error: true)
         }
@@ -828,8 +966,14 @@ public final class ClanmanViewModel: ObservableObject {
 
     public func createSession() async {
         launchError = nil
+        let targetID = newSessionHostID ?? currentHost?.id
+        let isBound = targetID == nil || targetID == currentHost?.id
+        guard let client = isBound ? api : machineClients[targetID!] else {
+            launchError = "Can't reach \(machineName(hostID: targetID)) right now."
+            return
+        }
         do {
-            let sess = try await api.createSession(
+            let sess = try await client.createSession(
                 workspace: newWorkspace,
                 name: newName,
                 harness: newHarness,
@@ -845,8 +989,14 @@ public final class ClanmanViewModel: ObservableObject {
             newInitialPrompt = ""
             newName = ""
             showNewSessionSheet = false
-            showToast("Started \(sess.name)")
-            await refreshAll()
+            rememberNewSessionMachine()
+            if isBound {
+                showToast("Started \(sess.name)")
+                await refreshAll()
+            } else if let targetID {
+                showToast("Started \(sess.name) on \(machineName(hostID: targetID))")
+                adoptNewSession(sess, onHost: targetID)
+            }
             selectSession(sess)
         } catch {
             launchError = error.localizedDescription
@@ -859,8 +1009,9 @@ public final class ClanmanViewModel: ObservableObject {
     }
 
     public func endSession(_ session: ClanmanSession, removeWorktree: Bool = false) async {
+        let target = client(for: session)
         do {
-            try await api.killSession(id: session.id, removeWorktree: removeWorktree)
+            try await target.api.killSession(id: session.id, removeWorktree: removeWorktree)
         } catch {
             showToast("Couldn't end \(session.name): \(error.localizedDescription)", error: true)
         }
@@ -870,13 +1021,14 @@ public final class ClanmanViewModel: ObservableObject {
             activeDiff = nil
             closeSubagent()
         }
-        await refreshAll()
+        await refreshAfterChange(onHost: target.hostID)
     }
 
     public func loadPatch(for path: String) async {
         guard let sid = selectedSessionID else { return }
         selectedDiffFile = path
-        if let patch = try? await api.sessionFilePatch(id: sid, path: path),
+        let boundAPI = api
+        if let patch = try? await boundAPI.sessionFilePatch(id: sid, path: path), boundAPI === api,
            selectedSessionID == sid, selectedDiffFile == path {
             activeFilePatch = patch
         }

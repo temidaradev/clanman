@@ -343,6 +343,22 @@ public struct OrchestrationDetail: Codable {
     public let nodes: [OrchestrationNode]
 }
 
+/// `POST /api/v1/sessions/import` response.
+public struct SessionImportResult: Codable {
+    public let session: ClanmanSession
+    public let workspace_path: String
+    public let warnings: [String]?
+}
+
+/// `POST /api/v1/sessions/{id}/attachments` response.
+public struct UploadedAttachment: Codable, Equatable, Sendable {
+    public let name: String
+    public let path: String
+    public let size: Int
+    public let mime: String?
+    public let is_image: Bool
+}
+
 public struct APIErrorResponse: Codable {
     public let error: String
 }
@@ -517,12 +533,59 @@ public final class ClanmanAPI: @unchecked Sendable {
         try await request("/api/v1/sessions/\(sessionID)/subagents/\(agentID)")
     }
 
-    public func sendPrompt(id: String, prompt: String) async throws {
+    /// Sends a prompt; `attachments` are paths returned by `uploadAttachment` (the prompt may
+    /// then be empty). The daemon appends them as `"\n\nAttached:\n<paths>"`.
+    public func sendPrompt(id: String, prompt: String, attachments: [String] = []) async throws {
+        var body: [String: Any] = ["prompt": prompt]
+        if !attachments.isEmpty { body["attachments"] = attachments }
         let _: AnyCodable = try await request(
             "/api/v1/sessions/\(id)/prompt",
             method: "POST",
-            body: ["prompt": prompt]
+            body: body
         )
+    }
+
+    /// `GET /sessions/{id}/export`: everything needed to continue the session elsewhere
+    /// (working tree changes, untracked files, transcript). Kept as raw JSON (can be MBs) and
+    /// passed through to `importSession` untouched.
+    public func exportSession(id: String) async throws -> Any {
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/sessions/\(id)/export"))
+        req.timeoutInterval = 120
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let _: AnyCodable = try Self.decode(data, resp) // status / error message
+        return try JSONSerialization.jsonObject(with: data)
+    }
+
+    /// `POST /sessions/import` on the target machine: reuses or clones the repo, applies the
+    /// changes, places the transcript and resumes the agent.
+    public func importSession(export: Any, targetWorkspace: String? = nil) async throws -> SessionImportResult {
+        try await request(
+            "/api/v1/sessions/import",
+            method: "POST",
+            body: ["export": export, "target_workspace": targetWorkspace ?? NSNull()],
+            timeout: 300
+        )
+    }
+
+    /// Largest upload the daemon accepts (413 above this).
+    public static let maxAttachmentBytes = 25 * 1024 * 1024
+
+    /// Stores a file in the session workspace's `.clanman/attachments/` (raw bytes as the body).
+    public func uploadAttachment(sessionID: String, name: String, data: Data, mimeType: String) async throws -> UploadedAttachment {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/sessions/\(sessionID)/attachments"),
+                                  resolvingAgainstBaseURL: false)!
+        comps.queryItems = [URLQueryItem(name: "name", value: name)]
+        var req = URLRequest(url: comps.url!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (body, resp) = try await URLSession.shared.upload(for: req, from: data)
+        if let http = resp as? HTTPURLResponse, http.statusCode == 413 {
+            throw NSError(domain: "Clanman", code: 413, userInfo: [NSLocalizedDescriptionKey: "Larger than 25 MB"])
+        }
+        return try Self.decode(body, resp)
     }
 
     /// Sends keystrokes into the session's tmux pane (e.g. "y" + Enter to approve).

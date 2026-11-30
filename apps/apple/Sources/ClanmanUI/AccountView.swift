@@ -512,7 +512,10 @@ struct HostSwitcherChip: View {
     @Environment(\.clanTheme) private var t
     @State private var hovering = false
 
+    private var title: String { vm.showsAllMachines ? "All machines" : vm.currentHostName }
+
     private var dot: StatusKind {
+        if vm.showsAllMachines { return vm.reachableMachineCount > 0 ? .running : .offline }
         if vm.currentHost == nil { return .exited }
         if vm.hostUnreachable { return .attention }
         return vm.daemonOnline ? .running : (vm.didFirstRefresh ? .offline : .starting)
@@ -522,13 +525,13 @@ struct HostSwitcherChip: View {
         Button { vm.showHostSwitcher.toggle() } label: {
             HStack(spacing: 5) {
                 StatusDot(dot, size: 6)
-                Text(vm.currentHostName)
+                Text(title)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(hovering || vm.showHostSwitcher ? t.text : t.textMuted)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: 110, alignment: .trailing)
-                    .fixedSize(horizontal: vm.currentHostName.count < 14, vertical: false)
+                    .fixedSize(horizontal: title.count < 14, vertical: false)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 7.5, weight: .bold))
                     .foregroundStyle(t.textFaint)
@@ -543,7 +546,9 @@ struct HostSwitcherChip: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(vm.connectedEndpoint.map { "Connected to \($0) — switch host" } ?? "Choose a host")
+        .help(vm.showsAllMachines
+              ? "Showing sessions from every machine — switch to one"
+              : (vm.connectedEndpoint.map { "Connected to \($0) — switch host" } ?? "Choose a host"))
         .popover(isPresented: $vm.showHostSwitcher, arrowEdge: .bottom) {
             HostSwitcherList(vm: vm) { vm.showHostSwitcher = false }
                 .environment(\.clanTheme, vm.theme)
@@ -558,6 +563,8 @@ struct HostSwitcherList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
+            allMachinesRow
+            Rectangle().fill(t.border.opacity(0.5)).frame(height: 1).padding(.vertical, 4)
             SectionLabel("Hosts")
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
@@ -586,13 +593,47 @@ struct HostSwitcherList: View {
         .presentationBackground(t.surface)
     }
 
+    /// "All machines": every reachable machine's sessions in the sidebar.
+    private var allMachinesRow: some View {
+        let on = vm.showsAllMachines
+        let total = vm.machineGroups.count
+        return Button {
+            onDone()
+            vm.showAllMachines()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 12))
+                    .foregroundStyle(t.textMuted)
+                    .frame(width: 18)
+                Text("All machines")
+                    .font(ClanFont.bodyMedium)
+                    .foregroundStyle(t.text)
+                Text("\(vm.reachableMachineCount) of \(total) online")
+                    .font(.system(size: 11))
+                    .foregroundStyle(t.textFaint)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(t.accent)
+                    .opacity(on ? 1 : 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .hoverHighlight(selected: on, radius: 6)
+        }
+        .buttonStyle(.plain)
+        .help("Sessions from every machine, grouped by machine")
+    }
+
     private func hostRow(_ host: HostTarget) -> some View {
         let online = vm.isHostOnline(host)
-        let isCurrent = vm.currentHost?.id == host.id
+        let isCurrent = !vm.showsAllMachines && vm.currentHost?.id == host.id
         return Button {
             onDone()
             guard !isCurrent else { return }
-            Task { await vm.connect(to: host) }
+            Task { await vm.showSingleMachine(host) }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: host.platformIcon)

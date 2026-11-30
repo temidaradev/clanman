@@ -44,6 +44,8 @@ public enum SettingsKey {
     // Sidebar / palette state
     public static let lastViewed = "clanman.lastViewed"
     public static let paletteRecents = "clanman.palette.recents"
+    /// Sidebar scope: true = all machines, false = one host, unset = automatic.
+    public static let sidebarAllMachines = "clanman.sidebar.allMachines"
 }
 
 public enum SettingsDefault {

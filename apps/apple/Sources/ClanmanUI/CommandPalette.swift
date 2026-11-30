@@ -39,7 +39,7 @@ struct PaletteItem: Identifiable {
 
 /// ⌘K: centred overlay with fuzzy search over sessions and actions.
 struct CommandPalette: View {
-    enum Mode: Equatable { case root, themes, hosts, subagents }
+    enum Mode: Equatable { case root, themes, hosts, subagents, continueOn }
 
     @ObservedObject var vm: ClanmanViewModel
     @Environment(\.clanTheme) private var t
@@ -60,10 +60,16 @@ struct CommandPalette: View {
     // MARK: Items
 
     private var rootItems: [PaletteItem] {
-        var items: [PaletteItem] = vm.sidebarOrderedSessions.map { s in
-            PaletteItem(id: "session:\(s.id)", title: s.name,
-                        subtitle: [s.projectName, s.branch, s.activeModel].compactMap { $0 }.joined(separator: " · "),
-                        icon: HarnessStyle.icon(s.harness), section: "Sessions") { vm.selectSession(s) }
+        // Sessions on every reachable machine (named when there's more than one).
+        let multi = vm.hasMultipleMachines
+        let sessions: [(host: HostTarget?, session: ClanmanSession)] = multi
+            ? vm.allMachineSessions.map { ($0.host, $0.session) }
+            : vm.sidebarOrderedSessions.map { (nil, $0) }
+        var items: [PaletteItem] = sessions.map { entry in
+            let s = entry.session
+            return PaletteItem(id: "session:\(s.id)", title: s.name,
+                               subtitle: [entry.host?.name, s.projectName, s.branch, s.activeModel].compactMap { $0 }.joined(separator: " · "),
+                               icon: HarnessStyle.icon(s.harness), section: "Sessions") { vm.selectSession(s) }
         }
         let current = vm.selectedSession
         items += [
@@ -80,6 +86,11 @@ struct CommandPalette: View {
             items.append(PaletteItem(id: "subagents", title: "Subagents of \(current.name)…", subtitle: summary,
                                      icon: "person.2", section: "Actions", opensMode: .subagents))
         }
+        if let current, !vm.continueTargets(for: current).isEmpty {
+            items.append(PaletteItem(id: "continue", title: "Continue \(current.name) on…",
+                                     subtitle: vm.continueTargets(for: current).map(\.name).joined(separator: ", "),
+                                     icon: "arrow.right.circle", section: "Actions", opensMode: .continueOn))
+        }
         if let current {
             items.append(PaletteItem(id: "pin", title: current.isPinned ? "Unpin current session" : "Pin current session",
                                      subtitle: current.name, icon: current.isPinned ? "pin.slash" : "pin", section: "Actions") {
@@ -93,7 +104,8 @@ struct CommandPalette: View {
         items += [
             PaletteItem(id: "settings", title: "Settings", icon: "gearshape", shortcut: "⌘,", section: "Actions") { vm.openSettings() },
             PaletteItem(id: "account", title: "Account & Devices", icon: "person.crop.circle", shortcut: "⌘⇧A", section: "Actions") { vm.selectedTab = .account },
-            PaletteItem(id: "host", title: "Switch host…", subtitle: vm.currentHostName, icon: "network", shortcut: "⌘⇧H", section: "Actions", opensMode: .hosts),
+            PaletteItem(id: "host", title: "Switch host…", subtitle: vm.showsAllMachines ? "All machines" : vm.currentHostName,
+                        icon: "network", shortcut: "⌘⇧H", section: "Actions", opensMode: .hosts),
             PaletteItem(id: "usage", title: "Refresh usage", icon: "gauge.with.dots.needle.33percent", section: "Actions") {
                 vm.inspectorSection = .usage
                 vm.showInspector = true
@@ -117,17 +129,31 @@ struct CommandPalette: View {
     }
 
     private var hostItems: [PaletteItem] {
-        vm.availableHosts.map { host in
+        [PaletteItem(id: "host:all", title: "All machines",
+                     subtitle: vm.showsAllMachines ? "Current" : "\(vm.reachableMachineCount) online",
+                     icon: "square.stack.3d.up", section: "Hosts") { vm.showAllMachines() }]
+        + vm.availableHosts.map { host in
             let online = vm.isHostOnline(host)
+            let current = !vm.showsAllMachines && host.id == vm.currentHost?.id
             return PaletteItem(id: "host:\(host.id)", title: host.name,
-                               subtitle: host.id == vm.currentHost?.id ? "Connected" : (online == false ? "Offline" : host.endpoints.first),
+                               subtitle: current ? "Connected" : (online == false ? "Offline" : host.endpoints.first),
                                icon: host.platformIcon, section: "Hosts") {
-                Task { await vm.connect(to: host) }
+                Task { await vm.showSingleMachine(host) }
             }
         } + [PaletteItem(id: "host:add", title: "Add host manually…", icon: "plus", section: "Hosts") {
             vm.selectedTab = .account
             vm.showAddHostSheet = true
         }]
+    }
+
+    private var continueItems: [PaletteItem] {
+        guard let current = vm.selectedSession else { return [] }
+        return vm.continueTargets(for: current).map { host in
+            PaletteItem(id: "continue:\(host.id)", title: host.name, subtitle: "Move \(current.name) here",
+                        icon: host.platformIcon, section: "Continue on") {
+                vm.requestContinue(current, on: host)
+            }
+        }
     }
 
     private var subagentItems: [PaletteItem] {
@@ -152,6 +178,7 @@ struct CommandPalette: View {
         case .themes: base = themeItems
         case .hosts: base = hostItems
         case .subagents: base = subagentItems
+        case .continueOn: base = continueItems
         }
         let recentIDs = recents
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -273,6 +300,7 @@ struct CommandPalette: View {
         case .themes: return "Pick a theme…"
         case .hosts: return "Pick a host…"
         case .subagents: return "Pick a subagent…"
+        case .continueOn: return "Pick a machine…"
         }
     }
 
@@ -282,6 +310,7 @@ struct CommandPalette: View {
         case .themes: return "Theme"
         case .hosts: return "Host"
         case .subagents: return "Subagents"
+        case .continueOn: return "Continue on"
         }
     }
 

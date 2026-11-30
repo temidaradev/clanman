@@ -1027,7 +1027,7 @@ struct GlobalToolbarActions: View {
         // On macOS ⌘N lives in the app's File menu (ClanmanCommands).
         .keyboardShortcut("n", modifiers: .command)
         #endif
-        .disabled(!vm.daemonOnline)
+        .disabled(!vm.canCreateSession)
     }
 }
 

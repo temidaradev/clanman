@@ -31,11 +31,15 @@ public struct ClanmanRootView: View {
             }
             .task(id: vm.banner) {
                 // Auto-dismiss non-error toasts after ~4s (6s when they link to a session).
-                guard let current = vm.banner, !vm.isErrorBanner else { return }
+                guard let current = vm.banner, !vm.isErrorBanner, !vm.bannerPersistent else { return }
                 try? await Task.sleep(nanoseconds: vm.bannerSessionID == nil ? 4_000_000_000 : 6_000_000_000)
                 if !Task.isCancelled, vm.banner == current {
                     withAnimation(.snappy) { vm.banner = nil }
                 }
+            }
+            .sheet(item: $vm.continueOnRequest) { request in
+                ContinueOnSheet(vm: vm, request: request)
+                    .environment(\.clanTheme, vm.theme)
             }
             #if !os(macOS)
             .sheet(isPresented: $vm.showSettingsSheet) {
@@ -238,7 +242,7 @@ public struct ClanmanCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Session") { vm?.openNewSession() }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(vm?.daemonOnline != true)
+                .disabled(vm?.canCreateSession != true)
         }
 
         CommandGroup(after: .textEditing) {

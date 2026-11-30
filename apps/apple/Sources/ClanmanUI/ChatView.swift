@@ -92,6 +92,9 @@ struct ChatTranscriptOptions {
     /// Agent kind, for the run glyph in the left margin.
     var harness: String
     var harnessName: String
+    /// Attachment paths are readable on this device (the session runs on the local host),
+    /// so image attachments can show a thumbnail.
+    var localFiles = false
 }
 
 /// The chat transcript renderer shared by the session chat and subagent transcripts:
@@ -238,7 +241,7 @@ struct ChatTranscript<Intro: View, Footer: View>: View {
     private func turnView(_ turn: ChatTurn, index: Int) -> some View {
         switch turn.role {
         case "user":
-            UserBubble(text: turn.content, fontSize: options.fontSize)
+            UserBubble(text: turn.content, fontSize: options.fontSize, localFiles: options.localFiles)
         case "thinking":
             ThinkingBlock(
                 content: turn.content,
@@ -280,6 +283,10 @@ struct ChatView: View {
     private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
 
     @State private var composerHeight: CGFloat = 150
+    @State private var dropTargeted = false
+    #if os(macOS)
+    @State private var pasteMonitor = ComposerPasteMonitor()
+    #endif
 
     private static var gutter: CGFloat { 36 }
 
@@ -298,7 +305,8 @@ struct ChatView: View {
                     showThinking: vm.showThinking,
                     fontSize: chatFontSize,
                     harness: session.harness,
-                    harnessName: vm.harnessDisplayName(session.harness)
+                    harnessName: vm.harnessDisplayName(session.harness),
+                    localFiles: vm.isLocalHost
                 ),
                 isWorking: isWorking,
                 showsIntro: pending.isEmpty && !isWorking,
@@ -309,7 +317,7 @@ struct ChatView: View {
                 intro
             } footer: {
                 ForEach(pending) { p in
-                    UserBubble(text: p.text, isPending: true, fontSize: chatFontSize)
+                    UserBubble(text: p.text, isPending: true, fontSize: chatFontSize, attachmentNames: p.attachmentNames)
                 }
                 if isWorking {
                     workingIndicator
@@ -319,6 +327,27 @@ struct ChatView: View {
             composerStack
         }
         .background(t.canvas)
+        // Drop files / images anywhere on the chat (transcript or composer).
+        .onDrop(of: AttachmentDrop.types, isTargeted: $dropTargeted) { providers in
+            AttachmentDrop.load(providers, into: vm)
+        }
+        .overlay {
+            if dropTargeted {
+                AttachmentDropHighlight(sessionName: session.name)
+            }
+        }
+        .animation(.snappy(duration: 0.15), value: dropTargeted)
+        #if os(macOS)
+        .onChange(of: composerFocused) { _, focused in
+            if focused {
+                pasteMonitor.install(onFiles: { [vm] urls in vm.addAttachments(fileURLs: urls) },
+                                     onImages: { [vm] images in vm.addAttachments(images) })
+            } else {
+                pasteMonitor.remove()
+            }
+        }
+        .onDisappear { pasteMonitor.remove() }
+        #endif
     }
 
     // MARK: Pieces
@@ -358,7 +387,9 @@ struct ChatView: View {
     // MARK: Composer
 
     private var canSend: Bool {
-        !vm.chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vm.visibleReviewComments.isEmpty
+        !vm.chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !vm.visibleReviewComments.isEmpty
+            || !vm.visibleComposerAttachments.isEmpty
     }
 
     private func send() {
@@ -401,6 +432,7 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 0) {
             ChangesInlineRow(vm: vm)
             ReviewCommentChips(vm: vm)
+            ComposerAttachmentChips(vm: vm)
 
             TextField(
                 "",
@@ -442,6 +474,7 @@ struct ChatView: View {
             .padding(.bottom, 10)
 
             HStack(spacing: 4) {
+                AttachButton(vm: vm)
                 ModelPickerChip(vm: vm, session: session, isPresented: $vm.showModelPicker)
                     #if !os(macOS)
                     .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -472,6 +505,7 @@ struct ChatView: View {
             .padding(.bottom, 8)
             .animation(.snappy(duration: 0.15), value: canSend)
         }
+        .animation(.snappy(duration: 0.15), value: vm.visibleComposerAttachments.map(\.id))
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(t.surface))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -684,37 +718,72 @@ struct TrailingFractionLayout: Layout {
 }
 
 /// Right-aligned `elevated` bubble (max 75% width); a copy button fades in on hover.
+/// The daemon's `"\n\nAttached:\n<paths>"` suffix renders as attachment chips under it.
 struct UserBubble: View {
     let text: String
     var isPending = false
     var fontSize: CGFloat = SettingsDefault.chatFontSize
+    /// Attachment paths are readable here (thumbnails for images).
+    var localFiles = false
+    /// Names of attachments on an optimistic (not yet sent) message.
+    var attachmentNames: [String] = []
     @Environment(\.clanTheme) private var t
     @State private var hovering = false
 
+    private struct Ref: Identifiable {
+        let id: Int
+        let path: String?
+        let name: String
+    }
+
     var body: some View {
+        let parsed = AttachmentRefs.split(text)
+        let refs = parsed.paths.enumerated().map { Ref(id: $0.offset, path: $0.element, name: AttachmentRefs.displayName($0.element)) }
+            + attachmentNames.enumerated().map { Ref(id: 10_000 + $0.offset, path: nil, name: $0.element) }
         TrailingFractionLayout(fraction: 0.75) {
-            Text(text)
-                .font(.system(size: fontSize))
-                .foregroundStyle(t.text)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(t.elevated))
-                .opacity(isPending ? 0.6 : 1)
-                .overlay(alignment: .bottomLeading) {
-                    CopyButton(text: text, size: 24)
-                        .offset(x: -30)
-                        .opacity(hovering && !isPending ? 1 : 0)
-                        .allowsHitTesting(hovering && !isPending)
+            VStack(alignment: .trailing, spacing: 6) {
+                if !parsed.text.isEmpty {
+                    bubble(parsed.text)
                 }
+                if !refs.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { chips(refs) }
+                        VStack(alignment: .trailing, spacing: 6) { chips(refs) }
+                    }
+                    .opacity(isPending ? 0.6 : 1)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .animation(.snappy(duration: 0.15), value: hovering)
         .help(isPending ? "Sending…" : "")
+    }
+
+    private func chips(_ refs: [Ref]) -> some View {
+        ForEach(refs) { ref in
+            AttachmentRefChip(path: ref.path, name: ref.name, localFiles: localFiles && !isPending)
+        }
+    }
+
+    private func bubble(_ body: String) -> some View {
+        Text(body)
+            .font(.system(size: fontSize))
+            .foregroundStyle(t.text)
+            .lineSpacing(4)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(t.elevated))
+            .opacity(isPending ? 0.6 : 1)
+            .overlay(alignment: .bottomLeading) {
+                CopyButton(text: body, size: 24)
+                    .offset(x: -30)
+                    .opacity(hovering && !isPending ? 1 : 0)
+                    .allowsHitTesting(hovering && !isPending)
+            }
     }
 }
 

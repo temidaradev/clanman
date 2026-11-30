@@ -67,6 +67,7 @@ struct SessionWorkspaceView: View {
                         .environment(\.clanTheme, vm.theme)
                 }
             }
+            ContinueOnMenu(vm: vm, session: sess)
             IconButton("stop.circle", help: "End session…") {
                 if confirmEndSetting {
                     confirmEnd = true

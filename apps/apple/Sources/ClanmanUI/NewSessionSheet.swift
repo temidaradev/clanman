@@ -11,21 +11,31 @@ struct NewSessionSheet: View {
 
     private var agents: [HarnessInfo] {
         // Available first, then the rest (shown disabled).
-        vm.harnesses.filter(\.available) + vm.harnesses.filter { !$0.available }
+        let all = vm.newSessionHarnesses
+        return all.filter(\.available) + all.filter { !$0.available }
+    }
+
+    private var targetHostID: String? { vm.newSessionHostID ?? vm.currentHost?.id }
+
+    /// The target machine is this Mac (its folders can be browsed here).
+    private var targetIsLocal: Bool {
+        targetHostID.flatMap { vm.hostTarget(id: $0) }?.isLocal == true
     }
 
     /// Catalog group matching the chosen agent + profile: the agent's native login, or the
     /// proxy group (any agent) for a non-native profile.
     private var modelGroup: ModelGroup? {
+        let catalog = vm.newSessionModelCatalog
         if vm.newProfile == "native" {
-            return vm.modelCatalog.first { $0.harness == vm.newHarness && $0.profile_id == "native" }
+            return catalog.first { $0.harness == vm.newHarness && $0.profile_id == "native" }
         }
-        return vm.modelCatalog.first { $0.profile_id == vm.newProfile }
-            ?? vm.modelCatalog.first { $0.harness == nil && $0.available }
+        return catalog.first { $0.profile_id == vm.newProfile }
+            ?? catalog.first { $0.harness == nil && $0.available }
     }
 
     private var modelSuggestions: [String] {
-        let all = modelGroup?.models ?? (vm.newProfile == "native" ? [] : (vm.cliproxy?.available_models ?? []))
+        let proxyModels = vm.isNewSessionOnBound ? (vm.cliproxy?.available_models ?? []) : []
+        let all = modelGroup?.models ?? (vm.newProfile == "native" ? [] : proxyModels)
         let q = vm.newModel.trimmingCharacters(in: .whitespaces)
         let filtered = q.isEmpty ? all : all.filter { $0.localizedCaseInsensitiveContains(q) && $0 != q }
         return Array(filtered.prefix(10))
@@ -51,6 +61,9 @@ struct NewSessionSheet: View {
                         .padding(12)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(t.redSoft))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(t.redLine))
+                    }
+                    if vm.machineGroups.count > 1 {
+                        machineSection
                     }
                     workspaceSection
                     agentSection
@@ -79,7 +92,9 @@ struct NewSessionSheet: View {
             IconTile("plus.rectangle.on.rectangle", color: t.accent, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text("New session").font(ClanFont.cardTitle).foregroundStyle(t.text)
-                Text("Launch a coding agent in its own tmux session.")
+                Text(vm.machineGroups.count > 1
+                     ? "Launch a coding agent in its own tmux session on \(vm.machineName(hostID: targetHostID))."
+                     : "Launch a coding agent in its own tmux session.")
                     .font(ClanFont.meta)
                     .foregroundStyle(t.textMuted)
             }
@@ -92,23 +107,50 @@ struct NewSessionSheet: View {
 
     // MARK: Sections
 
-    private func section<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+    private func section<Content: View>(_ title: String, icon: String, loading: Bool = false,
+                                        @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(t.textFaint)
                 SectionLabel(title)
+                if loading {
+                    ProgressView().controlSize(.mini)
+                        .help("Loading from \(vm.machineName(hostID: targetHostID))…")
+                }
             }
             content()
         }
     }
 
+    /// This Mac plus every reachable machine; defaults to the selected session's machine.
+    private var machineSection: some View {
+        section("Machine", icon: "desktopcomputer") {
+            FlowLayout(spacing: 6) {
+                ForEach(vm.machineGroups) { group in
+                    SelectablePill(
+                        group.host.name,
+                        icon: group.host.platformIcon,
+                        isSelected: targetHostID == group.id,
+                        status: group.reachable == true ? .running : .exited,
+                        isEnabled: group.reachable == true
+                    ) {
+                        vm.selectNewSessionMachine(group.id, remember: true)
+                    }
+                    .help(group.reachable == true ? (group.endpoint ?? group.host.name) : "\(group.host.name) is offline")
+                }
+            }
+        }
+    }
+
     private var workspaceSection: some View {
-        section("Workspace", icon: "folder") {
+        section("Workspace", icon: "folder", loading: vm.newSessionLoading) {
             HStack(spacing: 8) {
-                ClanTextField(placeholder: "/path/to/project", text: $vm.newWorkspace, mono: true)
+                ClanTextField(placeholder: targetIsLocal ? "/path/to/project" : "Path on \(vm.machineName(hostID: targetHostID))",
+                              text: $vm.newWorkspace, mono: true)
                 #if os(macOS)
+                if targetIsLocal {
                 Button {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
@@ -121,6 +163,7 @@ struct NewSessionSheet: View {
                     Label("Browse", systemImage: "folder.badge.plus")
                 }
                 .buttonStyle(ClanButtonStyle(.secondary, height: 32))
+                }
                 #endif
             }
             let recents = vm.recentWorkspaces.filter { $0 != vm.newWorkspace }
@@ -144,9 +187,9 @@ struct NewSessionSheet: View {
     }
 
     private var agentSection: some View {
-        section("Agent", icon: "person") {
+        section("Agent", icon: "person", loading: vm.newSessionLoading) {
             if agents.isEmpty {
-                Text(vm.daemonOnline ? "Detecting installed agents…" : "Daemon offline — agents unavailable.")
+                Text(vm.isNewSessionOnBound && !vm.daemonOnline ? "Daemon offline — agents unavailable." : "Detecting installed agents…")
                     .font(ClanFont.meta)
                     .foregroundStyle(t.textFaint)
             } else {
@@ -169,12 +212,12 @@ struct NewSessionSheet: View {
     }
 
     private var profileSection: some View {
-        section("Profile", icon: "key") {
-            if vm.profiles.isEmpty {
+        section("Profile", icon: "key", loading: vm.newSessionLoading) {
+            if vm.newSessionProfiles.isEmpty {
                 Text("No profiles loaded.").font(ClanFont.meta).foregroundStyle(t.textFaint)
             } else {
                 FlowLayout(spacing: 6) {
-                    ForEach(vm.profiles) { p in
+                    ForEach(vm.newSessionProfiles) { p in
                         SelectablePill(
                             p.name.isEmpty ? p.id : p.name,
                             isSelected: vm.newProfile == p.id
@@ -184,7 +227,7 @@ struct NewSessionSheet: View {
                         .help(p.description ?? p.id)
                     }
                 }
-                if let desc = vm.profiles.first(where: { $0.id == vm.newProfile })?.description, !desc.isEmpty {
+                if let desc = vm.newSessionProfiles.first(where: { $0.id == vm.newProfile })?.description, !desc.isEmpty {
                     Text(desc).font(.system(size: 11)).foregroundStyle(t.textFaint)
                 }
             }
@@ -192,7 +235,7 @@ struct NewSessionSheet: View {
     }
 
     private var modelSection: some View {
-        section("Model", icon: "cpu") {
+        section("Model", icon: "cpu", loading: vm.newSessionLoading) {
             ClanTextField(placeholder: "Default model for this agent / profile", text: $vm.newModel, mono: true)
             if let group = modelGroup {
                 HStack(spacing: 6) {

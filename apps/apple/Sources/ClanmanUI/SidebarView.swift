@@ -7,6 +7,9 @@ struct SidebarView: View {
     @ObservedObject var vm: ClanmanViewModel
     @Environment(\.clanTheme) private var t
     @State private var collapsedProjects: Set<String> = []
+    @State private var collapsedMachines: Set<String> = []
+    /// Machines whose "Archived" disclosure is open ("All machines" mode).
+    @State private var expandedArchives: Set<String> = []
     @State private var showThemePicker = false
     @State private var showArchived = false
     @State private var query = ""
@@ -116,7 +119,8 @@ struct SidebarView: View {
         switch tab {
         case .sessions:
             if !vm.attentionSessions.isEmpty { return .count(vm.attentionSessions.count, t.yellow) }
-            return vm.activeSessions.isEmpty ? .none : .count(vm.activeSessions.count, nil)
+            let active = vm.scopedSessions.filter { !$0.isArchived }.count
+            return active == 0 ? .none : .count(active, nil)
         case .orchestration:
             return vm.orchestrations.isEmpty ? .none : .count(vm.orchestrations.count, nil)
         case .agents:
@@ -134,6 +138,7 @@ struct SidebarView: View {
 
     /// Sessions in on-screen order (for ↑/↓).
     private var visibleOrder: [ClanmanSession] {
+        if vm.showsAllMachines { return machinesOrder }
         if isSearching {
             return ClanmanViewModel.sortedByActivity(vm.sessions.filter { ClanmanViewModel.session($0, matches: query) })
         }
@@ -158,7 +163,9 @@ struct SidebarView: View {
     @ViewBuilder
     private var sessionList: some View {
         LazyVStack(alignment: .leading, spacing: 1) {
-            if isSearching {
+            if vm.showsAllMachines {
+                machinesList
+            } else if isSearching {
                 searchResults
             } else {
                 groupedList
@@ -284,10 +291,11 @@ struct SidebarView: View {
         )
     }
 
-    private func sessionRow(_ session: ClanmanSession, showSnippet: Bool) -> some View {
+    private func sessionRow(_ session: ClanmanSession, showSnippet: Bool, machineLabel: String? = nil) -> some View {
         SessionRow(
             session: session,
             harnessName: HarnessStyle.shortName(session.harness),
+            machineLabel: machineLabel,
             isSelected: vm.selectedTab == .sessions && vm.selectedSessionID == session.id,
             showSnippet: showSnippet,
             isUnread: vm.isUnread(session),
@@ -321,13 +329,20 @@ struct SidebarView: View {
             renameText = session.name
             renamingID = session.id
         }
+        let targets = vm.continueTargets(for: session)
+        Menu("Continue on…", systemImage: "arrow.right.circle") {
+            ForEach(targets) { host in
+                Button(host.name, systemImage: host.platformIcon) { vm.requestContinue(session, on: host) }
+            }
+        }
+        .disabled(targets.isEmpty)
         Divider()
         Button("Copy Attach Command", systemImage: "doc.on.doc") {
             copyToClipboard(session.attachCommand)
             vm.showToast("Copied “\(session.attachCommand)”")
         }
         #if os(macOS)
-        if vm.isLocalHost {
+        if vm.isOnLocalHost(session) {
             Button("Reveal in Finder", systemImage: "folder") {
                 let path = session.worktree_path ?? session.workspace_path
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -344,6 +359,150 @@ struct SidebarView: View {
         }
     }
 
+    // MARK: All machines
+
+    /// Sessions in on-screen order in "All machines" mode.
+    private var machinesOrder: [ClanmanSession] {
+        var out: [ClanmanSession] = []
+        if isSearching {
+            for group in vm.machineGroups {
+                out += ClanmanViewModel.sortedByActivity(group.sessions.filter { ClanmanViewModel.session($0, matches: query) })
+            }
+            return out
+        }
+        out += vm.attentionSessions
+        for group in vm.machineGroups where group.reachable == true && !collapsedMachines.contains(group.id) {
+            out += ClanmanViewModel.pinned(group.sessions)
+            for g in ClanmanViewModel.projectGroups(group.sessions) where !collapsedProjects.contains(projectKey(group.id, g.project)) {
+                out += g.sessions
+            }
+            if expandedArchives.contains(group.id) { out += ClanmanViewModel.archived(group.sessions) }
+        }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.id).inserted }
+    }
+
+    private func projectKey(_ hostID: String, _ project: String) -> String { "\(hostID)/\(project)" }
+
+    @ViewBuilder
+    private var machinesList: some View {
+        let groups = vm.machineGroups
+        if isSearching {
+            let total = groups.reduce(0) { $0 + $1.sessions.filter { ClanmanViewModel.session($0, matches: query) }.count }
+            groupHeader(title: "Results", count: total, countColor: nil, project: nil, workspace: nil)
+            if total == 0 {
+                Text("No sessions on any machine match “\(query)”.")
+                    .font(ClanFont.meta)
+                    .foregroundStyle(t.textFaint)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+            }
+            ForEach(groups) { group in
+                let matches = ClanmanViewModel.sortedByActivity(group.sessions.filter { ClanmanViewModel.session($0, matches: query) })
+                if !matches.isEmpty {
+                    machineHeader(group, count: matches.count)
+                    ForEach(matches) { session in sessionRow(session, showSnippet: false) }
+                    Color.clear.frame(height: 10)
+                }
+            }
+        } else {
+            let attention = vm.attentionSessions
+            if !attention.isEmpty {
+                groupHeader(title: "Needs attention", count: attention.count, countColor: t.yellow, project: nil, workspace: nil)
+                ForEach(attention) { session in
+                    sessionRow(session, showSnippet: true, machineLabel: vm.machineName(of: session))
+                }
+                Color.clear.frame(height: 14)
+            }
+            ForEach(groups) { group in
+                machineHeader(group, count: group.sessions.filter { !$0.isArchived }.count)
+                if group.reachable == true && !collapsedMachines.contains(group.id) {
+                    machineSessions(group)
+                }
+                Color.clear.frame(height: 12)
+            }
+        }
+    }
+
+    private func machineHeader(_ group: MachineGroup, count: Int) -> some View {
+        MachineHeaderRow(
+            group: group,
+            count: count,
+            isCollapsed: collapsedMachines.contains(group.id),
+            onToggle: {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if collapsedMachines.contains(group.id) {
+                        collapsedMachines.remove(group.id)
+                    } else {
+                        collapsedMachines.insert(group.id)
+                    }
+                }
+            },
+            onRetry: { vm.retryMachine(group.id) }
+        )
+    }
+
+    @ViewBuilder
+    private func machineSessions(_ group: MachineGroup) -> some View {
+        let pinned = ClanmanViewModel.pinned(group.sessions)
+        let projects = ClanmanViewModel.projectGroups(group.sessions)
+        let archived = ClanmanViewModel.archived(group.sessions)
+        if group.sessions.isEmpty {
+            Text("No sessions yet.")
+                .font(ClanFont.meta)
+                .foregroundStyle(t.textFaint)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+        }
+        if !pinned.isEmpty {
+            groupHeader(title: "Pinned", count: pinned.count, countColor: nil, project: nil, workspace: nil)
+            ForEach(pinned) { session in sessionRow(session, showSnippet: false) }
+            Color.clear.frame(height: 6)
+        }
+        ForEach(projects, id: \.project) { g in
+            let key = projectKey(group.id, g.project)
+            GroupHeaderRow(
+                title: g.project,
+                count: g.sessions.count,
+                countColor: nil,
+                collapsible: true,
+                isCollapsed: collapsedProjects.contains(key),
+                onToggle: {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        if collapsedProjects.contains(key) { collapsedProjects.remove(key) } else { collapsedProjects.insert(key) }
+                    }
+                },
+                onAdd: g.sessions.first.map { first in
+                    { vm.openNewSession(onMachine: group.id, workspace: first.workspace_path) }
+                }
+            )
+            if !collapsedProjects.contains(key) {
+                ForEach(g.sessions) { session in sessionRow(session, showSnippet: false) }
+            }
+            Color.clear.frame(height: 6)
+        }
+        if !archived.isEmpty {
+            GroupHeaderRow(
+                title: "Archived",
+                count: archived.count,
+                countColor: nil,
+                collapsible: true,
+                isCollapsed: !expandedArchives.contains(group.id),
+                onToggle: {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        if expandedArchives.contains(group.id) { expandedArchives.remove(group.id) } else { expandedArchives.insert(group.id) }
+                    }
+                },
+                onAdd: nil
+            )
+            if expandedArchives.contains(group.id) {
+                ForEach(archived) { session in
+                    sessionRow(session, showSnippet: false).opacity(0.7)
+                }
+            }
+        }
+    }
+
     // MARK: Footer
 
     private var footer: some View {
@@ -354,7 +513,7 @@ struct SidebarView: View {
                 HStack(spacing: 8) {
                     StatusDot(connectionKind, size: 6)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(vm.currentHostName)
+                        Text(vm.showsAllMachines ? allMachinesFooterLabel : vm.currentHostName)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(t.textMuted)
                             .lineLimit(1)
@@ -382,6 +541,11 @@ struct SidebarView: View {
             }
         }
         .padding(8)
+    }
+
+    private var allMachinesFooterLabel: String {
+        let n = vm.reachableMachineCount
+        return "All machines · \(n) online"
     }
 
     private var connectionKind: StatusKind {
@@ -554,9 +718,98 @@ struct GroupHeaderRow: View {
     }
 }
 
+/// Machine header in "All machines" mode: platform icon · name · online dot · route badge,
+/// collapse chevron on hover; unreachable machines are dimmed with "Offline" and a retry.
+struct MachineHeaderRow: View {
+    let group: MachineGroup
+    let count: Int
+    let isCollapsed: Bool
+    let onToggle: () -> Void
+    let onRetry: () -> Void
+    @Environment(\.clanTheme) private var t
+    @State private var hovering = false
+
+    private var offline: Bool { group.reachable == false }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onToggle) {
+                HStack(spacing: 7) {
+                    Image(systemName: group.host.platformIcon)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(t.textMuted)
+                        .frame(width: 16)
+                    Text(group.host.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(offline ? t.textMuted : t.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Circle()
+                        .fill(group.reachable == true ? t.green : (offline ? t.textFaint : t.border))
+                        .frame(width: 6, height: 6)
+                        .help(group.reachable == true ? "Online" : (offline ? "Offline" : "Checking…"))
+                    if group.reachable == true {
+                        Text(group.isRelay ? "Relay" : "Direct")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(t.textFaint)
+                            .padding(.horizontal, 5)
+                            .frame(height: 16)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(t.elevated))
+                            .help(group.endpoint.map { "\(group.isRelay ? "Through the sync relay" : "Direct connection") · \($0)" } ?? "")
+                    } else if offline {
+                        Text("Offline")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(t.textFaint)
+                    }
+                    if group.reachable == true {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(t.textFaint)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .opacity(hovering || isCollapsed ? 1 : 0)
+                    }
+                    Spacer(minLength: 4)
+                    if group.reachable == true, isCollapsed {
+                        Text("\(count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(t.textFaint)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(group.reachable != true)
+
+            if group.retrying || group.reachable == nil {
+                ProgressView().controlSize(.mini)
+                    .frame(width: 20, height: 20)
+            } else if offline {
+                Button(action: onRetry) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(hovering ? t.text : t.textMuted)
+                        .frame(width: 20, height: 20)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(hovering ? t.surface : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Retry \(group.host.name)")
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 4)
+        .frame(height: 28)
+        .opacity(offline ? 0.6 : 1)
+        .onHover { hovering = $0 }
+        .animation(.snappy(duration: 0.15), value: hovering)
+    }
+}
+
 struct SessionRow: View {
     let session: ClanmanSession
     let harnessName: String
+    /// Machine name, shown where rows from several machines are mixed (attention, search).
+    var machineLabel: String?
     let isSelected: Bool
     let showSnippet: Bool
     var isUnread = false
@@ -592,7 +845,7 @@ struct SessionRow: View {
                     .buttonStyle(.plain)
             }
         }
-        .help([harnessName, session.activeModel, session.branch, session.isPinned ? "Pinned" : nil]
+        .help([machineLabel, harnessName, session.activeModel, session.branch, session.isPinned ? "Pinned" : nil]
             .compactMap { $0 }.joined(separator: " · "))
         .overlay(alignment: .topTrailing) {
             if showsQuickActions, let onRespond {
@@ -614,6 +867,13 @@ struct SessionRow: View {
                 HStack(spacing: 8) {
                     StatusDot(StatusKind(session.status), size: 6)
                     nameView
+                    if let machineLabel, renameText == nil {
+                        Text(machineLabel)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(t.textFaint)
+                            .lineLimit(1)
+                            .layoutPriority(-1)
+                    }
                     if isUnread {
                         Circle().fill(t.accent).frame(width: 6, height: 6)
                             .help("New activity since you last looked")

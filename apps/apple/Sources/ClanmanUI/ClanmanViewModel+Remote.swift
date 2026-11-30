@@ -38,10 +38,13 @@ extension ClanmanViewModel {
 
     /// Online state for the switcher's dots (nil = unknown, e.g. manual hosts).
     public func isHostOnline(_ host: HostTarget) -> Bool? {
+        if host.id == currentHost?.id, didFirstRefresh { return daemonOnline }
+        // Background polling ("All machines") knows best.
+        if let reachable = machines[host.id]?.reachable { return reachable }
         switch host.kind {
-        case .local: return host.id == currentHost?.id ? daemonOnline : true
+        case .local: return true
         case .account, .tailscale: return accountHosts.first { $0.host_id == host.id }?.isOnline
-        case .manual: return host.id == currentHost?.id ? daemonOnline : nil
+        case .manual: return nil
         }
     }
 
@@ -73,7 +76,7 @@ extension ClanmanViewModel {
         }
     }
 
-    private func persistSelectedHost() {
+    func persistSelectedHost() {
         if let currentHost, let data = try? JSONEncoder().encode(currentHost) {
             UserDefaults.standard.set(data, forKey: SettingsKey.selectedHost)
         } else {
@@ -131,6 +134,8 @@ extension ClanmanViewModel {
     }
 
     private func bind(to host: HostTarget, url: URL) {
+        // Keep the old machine in the combined sidebar.
+        if currentHost?.id != host.id { stashBoundHost() }
         api = ClanmanAPI(baseURL: url, token: token(for: host))
         currentHost = host
         connectedEndpoint = url.absoluteString
@@ -165,8 +170,7 @@ extension ClanmanViewModel {
         subagentsFetchedAt = nil
         lastSubagentFetch = nil
         closeSubagent()
-        previousStatuses = [:]
-        notifiedBaseline = false
+        lastStaticFetch = nil
         daemonOnline = false
         didFirstRefresh = false
         workingStartedAt = nil
