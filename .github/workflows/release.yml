@@ -121,9 +121,40 @@ jobs:
             dist/*.dmg*
           if-no-files-found: error
 
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - run: yes | sdkmanager --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+      # Debug-signed APK: installable by sideloading. (Play-store signing would
+      # need a release keystore in repository secrets.)
+      - name: Build APK
+        working-directory: apps/android
+        run: ./gradlew assembleDebug
+      - name: Package
+        run: |
+          VERSION="${TAG#v}"
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk "dist/Clanman-${VERSION}-android.apk"
+          cd dist && shasum -a 256 "Clanman-${VERSION}-android.apk" > "Clanman-${VERSION}-android.apk.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [rust, macos-app]
+    needs: [rust, macos-app, android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
