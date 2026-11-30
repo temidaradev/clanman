@@ -137,3 +137,24 @@ pub struct SessionChatSnapshot {
 pub struct SendPromptRequest {
     pub prompt: String,
 }
+
+/// A subagent spawned by an agent session (Claude Code's Task/Agent tool).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentInfo {
+    pub id: String,
+    /// e.g. `general-purpose`, `Explore`, `Plan`.
+    pub agent_type: String,
+    pub description: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `running` (transcript written in the last minute or so) or `done`.
+    pub status: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Assistant messages + tool calls so far.
+    pub turns_count: usize,
+    pub tool_calls: usize,
+    /// Latest assistant text, trimmed (what it's doing / its final report).
+    #[serde(default)]
+    pub last_text: Option<String>,
+}

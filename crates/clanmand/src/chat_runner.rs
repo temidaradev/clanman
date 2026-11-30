@@ -830,6 +830,116 @@ pub fn load_claude_jsonl_history(
     // transcript in the project" would show another session's conversation.
     let jsonl_path = claude_transcript_path(workspace_path, provider_session_id?)?;
     let raw = std::fs::read_to_string(&jsonl_path).ok()?;
+    let turns = parse_claude_transcript(&raw);
+    if turns.is_empty() { None } else { Some(turns) }
+}
+
+/// Subagents of a Claude session: `<project>/<session>/subagents/agent-*.jsonl`
+/// plus `.meta.json` (type, description, model). Newest first.
+pub fn list_claude_subagents(
+    workspace_path: &str,
+    provider_session_id: &str,
+) -> Vec<clanman_protocol::SubagentInfo> {
+    let Some(dir) =
+        claude_project_dir(workspace_path).map(|d| d.join(provider_session_id).join("subagents"))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_prefix("agent-")
+            .and_then(|n| n.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        let meta: Value = std::fs::read_to_string(dir.join(format!("agent-{id}.meta.json")))
+            .ok()
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .unwrap_or(Value::Null);
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let turns = parse_claude_transcript(&raw);
+        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+        let running = modified
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 75);
+        let first_ts = raw
+            .lines()
+            .find_map(|l| {
+                serde_json::from_str::<Value>(l)
+                    .ok()?
+                    .get("timestamp")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        out.push(clanman_protocol::SubagentInfo {
+            id: id.to_string(),
+            agent_type: meta
+                .get("agentType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent")
+                .to_string(),
+            description: meta
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            model: meta
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            status: if running { "running" } else { "done" }.into(),
+            started_at: first_ts,
+            updated_at: modified.map(chrono::DateTime::<chrono::Utc>::from),
+            turns_count: turns
+                .iter()
+                .filter(|t| matches!(t.role, ChatRole::Assistant | ChatRole::Tool))
+                .count(),
+            tool_calls: turns.iter().filter(|t| t.role == ChatRole::Tool).count(),
+            last_text: turns
+                .iter()
+                .rev()
+                .find(|t| t.role == ChatRole::Assistant)
+                .map(|t| t.content.chars().take(400).collect()),
+        });
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+    out
+}
+
+/// One subagent's transcript as chat turns.
+pub fn load_claude_subagent_history(
+    workspace_path: &str,
+    provider_session_id: &str,
+    agent_id: &str,
+) -> Option<Vec<clanman_protocol::ChatTurn>> {
+    // Agent ids are hex; refuse anything that could escape the directory.
+    if agent_id.is_empty()
+        || !agent_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let path = claude_project_dir(workspace_path)?
+        .join(provider_session_id)
+        .join("subagents")
+        .join(format!("agent-{agent_id}.jsonl"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    Some(parse_claude_transcript(&raw))
+}
+
+/// Parse a Claude Code JSONL transcript into chat turns.
+fn parse_claude_transcript(raw: &str) -> Vec<clanman_protocol::ChatTurn> {
     let mut turns = Vec::new();
     for line in raw.lines() {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
@@ -920,7 +1030,7 @@ pub fn load_claude_jsonl_history(
         }
     }
 
-    if turns.is_empty() { None } else { Some(turns) }
+    turns
 }
 
 /// Live status scraped from an agent TUI's bottom lines.

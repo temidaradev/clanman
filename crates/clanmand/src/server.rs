@@ -42,6 +42,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
         .route("/api/v1/sessions/{id}/chat", get(session_chat))
+        .route("/api/v1/sessions/{id}/subagents", get(list_subagents))
+        .route(
+            "/api/v1/sessions/{id}/subagents/{agent_id}",
+            get(subagent_chat),
+        )
         .route("/api/v1/sessions/{id}/capture", get(capture_pane))
         .route("/api/v1/sessions/{id}/diff", get(session_diff))
         .route("/api/v1/sessions/{id}/diff/file", get(session_file_patch))
@@ -374,6 +379,63 @@ async fn session_chat(
         tip: tui.tip,
     };
     (StatusCode::OK, Json(serde_json::json!(snap)))
+}
+
+/// Subagents spawned by this session's agent (Claude Code Task/Agent tool).
+async fn list_subagents(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(s) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let list = match (&s.harness, st.store.get_provider_session_id(id)) {
+        (clanman_protocol::HarnessKind::Claude, Some(prov)) => {
+            let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
+            crate::chat_runner::list_claude_subagents(dir, &prov)
+        }
+        _ => Vec::new(),
+    };
+    (StatusCode::OK, Json(serde_json::json!(list)))
+}
+
+/// One subagent's transcript, in the same shape as the session chat.
+async fn subagent_chat(
+    State(st): State<Arc<DaemonState>>,
+    Path((id, agent_id)): Path<(Uuid, String)>,
+) -> impl IntoResponse {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "subagent not found" })),
+        )
+    };
+    let Some(s) = st.store.get_session(id).ok().flatten() else {
+        return not_found();
+    };
+    let Some(prov) = st.store.get_provider_session_id(id) else {
+        return not_found();
+    };
+    let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
+    let info = crate::chat_runner::list_claude_subagents(dir, &prov)
+        .into_iter()
+        .find(|a| a.id == agent_id);
+    match crate::chat_runner::load_claude_subagent_history(dir, &prov, &agent_id) {
+        Some(turns) => {
+            let snap = clanman_protocol::SessionChatSnapshot {
+                session_id: id,
+                turns,
+                is_working: info.as_ref().is_some_and(|a| a.status == "running"),
+                activity: None,
+                tip: None,
+            };
+            (StatusCode::OK, Json(serde_json::json!(snap)))
+        }
+        None => not_found(),
+    }
 }
 
 async fn capture_pane(
