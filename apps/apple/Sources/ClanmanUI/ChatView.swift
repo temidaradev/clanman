@@ -81,6 +81,10 @@ struct ChatView: View {
     @State private var expandedTools: Set<Int> = []
     @State private var expandedRuns: Set<Int> = []
     @FocusState private var composerFocused: Bool
+    @AppStorage(SettingsKey.chatFontSize) private var chatFontSize = SettingsDefault.chatFontSize
+    @AppStorage(SettingsKey.sendKey) private var sendKeyRaw = SendKeyMode.enter.rawValue
+
+    private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
 
     // Auto-scroll bookkeeping.
     @State private var isAtBottom = true
@@ -119,7 +123,7 @@ struct ChatView: View {
                                 .padding(.top, item.isActivity && previous?.isActivity == true ? -16 : 0)
                         }
                         ForEach(pending) { p in
-                            UserBubble(text: p.text, isPending: true)
+                            UserBubble(text: p.text, isPending: true, fontSize: chatFontSize)
                         }
                         if isWorking {
                             workingIndicator
@@ -249,7 +253,7 @@ struct ChatView: View {
     private func turnView(_ turn: ChatTurn, index: Int) -> some View {
         switch turn.role {
         case "user":
-            UserBubble(text: turn.content)
+            UserBubble(text: turn.content, fontSize: chatFontSize)
         case "thinking":
             ThinkingBlock(
                 content: turn.content,
@@ -268,7 +272,7 @@ struct ChatView: View {
         case "status":
             StatusCaption(turn: turn)
         default:
-            MarkdownText(content: turn.content, theme: t)
+            MarkdownText(content: turn.content, theme: t, fontSize: chatFontSize)
                 .equatable()
         }
     }
@@ -282,7 +286,7 @@ struct ChatView: View {
     // MARK: Composer
 
     private var canSend: Bool {
-        !vm.chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !vm.chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vm.visibleReviewComments.isEmpty
     }
 
     private func send() {
@@ -324,6 +328,7 @@ struct ChatView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
             ChangesInlineRow(vm: vm)
+            ReviewCommentChips(vm: vm)
 
             TextField(
                 "",
@@ -332,7 +337,7 @@ struct ChatView: View {
                 axis: .vertical
             )
             .textFieldStyle(.plain)
-            .font(ClanFont.chat)
+            .font(.system(size: chatFontSize))
             .lineSpacing(3)
             .foregroundStyle(t.text)
             .lineLimit(2...10)
@@ -341,16 +346,25 @@ struct ChatView: View {
             #if os(macOS)
             .onKeyPress(keys: [.return]) { press in
                 if press.modifiers.contains(.option) { return .ignored } // native newline
-                if press.modifiers.contains(.command) { return .ignored } // ⌘⏎ belongs to shortcuts
-                if press.modifiers.contains(.shift) {
-                    vm.chatPrompt += "\n"
-                    return .handled
+                switch sendKey {
+                case .enter:
+                    if press.modifiers.contains(.command) { return .ignored } // ⌘⏎ belongs to shortcuts
+                    if press.modifiers.contains(.shift) {
+                        vm.chatPrompt += "\n"
+                        return .handled
+                    }
+                    send()
+                case .commandEnter:
+                    if press.modifiers.contains(.command) {
+                        send()
+                    } else {
+                        vm.chatPrompt += "\n"
+                    }
                 }
-                send()
                 return .handled
             }
             #endif
-            .onSubmit(send)
+            .onSubmit { if sendKey == .enter { send() } }
             .padding(.horizontal, 16)
             .padding(.top, 14)
             .padding(.bottom, 10)
@@ -363,7 +377,7 @@ struct ChatView: View {
                 ThinkingToggle(isOn: $vm.showThinking)
                 Spacer(minLength: 8)
                 #if os(macOS)
-                Text("⏎ send · ⇧⏎ newline")
+                Text(sendKey == .enter ? "⏎ send · ⇧⏎ newline" : "⌘⏎ send · ⏎ newline")
                     .font(.system(size: 11))
                     .foregroundStyle(t.textFaint)
                     .opacity(canSend ? 1 : 0)
@@ -379,7 +393,7 @@ struct ChatView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
-                .help("Send (⏎)")
+                .help(sendKey == .enter ? "Send (⏎)" : "Send (⌘⏎)")
             }
             .padding(.leading, 8)
             .padding(.trailing, 8)
@@ -482,6 +496,59 @@ struct ChangesInlineRow: View {
     }
 }
 
+/// Pending inline review comments as removable chips at the top of the composer.
+struct ReviewCommentChips: View {
+    @ObservedObject var vm: ClanmanViewModel
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        let comments = vm.visibleReviewComments
+        if !comments.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("\(comments.count) review comment\(comments.count == 1 ? "" : "s") · sent with your next message")
+                        .font(.system(size: 11))
+                }
+                .foregroundStyle(t.textFaint)
+                FlowLayout(spacing: 6) {
+                    ForEach(comments) { c in
+                        HStack(spacing: 6) {
+                            Text(c.label)
+                                .font(ClanFont.mono(11, weight: .medium))
+                                .foregroundStyle(t.textMuted)
+                            Text(c.text)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(t.text)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: 240, alignment: .leading)
+                            Button { vm.removeReviewComment(c) } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(t.textFaint)
+                                    .frame(width: 14, height: 14)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove comment")
+                        }
+                        .padding(.leading, 8)
+                        .padding(.trailing, 4)
+                        .frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(t.elevated))
+                        .help("\(c.label) — \(c.text)")
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+        }
+    }
+}
+
 // MARK: - Status caption
 
 /// Status / settings turns as a centred tiny caption; errors as a quiet red line.
@@ -548,13 +615,14 @@ struct TrailingFractionLayout: Layout {
 struct UserBubble: View {
     let text: String
     var isPending = false
+    var fontSize: CGFloat = SettingsDefault.chatFontSize
     @Environment(\.clanTheme) private var t
     @State private var hovering = false
 
     var body: some View {
         TrailingFractionLayout(fraction: 0.75) {
             Text(text)
-                .font(ClanFont.chat)
+                .font(.system(size: fontSize))
                 .foregroundStyle(t.text)
                 .lineSpacing(4)
                 .textSelection(.enabled)
@@ -775,12 +843,15 @@ struct ToolRow: View {
 struct MarkdownText: View, Equatable {
     let content: String
     let theme: ClanmanTheme
+    var fontSize: CGFloat = SettingsDefault.chatFontSize
+
+    private var bodyFont: Font { .system(size: fontSize) }
 
     /// Comfortable reading measure (~68 characters at 14pt) inside the 760 column.
     static let proseWidth: CGFloat = 640
 
     static func == (lhs: MarkdownText, rhs: MarkdownText) -> Bool {
-        lhs.content == rhs.content && lhs.theme == rhs.theme
+        lhs.content == rhs.content && lhs.theme == rhs.theme && lhs.fontSize == rhs.fontSize
     }
 
     struct ListItem {
@@ -814,7 +885,7 @@ struct MarkdownText: View, Equatable {
         switch block {
         case let .heading(level, text):
             Text(attributed(text))
-                .font(.system(size: level == 1 ? 17 : (level == 2 ? 15 : 14), weight: .semibold))
+                .font(.system(size: fontSize + (level == 1 ? 3 : (level == 2 ? 1 : 0)), weight: .semibold))
                 .foregroundStyle(theme.text)
                 .padding(.top, 4)
                 .frame(maxWidth: Self.proseWidth, alignment: .leading)
@@ -825,7 +896,7 @@ struct MarkdownText: View, Equatable {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(item.marker)
-                            .font(item.marker == "•" ? ClanFont.chat : ClanFont.chat.monospacedDigit())
+                            .font(item.marker == "•" ? bodyFont : bodyFont.monospacedDigit())
                             .foregroundStyle(theme.textMuted)
                             .frame(minWidth: 14, alignment: .trailing)
                         prose(item.text)
@@ -860,7 +931,7 @@ struct MarkdownText: View, Equatable {
 
     private func prose(_ text: String, color: Color? = nil) -> some View {
         Text(attributed(text))
-            .font(ClanFont.chat)
+            .font(bodyFont)
             .foregroundStyle(color ?? theme.text)
             .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
@@ -876,7 +947,7 @@ struct MarkdownText: View, Equatable {
         }
         for run in attr.runs {
             if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                attr[run.range].font = ClanFont.mono(13)
+                attr[run.range].font = ClanFont.mono(fontSize - 1)
                 attr[run.range].backgroundColor = theme.surface
                 attr[run.range].foregroundColor = theme.text
             }

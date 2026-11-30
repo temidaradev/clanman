@@ -91,7 +91,13 @@ struct ChangesPanel: View {
 
             if vm.selectedDiffFile != nil {
                 Rectangle().fill(t.border.opacity(0.5)).frame(height: 1)
-                PatchViewer(path: vm.selectedDiffFile ?? "", patch: vm.activeFilePatch?.path == vm.selectedDiffFile ? vm.activeFilePatch?.patch : nil) {
+                let path = vm.selectedDiffFile ?? ""
+                PatchViewer(
+                    path: path,
+                    patch: vm.activeFilePatch?.path == vm.selectedDiffFile ? vm.activeFilePatch?.patch : nil,
+                    comments: vm.visibleReviewComments.filter { $0.path == path },
+                    onComment: { line, text in vm.addReviewComment(path: path, line: line, text: text) }
+                ) {
                     withAnimation(.snappy) {
                         vm.selectedDiffFile = nil
                         vm.activeFilePatch = nil
@@ -184,11 +190,53 @@ struct DiffFileRow: View {
     }
 }
 
+/// One rendered patch line with the file line number it maps to (new side for added /
+/// context lines, old side for removed lines; nil for headers).
+struct NumberedPatchLine {
+    let text: String
+    let number: Int?
+
+    static func parse(_ patch: String) -> [NumberedPatchLine] {
+        var oldLine = 0
+        var newLine = 0
+        return patch.components(separatedBy: "\n").map { line in
+            if line.hasPrefix("@@") {
+                // @@ -a,b +c,d @@
+                let parts = line.split(separator: " ")
+                if parts.count >= 3 {
+                    oldLine = Int(parts[1].dropFirst().split(separator: ",").first ?? "") ?? 0
+                    newLine = Int(parts[2].dropFirst().split(separator: ",").first ?? "") ?? 0
+                }
+                return NumberedPatchLine(text: line, number: nil)
+            }
+            if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ")
+                || line.hasPrefix("\\") || newLine == 0 && oldLine == 0 {
+                return NumberedPatchLine(text: line, number: nil)
+            }
+            if line.hasPrefix("+") {
+                defer { newLine += 1 }
+                return NumberedPatchLine(text: line, number: newLine)
+            }
+            if line.hasPrefix("-") {
+                defer { oldLine += 1 }
+                return NumberedPatchLine(text: line, number: oldLine)
+            }
+            defer { oldLine += 1; newLine += 1 }
+            return NumberedPatchLine(text: line, number: newLine)
+        }
+    }
+}
+
 struct PatchViewer: View {
     let path: String
     let patch: String?
+    var comments: [ReviewComment] = []
+    /// Adds a review comment for (line, text). Nil hides the hover "+" buttons.
+    var onComment: ((Int, String) -> Void)?
     let onClose: () -> Void
     @Environment(\.clanTheme) private var t
+    @State private var commentingIndex: Int?
+    @State private var commentText = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -210,14 +258,30 @@ struct PatchViewer: View {
             .overlay(alignment: .bottom) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
 
             if let patch {
+                let lines = NumberedPatchLine.parse(patch)
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(patch.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                            PatchLine(line: line)
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            PatchLine(
+                                line: line.text,
+                                number: line.number,
+                                hasComment: line.number.map { n in comments.contains { $0.line == n } } ?? false,
+                                onAdd: onComment == nil || line.number == nil ? nil : {
+                                    commentText = ""
+                                    commentingIndex = index
+                                }
+                            )
+                            if let n = line.number {
+                                ForEach(comments.filter { $0.line == n }) { c in
+                                    commentNote(c)
+                                }
+                            }
+                            if commentingIndex == index, let n = line.number {
+                                commentEditor(line: n)
+                            }
                         }
                     }
                     .padding(.vertical, 6)
-                    .textSelection(.enabled)
                 }
                 .background(t.canvas)
             } else {
@@ -226,27 +290,104 @@ struct PatchViewer: View {
                     .background(t.canvas)
             }
         }
+        .onChange(of: path) { _, _ in commentingIndex = nil }
+    }
+
+    private func commentNote(_ c: ReviewComment) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "text.bubble.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(t.accent)
+            Text(c.text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(t.textMuted)
+                .lineLimit(2)
+        }
+        .padding(.leading, 48)
+        .padding(.vertical, 3)
+        .frame(width: 320, alignment: .leading)
+    }
+
+    private func commentEditor(line: Int) -> some View {
+        HStack(spacing: 6) {
+            TextField("", text: $commentText, prompt: Text("Comment on line \(line)…").foregroundStyle(t.textFaint))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(t.text)
+                .focusEffectDisabled()
+                .onSubmit { commit(line: line) }
+                .onKeyPress(.escape) { commentingIndex = nil; return .handled }
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(t.panel))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(t.accent))
+                .frame(width: 220)
+            Button("Add") { commit(line: line) }
+                .buttonStyle(ClanButtonStyle(.primary, height: 26))
+                .disabled(commentText.trimmingCharacters(in: .whitespaces).isEmpty)
+            IconButton("xmark", help: "Cancel") { commentingIndex = nil }
+        }
+        .padding(.leading, 44)
+        .padding(.vertical, 6)
+    }
+
+    private func commit(line: Int) {
+        let text = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        onComment?(line, text)
+        commentText = ""
+        commentingIndex = nil
     }
 }
 
 struct PatchLine: View {
     let line: String
+    var number: Int?
+    var hasComment = false
+    /// Shown as a "+" on hover; opens the inline comment field.
+    var onAdd: (() -> Void)?
     @Environment(\.clanTheme) private var t
+    @State private var hovering = false
 
     var body: some View {
         let (fg, bg, rule) = style
-        Text(line.isEmpty ? " " : line)
-            .font(ClanFont.mono(11))
-            .foregroundStyle(fg)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.leading, 12)
-            .padding(.trailing, 16)
-            .padding(.vertical, 1)
-            .frame(minWidth: 360, alignment: .leading)
-            .background(bg)
-            .overlay(alignment: .leading) {
-                Rectangle().fill(rule).frame(width: 2)
+        HStack(spacing: 0) {
+            ZStack {
+                Text(number.map(String.init) ?? "")
+                    .font(ClanFont.mono(9.5))
+                    .foregroundStyle(hasComment ? t.accent : t.textFaint.opacity(0.7))
+                    .opacity(hovering && onAdd != nil ? 0 : 1)
+                if hovering, let onAdd {
+                    Button(action: onAdd) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(t.onAccent)
+                            .frame(width: 16, height: 16)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(t.accent))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Comment on this line")
+                }
             }
+            .frame(width: 34, alignment: .trailing)
+            .padding(.trailing, 6)
+            Text(line.isEmpty ? " " : line)
+                .font(ClanFont.mono(11))
+                .foregroundStyle(fg)
+                .fixedSize(horizontal: true, vertical: false)
+                .textSelection(.enabled)
+                .padding(.leading, 6)
+                .padding(.trailing, 16)
+        }
+        .padding(.vertical, 1)
+        .frame(minWidth: 360, alignment: .leading)
+        .background(bg)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(rule).frame(width: 2).padding(.leading, 40)
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 
     private var style: (Color, Color, Color) {

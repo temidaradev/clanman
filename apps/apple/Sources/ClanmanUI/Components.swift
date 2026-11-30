@@ -296,8 +296,14 @@ public struct KeyboardShortcutsList: View {
     @Environment(\.clanTheme) private var t
 
     static let entries: [(String, String)] = [
+        ("⌘K", "Command palette"),
         ("⌘N", "New session"),
+        ("⌘F", "Search sessions"),
+        ("↑ / ↓", "Move through sessions (sidebar focused)"),
         ("⌘1 … ⌘9", "Select Nth session in the sidebar"),
+        ("⌘⇧A", "Account & Devices"),
+        ("⌘⇧H", "Switch host"),
+        ("⌘,", "Settings"),
         ("⌘J", "Jump to next session needing attention"),
         ("⌘⇧T", "Toggle Chat / Terminal"),
         ("⌘⇧M", "Change agent / model"),

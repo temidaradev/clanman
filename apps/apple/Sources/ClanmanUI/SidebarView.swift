@@ -1,10 +1,23 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct SidebarView: View {
     @ObservedObject var vm: ClanmanViewModel
     @Environment(\.clanTheme) private var t
     @State private var collapsedProjects: Set<String> = []
     @State private var showThemePicker = false
+    @State private var showArchived = false
+    @State private var query = ""
+    @State private var renamingID: String?
+    @State private var renameText = ""
+    @State private var endingSession: ClanmanSession?
+    @FocusState private var searchFocused: Bool
+    @FocusState private var listFocused: Bool
+    @AppStorage(SettingsKey.confirmEndSession) private var confirmEnd = true
+
+    private var isSearching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -14,7 +27,13 @@ struct SidebarView: View {
             #endif
             brandRow
                 .padding(.horizontal, 14)
-                .padding(.bottom, 10)
+                .padding(.bottom, 8)
+
+            SidebarSearchField(text: $query, focused: $searchFocused,
+                               onMove: { moveSelection($0) },
+                               onSubmit: { if let first = visibleOrder.first { vm.selectSession(first) } })
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
 
             VStack(spacing: 2) {
                 ForEach(MainTab.allCases) { tab in
@@ -31,12 +50,23 @@ struct SidebarView: View {
 
             Color.clear.frame(height: 18)
 
-            ScrollView {
-                sessionList
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 12)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    sessionList
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 12)
+                }
+                .scrollIndicators(.never)
+                .focusable()
+                .focused($listFocused)
+                .focusEffectDisabled()
+                .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+                .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+                .onChange(of: vm.selectedSessionID) { _, id in
+                    guard let id, listFocused || searchFocused else { return }
+                    withAnimation(.snappy(duration: 0.15)) { proxy.scrollTo(id, anchor: nil) }
+                }
             }
-            .scrollIndicators(.never)
 
             Rectangle().fill(t.border.opacity(0.5)).frame(height: 1)
             footer
@@ -45,6 +75,23 @@ struct SidebarView: View {
         .background(t.panel)
         .animation(.snappy(duration: 0.2), value: vm.selectedTab)
         .animation(.snappy(duration: 0.2), value: vm.selectedSessionID)
+        .onChange(of: vm.sidebarSearchRequest) { _, _ in searchFocused = true }
+        .confirmationDialog(
+            "End session “\(endingSession?.name ?? "")”?",
+            isPresented: Binding(get: { endingSession != nil }, set: { if !$0 { endingSession = nil } }),
+            presenting: endingSession
+        ) { session in
+            Button("End Session", role: .destructive) {
+                Task { await vm.endSession(session) }
+            }
+            if session.worktree_path != nil {
+                Button("End Session & Remove Worktree", role: .destructive) {
+                    Task { await vm.endSession(session, removeWorktree: true) }
+                }
+            }
+        } message: { session in
+            Text("This stops the tmux session \(session.tmux_session).")
+        }
     }
 
     // MARK: Brand
@@ -59,14 +106,8 @@ struct SidebarView: View {
             Text("Clanman")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(t.text)
-            Spacer()
-            HStack(spacing: 5) {
-                StatusDot(vm.daemonOnline ? .running : (vm.didFirstRefresh ? .offline : .starting), size: 6)
-                Text(vm.daemonOnline ? "Online" : (vm.didFirstRefresh ? "Offline" : "Connecting"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(t.textFaint)
-            }
-            .help(vm.daemonOnline ? "clanmand is reachable on 127.0.0.1:7420" : "clanmand is not reachable on 127.0.0.1:7420")
+            Spacer(minLength: 6)
+            HostSwitcherChip(vm: vm)
         }
         .frame(height: 32)
     }
@@ -75,7 +116,7 @@ struct SidebarView: View {
         switch tab {
         case .sessions:
             if !vm.attentionSessions.isEmpty { return .count(vm.attentionSessions.count, t.yellow) }
-            return vm.sessions.isEmpty ? .none : .count(vm.sessions.count, nil)
+            return vm.activeSessions.isEmpty ? .none : .count(vm.activeSessions.count, nil)
         case .orchestration:
             return vm.orchestrations.isEmpty ? .none : .count(vm.orchestrations.count, nil)
         case .agents:
@@ -84,58 +125,142 @@ struct SidebarView: View {
         case .cliproxy:
             guard let cp = vm.cliproxy else { return .none }
             return .dot(cp.running ? .running : .exited)
+        case .account:
+            return vm.hasIdentity ? .dot(.running) : .none
         }
     }
 
     // MARK: Sessions
 
+    /// Sessions in on-screen order (for ↑/↓).
+    private var visibleOrder: [ClanmanSession] {
+        if isSearching {
+            return ClanmanViewModel.sortedByActivity(vm.sessions.filter { ClanmanViewModel.session($0, matches: query) })
+        }
+        var out = vm.attentionSessions
+        out += vm.pinnedSessions
+        for group in vm.sessionGroups where !collapsedProjects.contains(group.project) {
+            out += group.sessions
+        }
+        if showArchived { out += vm.archivedSessions }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.id).inserted }
+    }
+
+    private func moveSelection(_ delta: Int) {
+        let order = visibleOrder
+        guard !order.isEmpty else { return }
+        let current = order.firstIndex { $0.id == vm.selectedSessionID }
+        let next = current.map { min(max($0 + delta, 0), order.count - 1) } ?? (delta > 0 ? 0 : order.count - 1)
+        vm.selectSession(order[next])
+    }
+
     @ViewBuilder
     private var sessionList: some View {
-        let attention = vm.attentionSessions
-        let groups = vm.sessionGroups
         LazyVStack(alignment: .leading, spacing: 1) {
-            if !attention.isEmpty {
-                groupHeader(title: "Needs attention", count: attention.count, countColor: t.yellow, project: nil, workspace: nil)
-                ForEach(attention) { session in
-                    sessionRow(session, showSnippet: true)
-                }
-                Color.clear.frame(height: 14)
-            }
-
-            if vm.sessions.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel("Sessions")
-                    Text(vm.daemonOnline ? "No sessions yet." : "Waiting for the daemon…")
-                        .font(ClanFont.meta)
-                        .foregroundStyle(t.textFaint)
-                    if vm.daemonOnline {
-                        Button { vm.openNewSession() } label: {
-                            Label("New session", systemImage: "plus")
-                        }
-                        .buttonStyle(ClanButtonStyle(.secondary))
-                    }
-                }
-                .padding(.horizontal, 6)
-            }
-
-            ForEach(groups, id: \.project) { group in
-                let project = group.project
-                let items = group.sessions
-                groupHeader(
-                    title: project,
-                    count: items.count,
-                    countColor: nil,
-                    project: project,
-                    workspace: items.first?.workspace_path
-                )
-                if !collapsedProjects.contains(project) {
-                    ForEach(items) { session in
-                        sessionRow(session, showSnippet: false)
-                    }
-                }
-                Color.clear.frame(height: 14)
+            if isSearching {
+                searchResults
+            } else {
+                groupedList
             }
         }
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let results = visibleOrder
+        groupHeader(title: "Results", count: results.count, countColor: nil, project: nil, workspace: nil)
+        if results.isEmpty {
+            Text("No sessions match “\(query)”.")
+                .font(ClanFont.meta)
+                .foregroundStyle(t.textFaint)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+        }
+        ForEach(results) { session in
+            sessionRow(session, showSnippet: false)
+        }
+    }
+
+    @ViewBuilder
+    private var groupedList: some View {
+        let attention = vm.attentionSessions
+        let pinned = vm.pinnedSessions
+        let groups = vm.sessionGroups
+        let archived = vm.archivedSessions
+
+        if !attention.isEmpty {
+            groupHeader(title: "Needs attention", count: attention.count, countColor: t.yellow, project: nil, workspace: nil)
+            ForEach(attention) { session in
+                sessionRow(session, showSnippet: true)
+            }
+            Color.clear.frame(height: 14)
+        }
+
+        if !pinned.isEmpty {
+            groupHeader(title: "Pinned", count: pinned.count, countColor: nil, project: nil, workspace: nil)
+            ForEach(pinned) { session in
+                sessionRow(session, showSnippet: false)
+            }
+            Color.clear.frame(height: 14)
+        }
+
+        if vm.sessions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Sessions")
+                Text(emptyMessage)
+                    .font(ClanFont.meta)
+                    .foregroundStyle(t.textFaint)
+                if vm.daemonOnline {
+                    Button { vm.openNewSession() } label: {
+                        Label("New session", systemImage: "plus")
+                    }
+                    .buttonStyle(ClanButtonStyle(.secondary))
+                }
+            }
+            .padding(.horizontal, 6)
+        }
+
+        ForEach(groups, id: \.project) { group in
+            let project = group.project
+            let items = group.sessions
+            groupHeader(
+                title: project,
+                count: items.count,
+                countColor: nil,
+                project: project,
+                workspace: items.first?.workspace_path
+            )
+            if !collapsedProjects.contains(project) {
+                ForEach(items) { session in
+                    sessionRow(session, showSnippet: false)
+                }
+            }
+            Color.clear.frame(height: 14)
+        }
+
+        if !archived.isEmpty {
+            GroupHeaderRow(
+                title: "Archived",
+                count: archived.count,
+                countColor: nil,
+                collapsible: true,
+                isCollapsed: !showArchived,
+                onToggle: { withAnimation(.snappy(duration: 0.2)) { showArchived.toggle() } },
+                onAdd: nil
+            )
+            if showArchived {
+                ForEach(archived) { session in
+                    sessionRow(session, showSnippet: false)
+                        .opacity(0.7)
+                }
+            }
+        }
+    }
+
+    private var emptyMessage: String {
+        if vm.currentHost == nil { return "Choose a host in Account & Devices." }
+        return vm.daemonOnline ? "No sessions yet." : "Waiting for the daemon…"
     }
 
     private func groupHeader(title: String, count: Int, countColor: Color?, project: String?, workspace: String?) -> some View {
@@ -165,44 +290,155 @@ struct SidebarView: View {
             harnessName: HarnessStyle.shortName(session.harness),
             isSelected: vm.selectedTab == .sessions && vm.selectedSessionID == session.id,
             showSnippet: showSnippet,
+            isUnread: vm.isUnread(session),
+            diff: vm.diffStats[session.id],
+            renameText: renamingID == session.id ? $renameText : nil,
+            onCommitRename: {
+                vm.renameSession(session, to: renameText)
+                renamingID = nil
+            },
+            onCancelRename: { renamingID = nil },
             onRespond: session.pendingApproval == nil ? nil : { approve in
                 Task { await vm.respondToApproval(session, approve: approve) }
             }
         ) {
             vm.selectSession(session)
         }
+        .id(session.id)
+        .contextMenu { contextMenu(for: session) }
+    }
+
+    @ViewBuilder
+    private func contextMenu(for session: ClanmanSession) -> some View {
+        Button(session.isPinned ? "Unpin" : "Pin", systemImage: session.isPinned ? "pin.slash" : "pin") {
+            vm.setPinned(session, !session.isPinned)
+        }
+        Button(session.isArchived ? "Unarchive" : "Archive", systemImage: session.isArchived ? "tray.and.arrow.up" : "archivebox") {
+            vm.setArchived(session, !session.isArchived)
+        }
+        Button("Rename", systemImage: "pencil") {
+            renameText = session.name
+            renamingID = session.id
+        }
+        Divider()
+        Button("Copy Attach Command", systemImage: "doc.on.doc") {
+            copyToClipboard(session.attachCommand)
+            vm.showToast("Copied “\(session.attachCommand)”")
+        }
+        #if os(macOS)
+        if vm.isLocalHost {
+            Button("Reveal in Finder", systemImage: "folder") {
+                let path = session.worktree_path ?? session.workspace_path
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            }
+        }
+        #endif
+        Divider()
+        Button("End Session…", systemImage: "stop.circle", role: .destructive) {
+            if confirmEnd {
+                endingSession = session
+            } else {
+                Task { await vm.endSession(session) }
+            }
+        }
     }
 
     // MARK: Footer
 
     private var footer: some View {
-        Button {
-            showThemePicker.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "paintpalette")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(t.textMuted)
-                    .frame(width: 18)
-                Text(vm.theme.rawValue)
-                    .font(ClanFont.body)
-                    .foregroundStyle(t.textMuted)
-                Spacer()
-                ThemeSwatches(theme: vm.theme)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(t.textFaint)
+        HStack(spacing: 4) {
+            Button {
+                vm.selectedTab = .account
+            } label: {
+                HStack(spacing: 8) {
+                    StatusDot(connectionKind, size: 6)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(vm.currentHostName)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(t.textMuted)
+                            .lineLimit(1)
+                        Text(vm.identityLabel)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(t.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 34)
+                .hoverHighlight(selected: vm.selectedTab == .account, radius: 7)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .hoverHighlight(selected: showThemePicker, radius: 7)
+            .buttonStyle(.plain)
+            .help(vm.connectedEndpoint.map { "Connected to \($0)" } ?? "No host selected")
+
+            IconButton("paintpalette", help: "Theme: \(vm.theme.rawValue)", isActive: showThemePicker) {
+                showThemePicker.toggle()
+            }
+            .popover(isPresented: $showThemePicker, arrowEdge: .top) {
+                ThemePickerList(vm: vm) { showThemePicker = false }
+                    .environment(\.clanTheme, vm.theme)
+            }
         }
-        .buttonStyle(.plain)
         .padding(8)
-        .popover(isPresented: $showThemePicker, arrowEdge: .top) {
-            ThemePickerList(vm: vm) { showThemePicker = false }
-                .environment(\.clanTheme, vm.theme)
+    }
+
+    private var connectionKind: StatusKind {
+        if vm.currentHost == nil { return .exited }
+        if vm.hostUnreachable { return .attention }
+        return vm.daemonOnline ? .running : (vm.didFirstRefresh ? .offline : .starting)
+    }
+}
+
+// MARK: - Search field
+
+struct SidebarSearchField: View {
+    @Binding var text: String
+    var focused: FocusState<Bool>.Binding
+    let onMove: (Int) -> Void
+    let onSubmit: () -> Void
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(t.textFaint)
+            TextField("", text: $text, prompt: Text("Search sessions").foregroundStyle(t.textFaint))
+                .textFieldStyle(.plain)
+                .font(ClanFont.body)
+                .foregroundStyle(t.text)
+                .focused(focused)
+                .focusEffectDisabled()
+                .onKeyPress(.downArrow) { onMove(1); return .handled }
+                .onKeyPress(.upArrow) { onMove(-1); return .handled }
+                .onKeyPress(.escape) {
+                    if text.isEmpty { focused.wrappedValue = false } else { text = "" }
+                    return .handled
+                }
+                .onSubmit(onSubmit)
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(t.textFaint)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            } else {
+                #if os(macOS)
+                KeyHint("⌘F")
+                #endif
+            }
         }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(t.surface))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(focused.wrappedValue ? t.accent : t.border.opacity(0.6), lineWidth: 1)
+        )
+        .animation(.snappy(duration: 0.15), value: focused.wrappedValue)
     }
 }
 
@@ -232,6 +468,7 @@ struct NavRow: View {
                 Text(tab.rawValue)
                     .font(ClanFont.body)
                     .foregroundStyle(isSelected || hovering ? t.text : t.textMuted)
+                    .lineLimit(1)
                 Spacer()
                 switch trailing {
                 case .none:
@@ -321,11 +558,18 @@ struct SessionRow: View {
     let harnessName: String
     let isSelected: Bool
     let showSnippet: Bool
+    var isUnread = false
+    var diff: DiffStat?
+    /// Non-nil while the row is being renamed inline.
+    var renameText: Binding<String>?
+    var onCommitRename: () -> Void = {}
+    var onCancelRename: () -> Void = {}
     /// Present for yes/no approvals: called with `true` (approve) or `false` (deny).
     var onRespond: ((Bool) -> Void)?
     let action: () -> Void
     @Environment(\.clanTheme) private var t
     @State private var hovering = false
+    @FocusState private var renameFocused: Bool
 
     private var snippet: String? {
         if case let .needsAttention(reason, prompt, _) = session.status {
@@ -336,20 +580,59 @@ struct SessionRow: View {
     }
 
     var body: some View {
-        Button(action: action) {
+        Group {
+            if renameText != nil {
+                // A text field inside a Button label can't take clicks on macOS.
+                rowContent
+            } else {
+                Button(action: action) { rowContent }
+                    .buttonStyle(.plain)
+            }
+        }
+        .help([harnessName, session.activeModel, session.branch, session.isPinned ? "Pinned" : nil]
+            .compactMap { $0 }.joined(separator: " · "))
+        .overlay(alignment: .topTrailing) {
+            if showsQuickActions, let onRespond {
+                HStack(spacing: 2) {
+                    quickAction("checkmark", color: t.green, help: "Approve (send “y”)") { onRespond(true) }
+                    quickAction("xmark", color: t.red, help: "Deny (send “n”)") { onRespond(false) }
+                }
+                .padding(.top, 4)
+                .padding(.trailing, 4)
+                .transition(.opacity)
+            }
+        }
+        .onHover { hovering = $0 }
+        .animation(.snappy(duration: 0.15), value: hovering)
+    }
+
+    private var rowContent: some View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     StatusDot(StatusKind(session.status), size: 6)
-                    Text(session.name)
-                        .font(ClanFont.body)
-                        .foregroundStyle(isSelected || hovering ? t.text : t.text.opacity(0.85))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let date = session.lastActivityDate {
-                        RelativeTimeText(date)
-                            // Hover approve/deny buttons take this spot.
-                            .opacity(showsQuickActions ? 0 : 1)
+                    nameView
+                    if isUnread {
+                        Circle().fill(t.accent).frame(width: 6, height: 6)
+                            .help("New activity since you last looked")
                     }
+                    Spacer(minLength: 4)
+                    Group {
+                        if let diff, !diff.isEmpty {
+                            HStack(spacing: 3) {
+                                Text("+\(diff.insertions)").foregroundStyle(t.green.opacity(0.8))
+                                Text("−\(diff.deletions)").foregroundStyle(t.red.opacity(0.8))
+                            }
+                            .font(ClanFont.mono(10))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .help("\(diff.insertions) insertions, \(diff.deletions) deletions")
+                        }
+                        if let date = session.lastActivityDate {
+                            RelativeTimeText(date)
+                        }
+                    }
+                    // Hover approve/deny buttons take this spot.
+                    .opacity(showsQuickActions ? 0 : 1)
                 }
                 .frame(height: 28)
                 if showSnippet, let snippet {
@@ -369,22 +652,31 @@ struct SessionRow: View {
                     .fill(isSelected ? t.elevated : (hovering ? t.surface : .clear))
             )
             .contentShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    @ViewBuilder
+    private var nameView: some View {
+        if let renameText {
+            TextField("", text: renameText)
+                .textFieldStyle(.plain)
+                .font(ClanFont.body)
+                .foregroundStyle(t.text)
+                .focused($renameFocused)
+                .focusEffectDisabled()
+                .padding(.horizontal, 4)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(t.panel))
+                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(t.accent))
+                .onSubmit(onCommitRename)
+                .onKeyPress(.escape) { onCancelRename(); return .handled }
+                .onAppear { renameFocused = true }
+                .onChange(of: renameFocused) { _, focused in if !focused { onCommitRename() } }
+        } else {
+            Text(session.name)
+                .font(isUnread ? ClanFont.bodyMedium : ClanFont.body)
+                .foregroundStyle(isSelected || hovering || isUnread ? t.text : t.text.opacity(0.85))
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .help([harnessName, session.activeModel, session.branch].compactMap { $0 }.joined(separator: " · "))
-        .overlay(alignment: .topTrailing) {
-            if showsQuickActions, let onRespond {
-                HStack(spacing: 2) {
-                    quickAction("checkmark", color: t.green, help: "Approve (send “y”)") { onRespond(true) }
-                    quickAction("xmark", color: t.red, help: "Deny (send “n”)") { onRespond(false) }
-                }
-                .padding(.top, 4)
-                .padding(.trailing, 4)
-                .transition(.opacity)
-            }
-        }
-        .onHover { hovering = $0 }
-        .animation(.snappy(duration: 0.15), value: hovering)
     }
 
     private var showsQuickActions: Bool { hovering && onRespond != nil }

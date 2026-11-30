@@ -306,11 +306,28 @@ public struct ChatSettingsView: View {
     @State private var tipsText = ""
     @State private var previewStart = Date()
     @State private var previewSeed = Int.random(in: 0..<10_000)
+    /// Inside the Settings page: no fixed size, scroll view or popover background.
+    private let embedded: Bool
 
-    public init() {}
+    public init(embedded: Bool = false) {
+        self.embedded = embedded
+    }
 
     public var body: some View {
-        ScrollView {
+        if embedded {
+            content
+                .onAppear(perform: loadTexts)
+        } else {
+            ScrollView { content.padding(20) }
+                .frame(width: 440)
+                .frame(minHeight: 420, maxHeight: 640)
+                .background(t.surface)
+                .presentationBackground(t.surface)
+                .onAppear(perform: loadTexts)
+        }
+    }
+
+    private var content: some View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 10) {
                     IconTile("sparkles", color: t.accent)
@@ -419,13 +436,6 @@ public struct ChatSettingsView: View {
                     .buttonStyle(ClanButtonStyle(.secondary))
                 }
             }
-            .padding(20)
-        }
-        .frame(width: 440)
-        .frame(minHeight: 420, maxHeight: 640)
-        .background(t.surface)
-        .presentationBackground(t.surface)
-        .onAppear(perform: loadTexts)
     }
 
     private func loadTexts() {
@@ -472,20 +482,5 @@ public struct ChatSettingsView: View {
                 .onChange(of: text.wrappedValue) { _, new in onCommit(new) }
             Text(hint).font(.system(size: 11)).foregroundStyle(t.textFaint)
         }
-    }
-}
-
-/// Settings window content for the macOS `Settings` scene (reads the saved theme itself).
-public struct ClanmanSettingsWindow: View {
-    @AppStorage("clanman.theme") private var themeRaw = ClanmanTheme.default.rawValue
-
-    public init() {}
-
-    public var body: some View {
-        let theme = ClanmanTheme(rawValue: themeRaw) ?? .default
-        ChatSettingsView()
-            .environment(\.clanTheme, theme)
-            .tint(theme.accent)
-            .preferredColorScheme(.dark)
     }
 }

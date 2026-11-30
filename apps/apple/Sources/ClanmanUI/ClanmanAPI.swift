@@ -15,6 +15,15 @@ public struct ClanmanSession: Codable, Identifiable, Hashable {
     /// RFC3339 timestamps (optional for older daemons).
     public let created_at: String?
     public let last_activity_at: String?
+    /// Optional so older daemons without pin / archive support still decode.
+    public let pinned: Bool?
+    public let archived: Bool?
+
+    public var isPinned: Bool { pinned == true }
+    public var isArchived: Bool { archived == true }
+
+    /// `tmux attach` command for this session's pane.
+    public var attachCommand: String { "tmux -L clanman attach -t \(tmux_session)" }
 
     public var projectName: String {
         URL(fileURLWithPath: workspace_path).lastPathComponent
@@ -33,15 +42,17 @@ public struct ClanmanSession: Codable, Identifiable, Hashable {
     /// Profile id, treating a missing value as the native login.
     public var effectiveProfileID: String { profile_id ?? "native" }
 
-    /// Copy with a new agent / profile / model (used for optimistic updates).
-    func updating(harness: String? = nil, profileID: String? = nil, modelOverride: String? = nil) -> ClanmanSession {
+    /// Copy with a new agent / profile / model / name / flags (used for optimistic updates).
+    func updating(harness: String? = nil, profileID: String? = nil, modelOverride: String? = nil,
+                  name: String? = nil, pinned: Bool? = nil, archived: Bool? = nil) -> ClanmanSession {
         ClanmanSession(
-            id: id, name: name, tmux_session: tmux_session, workspace_path: workspace_path,
+            id: id, name: name ?? self.name, tmux_session: tmux_session, workspace_path: workspace_path,
             worktree_path: worktree_path, branch: branch,
             harness: harness ?? self.harness,
             profile_id: profileID ?? profile_id,
             model_override: modelOverride.map { $0.isEmpty ? nil : $0 } ?? model_override,
-            status: status, created_at: created_at, last_activity_at: last_activity_at
+            status: status, created_at: created_at, last_activity_at: last_activity_at,
+            pinned: pinned ?? self.pinned, archived: archived ?? self.archived
         )
     }
 
@@ -300,17 +311,33 @@ public struct APIErrorResponse: Codable {
 
 public final class ClanmanAPI: @unchecked Sendable {
     public let baseURL: URL
-    private let token: String?
+    public let token: String?
 
-    public init(baseURLString: String = "http://127.0.0.1:7420") {
-        self.baseURL = URL(string: baseURLString)!
-        self.token = Self.loadLocalAuthToken()
+    public static let defaultLocalURL = "http://127.0.0.1:7420"
+
+    public init(baseURL: URL, token: String?) {
+        self.baseURL = baseURL
+        self.token = token
     }
 
-    private static func loadLocalAuthToken() -> String? {
+    /// The local daemon (honours the "Daemon URL override" setting) with the local auth token.
+    public convenience init(baseURLString: String = ClanmanAPI.localBaseURLString) {
+        self.init(baseURL: URL(string: baseURLString) ?? URL(string: Self.defaultLocalURL)!,
+                  token: Self.loadLocalAuthToken())
+    }
+
+    /// `clanman.daemonURLOverride` when set, else 127.0.0.1:7420.
+    public static var localBaseURLString: String {
+        let raw = UserDefaults.standard.string(forKey: SettingsKey.daemonURLOverride)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? defaultLocalURL : raw
+    }
+
+    static func loadLocalAuthToken() -> String? {
         if let env = ProcessInfo.processInfo.environment["CLANMAN_AUTH_TOKEN"], !env.isEmpty {
             return env.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        #if os(macOS)
         let home = URL(fileURLWithPath: NSHomeDirectory())
         let candidates = [
             home.appendingPathComponent("Library/Application Support/clanman/auth.token"),
@@ -322,19 +349,37 @@ public final class ClanmanAPI: @unchecked Sendable {
                 if !trimmed.isEmpty { return trimmed }
             }
         }
+        #endif
         return nil
+    }
+
+    /// Host label for UI ("127.0.0.1:7420").
+    public var hostLabel: String {
+        guard let host = baseURL.host else { return baseURL.absoluteString }
+        return baseURL.port.map { "\(host):\($0)" } ?? host
+    }
+
+    /// `ws(s)://…/api/v1/sessions/{id}/pty?token=…`
+    public func ptyURL(sessionID: String) -> URL? {
+        guard var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/sessions/\(sessionID)/pty"),
+                                        resolvingAgainstBaseURL: false) else { return nil }
+        comps.scheme = comps.scheme == "https" ? "wss" : "ws"
+        if let token { comps.queryItems = [URLQueryItem(name: "token", value: token)] }
+        return comps.url
     }
 
     private func request<T: Decodable>(
         _ path: String,
         method: String = "GET",
         query: [URLQueryItem] = [],
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> T {
         var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { comps.queryItems = query }
         var req = URLRequest(url: comps.url!)
         req.httpMethod = method
+        if let timeout { req.timeoutInterval = timeout }
         if let token {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -343,6 +388,10 @@ public final class ClanmanAPI: @unchecked Sendable {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
+        return try Self.decode(data, resp)
+    }
+
+    static func decode<T: Decodable>(_ data: Data, _ resp: URLResponse) throws -> T {
         guard let http = resp as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -355,12 +404,33 @@ public final class ClanmanAPI: @unchecked Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    public func health() async -> Bool {
-        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/health"))
-        req.timeoutInterval = 2
+    /// True when `{endpoint}/api/v1/health` answers 200 within `timeout`.
+    public static func probe(_ endpoint: String, timeout: TimeInterval = 1.5) async -> Bool {
+        guard let url = URL(string: endpoint)?.appendingPathComponent("/api/v1/health") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
         guard let (_, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse else { return false }
         return http.statusCode == 200
+    }
+
+    /// First endpoint (in preference order) that answers health. Loopback is skipped
+    /// unless `allowLoopback` (only for this machine).
+    public static func firstReachable(_ endpoints: [String], allowLoopback: Bool) async -> String? {
+        let candidates = endpoints.filter { allowLoopback || !isLoopback($0) }
+        for endpoint in candidates where await probe(endpoint) {
+            return endpoint
+        }
+        return nil
+    }
+
+    public static func isLoopback(_ endpoint: String) -> Bool {
+        guard let host = URL(string: endpoint)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+    }
+
+    public func health() async -> Bool {
+        await Self.probe(baseURL.absoluteString, timeout: 2.5)
     }
 
     public func listSessions() async throws -> [ClanmanSession] {
@@ -389,8 +459,8 @@ public final class ClanmanAPI: @unchecked Sendable {
         try await request("/api/v1/models")
     }
 
-    /// Changes model / profile / harness / name. `fields` keys: `model_override` ("" clears),
-    /// `profile_id`, `harness`, `name`. Throws code 409 while the agent is mid-turn.
+    /// Changes model / profile / harness / name / flags. `fields` keys: `model_override` ("" clears),
+    /// `profile_id`, `harness`, `name`, `pinned`, `archived`. Throws code 409 while the agent is mid-turn.
     public func updateSession(id: String, fields: [String: Any]) async throws -> ClanmanSession {
         try await request("/api/v1/sessions/\(id)", method: "PATCH", body: fields)
     }
@@ -443,7 +513,10 @@ public final class ClanmanAPI: @unchecked Sendable {
         var req = URLRequest(url: comps.url!)
         req.httpMethod = "DELETE"
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let _ = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "Clanman", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+        }
     }
 
     public func sessionDiff(id: String) async throws -> GitDiffSummary {
@@ -455,8 +528,8 @@ public final class ClanmanAPI: @unchecked Sendable {
         comps.queryItems = [URLQueryItem(name: "path", value: path)]
         var req = URLRequest(url: comps.url!)
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, _) = try await URLSession.shared.data(for: req)
-        return try JSONDecoder().decode(GitFilePatch.self, from: data)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        return try Self.decode(data, resp)
     }
 
     public func harnessLogin(kind: String) async throws -> ClanmanSession {
@@ -491,7 +564,151 @@ public final class ClanmanAPI: @unchecked Sendable {
             ]
         )
     }
+
+    // MARK: - Remote / account (local daemon owns the sign-in)
+
+    public func remoteOAuthStart(syncURL: String) async throws -> OAuthStart {
+        try await request("/api/v1/remote/oauth/start", method: "POST", body: ["sync_url": syncURL])
+    }
+
+    public func remoteOAuthPoll(deviceCode: String) async throws -> OAuthPoll {
+        try await request("/api/v1/remote/oauth/poll", method: "POST", body: ["device_code": deviceCode])
+    }
+
+    public func remoteOAuthLogout() async throws {
+        let _: AnyCodable = try await request("/api/v1/remote/oauth/logout", method: "POST")
+    }
+
+    public func remoteHosts() async throws -> RemoteHostsResponse {
+        try await request("/api/v1/remote/hosts", timeout: 4)
+    }
 }
 
 /// Decodes (and ignores) any JSON object body.
 private struct AnyCodable: Codable {}
+
+// MARK: - Accounts & devices
+
+public struct SyncAccount: Codable, Equatable {
+    public let id: String
+    public let email: String
+    public let name: String
+    public let provider: String?
+
+    public var displayName: String { name.isEmpty ? email : name }
+}
+
+public struct OAuthStart: Codable, Equatable {
+    public let device_code: String
+    public let user_code: String
+    public let verification_url: String
+    public let expires_at: String?
+
+    public var expiresDate: Date? { parseRFC3339(expires_at) }
+}
+
+public struct OAuthPoll: Codable {
+    public let completed: Bool
+    public let access_token: String?
+    public let account: SyncAccount?
+}
+
+/// A machine on the account (from the local daemon or straight from the sync server).
+public struct RemoteHost: Codable, Identifiable, Equatable, Hashable {
+    public var id: String { host_id }
+    public let host_id: String
+    public let hostname: String
+    public let platform: String
+    public let endpoints: [String]
+    public let last_seen: String?
+    /// Absent from the sync server's device list; derived from `last_seen` then.
+    public let online: Bool?
+    public let is_self: Bool?
+    /// `"tailscale"` (same Tailscale user, no token needed) or `"sync"` (account token).
+    public let via: String?
+
+    public var isTailscale: Bool { via == "tailscale" }
+
+    public var lastSeenDate: Date? { parseRFC3339(last_seen) }
+    public var isSelf: Bool { is_self == true }
+    /// Heartbeat within 6 minutes.
+    public var isOnline: Bool {
+        if let online { return online }
+        guard let d = lastSeenDate else { return false }
+        return Date().timeIntervalSince(d) < 6 * 60
+    }
+
+    public init(host_id: String, hostname: String, platform: String, endpoints: [String],
+                last_seen: String?, online: Bool?, is_self: Bool?, via: String? = nil) {
+        self.host_id = host_id
+        self.hostname = hostname
+        self.platform = platform
+        self.endpoints = endpoints
+        self.last_seen = last_seen
+        self.online = online
+        self.is_self = is_self
+        self.via = via
+    }
+
+    public var platformIcon: String {
+        let p = platform.lowercased()
+        if p.contains("mac") || p.contains("darwin") { return "laptopcomputer" }
+        if p.contains("ios") || p.contains("iphone") { return "iphone" }
+        if p.contains("ipad") { return "ipad" }
+        if p.contains("windows") { return "pc" }
+        if p.contains("linux") { return "server.rack" }
+        return "desktopcomputer"
+    }
+}
+
+public struct RemoteHostsResponse: Codable {
+    public let account: SyncAccount?
+    public let access_token: String?
+    public let sync_server_url: String?
+    public let hosts: [RemoteHost]
+    /// Tailscale identity: same-user tailnet machines are listed and authorized without a token.
+    public let tailscale_running: Bool?
+    public let tailscale_login: String?
+}
+
+/// Talks to the sync server directly (iOS has no local daemon to own the sign-in).
+public struct SyncClient: Sendable {
+    public let baseURL: URL
+    public let token: String?
+
+    public init?(urlString: String, token: String? = nil) {
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme != nil, url.host != nil else { return nil }
+        self.baseURL = url
+        self.token = token
+    }
+
+    private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = method
+        req.timeoutInterval = 8
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        return try ClanmanAPI.decode(data, resp)
+    }
+
+    public func oauthStart(hostname: String) async throws -> OAuthStart {
+        try await request("/api/v1/auth/oauth/start", method: "POST", body: ["hostname": hostname])
+    }
+
+    public func oauthPoll(deviceCode: String) async throws -> OAuthPoll {
+        try await request("/api/v1/auth/oauth/poll", method: "POST", body: ["device_code": deviceCode])
+    }
+
+    public func me() async throws -> SyncAccount {
+        try await request("/api/v1/auth/me")
+    }
+
+    public func devices() async throws -> [RemoteHost] {
+        try await request("/api/v1/devices")
+    }
+}

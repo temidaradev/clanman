@@ -1,7 +1,10 @@
 import SwiftUI
 
 public struct ClanmanRootView: View {
-    @StateObject private var vm = ClanmanViewModel()
+    @StateObject private var vm = ClanmanViewModel.shared
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
 
     public init() {}
 
@@ -9,36 +12,43 @@ public struct ClanmanRootView: View {
 
     public var body: some View {
         layout
+            .overlay(alignment: .bottomTrailing) { toast }
+            .overlay { palette }
+            .animation(.snappy(duration: 0.18), value: vm.showCommandPalette)
             .environment(\.clanTheme, vm.theme)
             .tint(t.accent)
             .foregroundStyle(t.text)
             .focusEffectDisabled()
             .preferredColorScheme(.dark)
-            .overlay(alignment: .bottomTrailing) { toast }
             .focusedSceneObject(vm)
-            .task {
-                await vm.refreshAll()
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    await vm.refreshAll()
-                }
-            }
-            .task {
-                // Usage is expensive to compute, so it has its own slower loop (daemon caches ~30s).
-                await vm.refreshUsage()
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 60_000_000_000)
-                    await vm.refreshUsage()
-                }
+            .task { vm.startPolling() }
+            .onChange(of: vm.settingsRequest) { _, _ in
+                #if os(macOS)
+                openSettings()
+                #else
+                vm.showSettingsSheet = true
+                #endif
             }
             .task(id: vm.banner) {
-                // Auto-dismiss non-error toasts after ~4s.
+                // Auto-dismiss non-error toasts after ~4s (6s when they link to a session).
                 guard let current = vm.banner, !vm.isErrorBanner else { return }
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: vm.bannerSessionID == nil ? 4_000_000_000 : 6_000_000_000)
                 if !Task.isCancelled, vm.banner == current {
                     withAnimation(.snappy) { vm.banner = nil }
                 }
             }
+            #if !os(macOS)
+            .sheet(isPresented: $vm.showSettingsSheet) {
+                SettingsView(vm: vm)
+                    .environment(\.clanTheme, vm.theme)
+            }
+            .background {
+                // iOS hardware-keyboard shortcuts (macOS uses the menu bar commands).
+                Button("") { vm.showCommandPalette.toggle() }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .hidden()
+            }
+            #endif
     }
 
     @ViewBuilder
@@ -51,7 +61,7 @@ public struct ClanmanRootView: View {
                 Rectangle().fill(t.border.opacity(0.6)).frame(width: 1)
                 MainContentView(vm: vm)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if vm.showInspector {
+                if vm.showInspector && vm.selectedTab != .account {
                     Rectangle().fill(t.border.opacity(0.6)).frame(width: 1)
                     InspectorView(vm: vm)
                         .frame(width: 360)
@@ -98,9 +108,25 @@ public struct ClanmanRootView: View {
             ToastView(message: banner, isError: vm.isErrorBanner) {
                 withAnimation(.snappy) { vm.banner = nil }
             }
+            .onTapGesture { vm.openBannerSession() }
             .padding(20)
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .id(banner)
+        }
+    }
+
+    @ViewBuilder
+    private var palette: some View {
+        if vm.showCommandPalette {
+            ZStack(alignment: .top) {
+                t.scrim.opacity(0.6)
+                    .ignoresSafeArea()
+                    .onTapGesture { vm.showCommandPalette = false }
+                CommandPalette(vm: vm)
+                    .padding(.top, 90)
+            }
+            .environment(\.clanTheme, vm.theme)
+            .transition(.opacity)
         }
     }
 }
@@ -110,15 +136,45 @@ struct MainContentView: View {
     @ObservedObject var vm: ClanmanViewModel
 
     var body: some View {
-        Group {
-            switch vm.selectedTab {
-            case .sessions: SessionWorkspaceView(vm: vm)
-            case .orchestration: OrchestrationView(vm: vm)
-            case .agents: AgentsView(vm: vm)
-            case .cliproxy: CliProxyView(vm: vm)
+        VStack(spacing: 0) {
+            if vm.hostUnreachable && vm.selectedTab != .account {
+                ReconnectBanner(vm: vm)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
+            Group {
+                if vm.currentHost == nil && vm.selectedTab != .account {
+                    NoHostView(vm: vm)
+                } else {
+                    switch vm.selectedTab {
+                    case .sessions: SessionWorkspaceView(vm: vm)
+                    case .orchestration: OrchestrationView(vm: vm)
+                    case .agents: AgentsView(vm: vm)
+                    case .cliproxy: CliProxyView(vm: vm)
+                    case .account: AccountView(vm: vm)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .animation(.snappy(duration: 0.2), value: vm.hostUnreachable)
         .background(vm.theme.canvas)
+    }
+}
+
+/// iOS before a host is chosen.
+struct NoHostView: View {
+    @ObservedObject var vm: ClanmanViewModel
+
+    var body: some View {
+        EmptyState(
+            icon: "network",
+            title: "Choose a host",
+            message: "Sign in or add a host to see the sessions running on your computers.",
+            actionTitle: "Account & Devices",
+            actionIcon: "person.crop.circle"
+        ) {
+            vm.selectedTab = .account
+        }
     }
 }
 
@@ -129,12 +185,14 @@ struct DaemonOfflineView: View {
     var body: some View {
         EmptyState(
             icon: "bolt.horizontal.circle",
-            title: "Daemon offline",
-            message: "Clanman can't reach clanmand on 127.0.0.1:7420. Run “just daemon” and this window reconnects automatically.",
+            title: vm.isLocalHost ? "Daemon offline" : "\(vm.currentHostName) is unreachable",
+            message: vm.isLocalHost
+                ? "Clanman can't reach clanmand on \(vm.connectedEndpoint ?? ClanmanAPI.localBaseURLString). Run “just daemon” and this window reconnects automatically."
+                : "None of \(vm.currentHostName)'s addresses answered. Check that its daemon is running and reachable over Tailscale, LAN or its tunnel.",
             actionTitle: "Retry now",
             actionIcon: "arrow.clockwise"
         ) {
-            Task { await vm.refreshAll() }
+            Task { await vm.reconnect() }
         }
     }
 }
@@ -183,7 +241,18 @@ public struct ClanmanCommands: Commands {
                 .disabled(vm?.daemonOnline != true)
         }
 
+        CommandGroup(after: .textEditing) {
+            Button("Find Session") {
+                vm?.selectedTab = .sessions
+                vm?.sidebarSearchRequest += 1
+            }
+            .keyboardShortcut("f", modifiers: .command)
+        }
+
         CommandGroup(after: .sidebar) {
+            Button("Command Palette…") { vm?.showCommandPalette.toggle() }
+                .keyboardShortcut("k", modifiers: .command)
+            Divider()
             Button("Toggle Chat / Terminal") { vm?.toggleDisplayMode() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(vm?.selectedSession == nil)
@@ -208,6 +277,10 @@ public struct ClanmanCommands: Commands {
         CommandMenu("Go") {
             Button("Next Session Needing Attention") { vm?.selectNextAttentionSession() }
                 .keyboardShortcut("j", modifiers: .command)
+            Button("Account & Devices") { vm?.selectedTab = .account }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+            Button("Switch Host…") { vm?.showHostSwitcher = true }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
             Divider()
             let ordered = vm?.sidebarOrderedSessions ?? []
             ForEach(0..<9, id: \.self) { i in

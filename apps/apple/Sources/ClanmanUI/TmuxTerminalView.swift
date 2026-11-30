@@ -21,75 +21,41 @@ let tmuxStyleOptions: [(String, String)] = [
     ("pane-active-border-style", "fg=blue"),
 ]
 
-/// Native macOS CoreText terminal attached directly to `tmux -L clanman`.
+/// Native macOS CoreText terminal attached directly to `tmux -L clanman` (local host only).
 public struct TmuxTerminalView: NSViewRepresentable {
     public let tmuxSession: String
-    public let theme: ClanmanTheme
+    let appearance: TerminalAppearance
 
+    @MainActor
     public init(tmuxSession: String, theme: ClanmanTheme) {
         self.tmuxSession = tmuxSession
-        self.theme = theme
+        self.appearance = .current(theme: theme)
     }
 
+    init(tmuxSession: String, appearance: TerminalAppearance) {
+        self.tmuxSession = tmuxSession
+        self.appearance = appearance
+    }
+
+    @MainActor
     public final class Coordinator {
-        var appliedTheme: ClanmanTheme?
-        var scrollMonitor: Any?
-        /// Leftover trackpad pixels not yet worth a full wheel report.
-        var scrollRemainder: CGFloat = 0
-
-        deinit {
-            if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
-        }
-
-        /// Scrolling must not depend on SwiftTerm noticing tmux's mouse-mode escape
-        /// sequences (that state is lost in some re-attach paths, which left the pane
-        /// unscrollable). Wheel/trackpad events over the terminal are turned straight
-        /// into SGR wheel reports for tmux (`mouse on`), which scrolls the pane in
-        /// copy-mode, 5 lines per report, and exits copy-mode at the bottom.
-        func installScrollMonitor(for term: LocalProcessTerminalView) {
-            scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self, weak term] event in
-                guard let self, let term, event.window === term.window, term.window != nil else { return event }
-                let point = term.convert(event.locationInWindow, from: nil)
-                guard term.bounds.contains(point) else { return event }
-                // Option keeps SwiftTerm's own handling (local scrollback / selection).
-                if event.modifierFlags.contains(.option) { return event }
-
-                let reports: Int
-                if event.hasPreciseScrollingDeltas {
-                    // ~5 lines of pixels per report, matching tmux's 5-line wheel step.
-                    let pixelsPerReport: CGFloat = 5 * 16
-                    self.scrollRemainder += event.scrollingDeltaY
-                    reports = Int(self.scrollRemainder / pixelsPerReport)
-                    self.scrollRemainder -= CGFloat(reports) * pixelsPerReport
-                } else {
-                    self.scrollRemainder = 0
-                    reports = event.scrollingDeltaY > 0 ? 1 : (event.scrollingDeltaY < 0 ? -1 : 0)
-                }
-                guard reports != 0 else { return nil }
-                // SGR mouse: button 64 = wheel up (into history), 65 = wheel down.
-                let seq = reports > 0 ? "\u{1b}[<64;1;1M" : "\u{1b}[<65;1;1M"
-                term.send(txt: String(repeating: seq, count: min(abs(reports), 10)))
-                return nil
-            }
-        }
+        var applied: TerminalAppearance?
+        let scroll = TerminalScrollRouter()
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
 
     public static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: Coordinator) {
-        if let monitor = coordinator.scrollMonitor {
-            NSEvent.removeMonitor(monitor)
-            coordinator.scrollMonitor = nil
-        }
+        coordinator.scroll.remove()
         // Detach this tmux client instead of leaving it running behind a dead view.
         nsView.terminate()
     }
 
     public func makeNSView(context: Context) -> LocalProcessTerminalView {
         let term = LocalProcessTerminalView(frame: .zero)
-        term.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        applyTheme(to: term, context: context)
-        context.coordinator.installScrollMonitor(for: term)
+        appearance.apply(to: term, previous: nil)
+        context.coordinator.applied = appearance
+        context.coordinator.scroll.install(for: term)
 
         let tmuxPath = [
             "/etc/profiles/per-user/\(NSUserName())/bin/tmux",
@@ -116,7 +82,9 @@ public struct TmuxTerminalView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {
-        applyTheme(to: nsView, context: context)
+        guard context.coordinator.applied != appearance else { return }
+        appearance.apply(to: nsView, previous: context.coordinator.applied)
+        context.coordinator.applied = appearance
     }
 
     /// GUI apps don't inherit a shell locale; without a UTF-8 `LANG`, tmux
@@ -137,28 +105,6 @@ public struct TmuxTerminalView: NSViewRepresentable {
             env["LANG"] = lang
         }
         return env.map { "\($0.key)=\($0.value)" }
-    }
-
-    /// Only re-applies when the theme actually changes (each assignment forces a full redraw).
-    private func applyTheme(to term: LocalProcessTerminalView, context: Context) {
-        guard context.coordinator.appliedTheme != theme else { return }
-        context.coordinator.appliedTheme = theme
-        let p = theme.palette
-        term.nativeBackgroundColor = NSColor(p.canvas)
-        term.nativeForegroundColor = NSColor(p.text)
-        term.caretColor = NSColor(p.accent)
-        term.selectedTextBackgroundColor = NSColor(p.accent.opacity(0.35))
-
-        // ANSI 0–15 mapped onto theme tokens so TUIs and the tmux status line match.
-        let normal: [SwiftUI.Color] = [p.surface, p.red, p.green, p.yellow, p.accent, p.purple, p.cyan, p.textMuted]
-        let bright: [SwiftUI.Color] = [p.textFaint, p.red, p.green, p.yellow, p.accent, p.purple, p.cyan, p.text]
-        term.installColors((normal + bright).map(Self.termColor))
-    }
-
-    private static func termColor(_ color: SwiftUI.Color) -> SwiftTerm.Color {
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? .white
-        func c(_ v: CGFloat) -> UInt16 { UInt16((max(0, min(1, v)) * 65535).rounded()) }
-        return SwiftTerm.Color(red: c(ns.redComponent), green: c(ns.greenComponent), blue: c(ns.blueComponent))
     }
 }
 #endif

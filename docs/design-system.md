@@ -11,7 +11,7 @@ very few borders, one accent colour, and no ALL-CAPS shouting.
   panel needs a reason (an input, a modal, a code block).
 - *Hairlines are faint.* Dividers use `border @ 50%`, card outlines `border @ 60%`.
 - *Accent is scarce.* Use it only for primary actions, the current selection checkmark,
-  focus and the working indicator. Toggles and selected rows use `elevated`, not
+  focus, unread dots and the working indicator. Toggles and selected rows use `elevated`, not
   `accentSoft`.
 - *Activity is quiet.* Tool calls, thinking and status are faint one-line captions that
   expand on demand; the assistant's prose is the loudest thing in the transcript.
@@ -115,19 +115,34 @@ Midnight is the default theme.
 - **Empty state**: centred icon in `textFaint` inside a borderless `surface` circle,
   title 15 semibold, description 13 `textMuted`, primary action button.
 - **Toast** (replaces full-width banners): bottom-right floating card, radius 10,
-  `surface` bg + left 3pt stripe (accent / red), icon, message, close button.
+  `surface` bg + left 3pt stripe (accent / red), icon, message, close button. A toast
+  that stands in for a notification selects its session when clicked.
+- **Reconnect banner** (the one full-width banner): 40pt strip at the top of the main
+  column while the bound remote host is unreachable — `yellowSoft` bg, `yellow @ 30%`
+  bottom hairline, wifi-alert icon, "Can't reach <host>." + faint "Retrying…", then
+  ghost "Use This Mac" and secondary "Reconnect".
+- **Command palette** (⌘K): centred card 580 wide, 90pt from the top, over a light scrim;
+  radius 14, `surface` bg, `borderStrong` outline, modal shadow. 50pt search row (15pt
+  text, `esc` key hint), section labels (Recent / Sessions / Actions), 32pt rows (icon ·
+  title · faint subtitle · mono shortcut hint right), `elevated` highlight, footer of key
+  hints. Sub-lists (theme, host) show a small `elevated` mode pill instead of the
+  magnifier; esc goes back. Ranking: fuzzy subsequence score + a bonus for recent items.
+- **Settings**: icon-over-title tab bar on `panel` (selected tab = `elevated`), content
+  column max 620 on `canvas`. Groups are a section label + a `panel` box (radius 10,
+  `border @ 60%`) of 42pt rows (title, optional 11pt faint subtitle, control right)
+  separated by 50% hairlines; optional 11pt faint footer under the box.
 
 ## 4. Layout
 
 ```
 ┌──────────────┬──────────────────────────────────────────┬────────────────┐
-│ ◆ Clanman  ● │  Toolbar: title · context        actions │ Inspector tabs │
+│ ◆ Clanman ●⌄ │  Toolbar: title · context        actions │ Inspector tabs │
 │              ├──────────────────────────────────────────┤                │
 │ ▣ Sessions 3 │                                          │  Changes       │
 │ ⎇ Orchestr.  │             main content                 │  Usage         │
 │ ◎ Agents     │       (chat column max-width 760)        │                │
 │ ⇄ CLIProxy ● │                                          │                │
-│ ◍ Remote     │                                          │                │
+│ ◍ Account &… │                                          │                │
 │              │                                          │                │
 │ Needs attn   │                                          │                │
 │  ● fix-auth  │                                          │                │
@@ -141,12 +156,25 @@ Midnight is the default theme.
 
 - **Sidebar (≈260)**, `panel` bg, no group boxes and no hard dividers (whitespace
   separates nav from sessions; only the footer has a 50% hairline): brand row (logo
-  tile + name + daemon status), primary nav, then the session list: a pinned "Needs
-  attention" group, then sessions grouped by project. Footer row: theme picker.
+  tile + name + **host chip**), a 28pt search field (`surface`, radius 7, accent outline
+  when focused, ⌘F hint), primary nav, then the session list: "Needs attention",
+  "Pinned", sessions grouped by project, and a collapsed "Archived" disclosure at the
+  bottom (rows at 70% opacity). While searching, one flat "Results" group replaces them.
+  Footer row: status dot + connected host (12 medium `textMuted`) over the identity
+  (Tailscale login or account email, 10.5 `textFaint`) — click opens Account & Devices —
+  plus a palette icon button for the theme picker. ↑/↓ move the selection from the
+  search field or the focused list.
+- **Host chip**: status dot + host name (11 medium `textMuted`) + up/down chevron; opens a
+  popover (280, `surface`) listing hosts (platform icon · name · 6pt online dot (`green` /
+  `textFaint` / `border` = unknown) · accent checkmark on the current one), then
+  "Account & Devices…" and "Add host manually…".
 - **Nav / session rows**: 28pt, radius 7. Selected = `elevated` pill (no accent bar, no
   accent tint); hover = `surface`. Nav counts are plain 11pt `textFaint` numbers.
-- **Session row**: one line — 6pt status dot · name (13 regular) · relative time
-  (`textFaint`). Harness / model / branch live in the tooltip. Attention rows add the
+- **Session row**: one line — 6pt status dot · name (13 regular; medium + 6pt accent dot
+  when there's activity since you last viewed it) · `+n −m` (mono 10, green/red @ 80%,
+  only when the tree is dirty) · relative time (`textFaint`). Right-click: Pin, Archive,
+  Rename (inline field, accent outline), Copy attach command, Reveal in Finder (local
+  host), End session…. Harness / model / branch live in the tooltip. Attention rows add the
   prompt snippet as a second line of 11pt `yellow @ 85%` text (no strip).
 - **Section labels** (project groups): 11pt medium `textFaint`, Title Case; the
   collapse chevron and `+` button appear on hover; the count shows only when collapsed.
@@ -159,6 +187,19 @@ Midnight is the default theme.
   then one 34pt row per provider (icon, name, a 4pt progress bar + % or the key stat,
   chevron) that expands into plain detail lines (sessions, tokens, cost, reset, note).
   Providers with no sessions, tokens or limit collapse under a "No activity" disclosure.
+- **Account & Devices**: page scaffold. "Your machines" leads: a green-shield line
+  "Connected as <login> via Tailscale" (or an explainer card with numbered steps and
+  "Open Tailscale"), then one card of 44pt device rows — 28pt platform tile · online dot ·
+  hostname · "this Mac" / "Connected" pills · faint "Tailscale" / "Sync" · platform + last
+  seen · an endpoints disclosure (numbered mono list with copy buttons) · Connect
+  (primary when online). Then manual hosts, then a collapsed "Advanced: self-hosted sync
+  server" disclosure holding the sign-in card; the device code shows at 30pt mono
+  semibold in a `panel` box with copy, a countdown and "Open browser".
+- **Patch comments**: patch lines get a 34pt line-number gutter (mono 9.5 `textFaint`,
+  accent when the line has a comment); hovering swaps the number for a 16pt accent "+"
+  that opens an inline field + "Add". Saved comments show under their line as an 11.5
+  `textMuted` note with an accent bubble icon, and as `elevated` chips (mono `path:line`
+  · text · ×) at the top of the composer until the next send.
 - **New Session**: a centred modal (width 560) over a scrim — not an inline panel.
   Sections: Workspace (path + Browse + recent chips), Agent (selectable pills with
   status), Profile (pills), Model (input + suggestion chips), Options (worktree switch),

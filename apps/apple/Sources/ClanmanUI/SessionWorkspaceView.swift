@@ -6,6 +6,11 @@ struct SessionWorkspaceView: View {
     @State private var confirmEnd = false
     @State private var showChatSettings = false
     @State private var showToolbarModelPicker = false
+    @AppStorage(SettingsKey.confirmEndSession) private var confirmEndSetting = true
+    @AppStorage(SettingsKey.terminalFontSize) private var termFontSize = SettingsDefault.terminalFontSize
+    @AppStorage(SettingsKey.terminalFontFamily) private var termFontFamily = ""
+    @AppStorage(SettingsKey.optionAsMeta) private var optionAsMeta = true
+    @AppStorage(SettingsKey.terminalScrollback) private var scrollback = SettingsDefault.terminalScrollback
 
     var body: some View {
         VStack(spacing: 0) {
@@ -62,7 +67,13 @@ struct SessionWorkspaceView: View {
                         .environment(\.clanTheme, vm.theme)
                 }
             }
-            IconButton("stop.circle", help: "End session…") { confirmEnd = true }
+            IconButton("stop.circle", help: "End session…") {
+                if confirmEndSetting {
+                    confirmEnd = true
+                } else {
+                    Task { await vm.endSelectedSession(removeWorktree: false) }
+                }
+            }
                 .confirmationDialog("End session “\(sess.name)”?", isPresented: $confirmEnd) {
                     Button("End Session", role: .destructive) {
                         Task { await vm.endSelectedSession(removeWorktree: false) }
@@ -106,21 +117,44 @@ struct SessionWorkspaceView: View {
                         .padding(.bottom, 4)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                #if os(macOS)
-                TmuxTerminalView(tmuxSession: sess.tmux_session, theme: vm.theme)
-                    .id(sess.tmux_session)
+                terminal(for: sess)
                     .padding(.leading, 12)
                     .padding(.top, 8)
-                #else
-                EmptyState(
-                    icon: "terminal",
-                    title: "Terminal on mobile",
-                    message: "The PTY WebSocket terminal connects via ClanmanClientCore. Use Chat mode here."
-                )
-                #endif
             }
             .background(t.canvas)
             .animation(.snappy(duration: 0.2), value: sess.pendingApproval != nil)
+        }
+    }
+}
+
+extension SessionWorkspaceView {
+    private var appearance: TerminalAppearance {
+        TerminalAppearance(theme: vm.theme, fontFamily: termFontFamily, fontSize: termFontSize,
+                           optionAsMeta: optionAsMeta, scrollback: scrollback)
+    }
+
+    /// Local tmux client for this Mac; the PTY WebSocket for remote hosts (and always on iOS).
+    @ViewBuilder
+    fileprivate func terminal(for sess: ClanmanSession) -> some View {
+        #if os(macOS)
+        if vm.isLocalHost {
+            TmuxTerminalView(tmuxSession: sess.tmux_session, appearance: appearance)
+                .id(sess.tmux_session)
+        } else {
+            remoteTerminal(for: sess)
+        }
+        #else
+        remoteTerminal(for: sess)
+        #endif
+    }
+
+    @ViewBuilder
+    private func remoteTerminal(for sess: ClanmanSession) -> some View {
+        if let url = vm.api.ptyURL(sessionID: sess.id) {
+            RemoteTerminalView(url: url, theme: vm.theme)
+                .id(url)
+        } else {
+            EmptyState(icon: "terminal", title: "No terminal", message: "This host has no usable endpoint.")
         }
     }
 }

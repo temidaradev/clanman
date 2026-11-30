@@ -19,7 +19,7 @@ struct ClanmanMacApp: App {
         .defaultSize(width: 1440, height: 900)
         .commands { ClanmanCommands() }
 
-        // ⌘, — chat / working-indicator preferences.
+        // ⌘, — tabbed preferences (shares the app's view model).
         Settings {
             ClanmanSettingsWindow()
         }
