@@ -1,9 +1,20 @@
 # Clanman Design System
 
 One visual language for every Clanman client (SwiftUI macOS/iOS, GPUI Linux, and the
-future Win32 / Compose apps). Calm, dense, pro-tool aesthetic in the spirit of Linear,
-Zed and T3 Code: layered dark surfaces, one accent colour, soft tinted states, icons
-on every action, and no ALL-CAPS shouting.
+future Win32 / Compose apps). Calm, flat and typographic in the spirit of Claude
+Desktop, T3 Code and Linear: content sits directly on the canvas, generous whitespace,
+very few borders, one accent colour, and no ALL-CAPS shouting.
+
+**Principles**
+
+- *Flat first.* Reach for whitespace and type weight before a box. A border or tinted
+  panel needs a reason (an input, a modal, a code block).
+- *Hairlines are faint.* Dividers use `border @ 50%`, card outlines `border @ 60%`.
+- *Accent is scarce.* Use it only for primary actions, the current selection checkmark,
+  focus and the working indicator. Toggles and selected rows use `elevated`, not
+  `accentSoft`.
+- *Activity is quiet.* Tool calls, thinking and status are faint one-line captions that
+  expand on demand; the assistant's prose is the loudest thing in the transcript.
 
 ## 1. Colour tokens
 
@@ -32,7 +43,7 @@ they adapt to all themes automatically.
 
 Derived tints (use these instead of new colours):
 
-- `accentSoft` = accent @ 14% (selected nav item, user chat bubble, info toast)
+- `accentSoft` = accent @ 14% (selected pill in forms only; sparingly)
 - `accentLine` = accent @ 35% (outline for accentSoft surfaces)
 - `{green,yellow,red,purple,cyan}Soft` = colour @ 14% (badges, status pills, banners)
 - Scrim behind modal = black @ 55%
@@ -64,14 +75,16 @@ Midnight is the default theme.
 
 - **Type scale:** 11 (labels/badges) · 12 (meta, buttons) · 13 (body, list rows) ·
   14 (chat body) · 15 (card titles) · 20 (page titles, semibold).
-- **Section labels:** 11pt semibold, `textFaint`, Title Case (no all-caps).
+- **Section labels:** 11pt medium/semibold, `textFaint`, Title Case, no tracking, no
+  all-caps.
 - **Monospace:** system mono (SF Mono / Menlo / JetBrains Mono) for paths, models,
   commands, diffs.
-- **Spacing:** 4-pt grid. Row padding 8×10, card padding 16, page gutter 24.
-- **Radii:** 6 controls & badges · 8 list rows · 12 cards · 16 chat composer & bubbles ·
-  full for status dots and pills.
-- **Elevation:** only modals, the composer and toasts get a shadow (soft, black 30–40%,
-  blur 24). Everything else is flat with hairline `border`.
+- **Spacing:** 4-pt grid. Row padding 6×10, card padding 20, page gutter 24, 20pt
+  between chat turns.
+- **Radii:** 6 controls & badges · 7 sidebar / list rows · 10 code blocks · 12 cards ·
+  16 approval card · 18 user bubbles · 20 composer · full for status dots and pills.
+- **Elevation:** only modals, popovers, the composer, the approval card and toasts get a
+  shadow (soft, black 20–35%, blur 14–24). Everything else is flat.
 
 ## 3. Components
 
@@ -80,21 +93,26 @@ Midnight is the default theme.
   - *secondary*: `elevated` bg, `border` outline, `text` fg, hover = `borderStrong` outline
   - *ghost*: transparent, `textMuted` fg, hover = `elevated` bg, `text` fg
   - *danger*: `redSoft` bg, `red` fg; solid `red` bg only for the final confirm
-- **Icon button**: 28×28 ghost button with a single icon. Used in toolbars.
+- **Icon button**: 28×28 ghost button with a single icon. Used in toolbars. Active
+  (toggled on) = `elevated` bg + `text` fg, not an accent tint.
 - **Badge / pill**: 11pt medium, radius 6 (or full for status), `{colour}Soft` bg +
-  `{colour}` fg. Never solid saturated backgrounds.
+  `{colour}` fg. Never solid saturated backgrounds. Use sparingly — prefer plain text.
 - **Status dot**: 7pt circle. green = running, yellow = needs attention, `textFaint` =
   exited, accent = starting. "Needs attention" dots get a soft 3pt halo (`yellowSoft`).
-- **Segmented control**: `panel` track with `border` outline, radius 8, padding 2;
-  selected segment = `elevated` thumb + `text` fg; others `textMuted`.
+- **Segmented control**: `panel` track with `border @ 60%` outline, radius 8, padding 2;
+  selected segment = `elevated` thumb (no outline) + `text` fg; others `textMuted`.
 - **Toggle**: a real switch (or a checkbox-style pill with a check icon), never a
   button labelled "X: ON".
 - **Text input**: height 32, radius 6, `panel` bg, `borderStrong` outline; focused =
   `accent` outline. Label above in 12pt `textMuted`.
-- **Card**: `surface` bg, `border` outline, radius 12, padding 16. Optional header row
-  = icon tile (28×28, radius 8, `{colour}Soft` bg) + title (15 semibold) + subtitle
-  (12 `textMuted`) + trailing actions.
-- **Empty state**: centred, 40pt icon in `textFaint` inside a 64pt `surface` circle,
+- **Card** (Agents / CLIProxy / Orchestration pages only): `surface` bg,
+  `border @ 60%` outline, radius 12, padding 20. No dividers or boxes nested inside;
+  lists inside cards are plain rows with an `elevated` hover. Optional header row = icon
+  tile (28×28, radius 8, neutral `elevated` bg, glyph in the token colour) + title
+  (15 semibold) + subtitle (12 `textMuted`) + trailing actions.
+- **Mono chip** (path / branch in the toolbar): borderless, faint icon + 11pt mono
+  `textMuted`.
+- **Empty state**: centred icon in `textFaint` inside a borderless `surface` circle,
   title 15 semibold, description 13 `textMuted`, primary action button.
 - **Toast** (replaces full-width banners): bottom-right floating card, radius 10,
   `surface` bg + left 3pt stripe (accent / red), icon, message, close button.
@@ -121,19 +139,26 @@ Midnight is the default theme.
 └──────────────┴──────────────────────────────────────────┴────────────────┘
 ```
 
-- **Sidebar (≈260)**, `panel` bg: brand row (logo tile + name + daemon status dot),
-  primary nav with icons + trailing status dot/count, then the session list: a pinned
-  "Needs attention" group, then sessions grouped by project with a `+` on each group
-  header. Footer row: theme picker.
-- **Session row**: status dot · name (13 medium) on line 1, `harness · branch` (11
-  `textFaint`) on line 2. Selected = `elevated` bg + 2pt accent bar on the left edge.
-  Attention rows show the prompt snippet in a `yellowSoft` strip.
-- **Toolbar (44)**, `canvas` bg with bottom `border`: view title (13 semibold) +
-  muted context (path, branch, as monospace chips), then right-aligned actions:
-  segmented Chat/Terminal, icon toggles, a primary action.
-- **Inspector (≈360)**, `panel` bg, segmented tabs at the top: *Changes* (file list with
-  status letter badge + `+n −m` in green/red, then a diff viewer with tinted add/remove
-  line backgrounds) and *Usage* (summary card + one card per provider with a progress bar).
+- **Sidebar (≈260)**, `panel` bg, no group boxes and no hard dividers (whitespace
+  separates nav from sessions; only the footer has a 50% hairline): brand row (logo
+  tile + name + daemon status), primary nav, then the session list: a pinned "Needs
+  attention" group, then sessions grouped by project. Footer row: theme picker.
+- **Nav / session rows**: 28pt, radius 7. Selected = `elevated` pill (no accent bar, no
+  accent tint); hover = `surface`. Nav counts are plain 11pt `textFaint` numbers.
+- **Session row**: one line — 6pt status dot · name (13 regular) · relative time
+  (`textFaint`). Harness / model / branch live in the tooltip. Attention rows add the
+  prompt snippet as a second line of 11pt `yellow @ 85%` text (no strip).
+- **Section labels** (project groups): 11pt medium `textFaint`, Title Case; the
+  collapse chevron and `+` button appear on hover; the count shows only when collapsed.
+- **Toolbar (44)**, `canvas` bg with a `border @ 50%` hairline: view title (13 medium),
+  then the model chip and borderless mono context chips (path, branch), then
+  right-aligned actions: segmented Chat/Terminal, icon buttons, a primary action.
+- **Inspector (≈360)**, `panel` bg, segmented tabs at the top, 50% hairlines only:
+  *Changes* (file list with status letter + `+n −m`, then a diff viewer with tinted
+  add/remove lines) and *Usage* as a compact list: a totals line (input · output · cost),
+  then one 34pt row per provider (icon, name, a 4pt progress bar + % or the key stat,
+  chevron) that expands into plain detail lines (sessions, tokens, cost, reset, note).
+  Providers with no sessions, tokens or limit collapse under a "No activity" disclosure.
 - **New Session**: a centred modal (width 560) over a scrim — not an inline panel.
   Sections: Workspace (path + Browse + recent chips), Agent (selectable pills with
   status), Profile (pills), Model (input + suggestion chips), Options (worktree switch),
@@ -141,19 +166,55 @@ Midnight is the default theme.
 
 ## 5. Chat
 
-- Column centred, max-width 760, 24 gutter, 16 vertical gap between turns.
-- **User**: right-aligned bubble, max 80% width, `accentSoft` bg + `accentLine` border,
-  radius 16.
-- **Assistant**: plain text on canvas with a small header row (logo + harness name, 12
-  semibold `textMuted`) above the first message in a run. Render inline Markdown where
-  the platform supports it.
-- **Thinking**: collapsible disclosure, `purpleSoft` bg, 2pt purple left rule, title
-  "Thinking" with a sparkles/brain icon; content 12 `textMuted`.
-- **Tool**: compact row, `surface` bg, `border`, radius 8: wrench/terminal icon + tool
-  name badge (`cyanSoft`) + monospace one-line summary in `textMuted`.
-- **Status**: centred 11pt `textFaint` caption; errors as a `redSoft` card with an alert
-  icon.
-- **Working indicator**: spinner / pulsing dot + "Claude is working…" in `textMuted`.
-- **Composer**: floating card at the bottom (radius 16, `surface` bg, `borderStrong`,
-  shadow), text field, footer row with harness/model chip on the left and a circular
-  accent send button (arrow-up icon) on the right. Enter sends.
+- Column centred, max-width 760, 36 gutter (room for the run glyph), 20pt between
+  turns, 4pt between consecutive tool / thinking lines.
+- **User**: right-aligned bubble, max 75% of the column, `elevated` bg (no accent tint,
+  no border), radius 18, 14pt text, 16×10 padding. A copy button fades in to its left
+  on hover.
+- **Assistant**: prose directly on the canvas, no header row. The first agent item after
+  a user message gets a small harness glyph (18pt `surface` circle, `textFaint` icon)
+  hanging in the left margin. Markdown: headings, lists, quotes, tables and code blocks
+  (`panel` bg, `border @ 60%`, radius 10, header row with language + copy).
+- **Tool**: a plain line, no box — icon (`textFaint`) · tool name (12.5 medium
+  `textMuted`) · one-line mono summary (12 `textFaint`). Long summaries expand in place;
+  the chevron only shows on hover / when expanded.
+- **Tool run** (2+ consecutive tools): one faint line (wrench icon) "Ran 3 tools · Edit, Bash ×2"
+  (12.5, count in `textMuted`, names in `textFaint`), chevron on hover. Expanded = the
+  tool lines indented 21pt, no background or rail.
+- **Thinking**: collapsed to an italic `textFaint` one-liner "Thought · first words…";
+  expanded shows the text (12.5 `textMuted`) with a 2pt `purple @ 70%` left rule. No
+  purple box.
+- **Status / settings**: centred 11pt `textFaint` caption (settings changes such as
+  "Switched model → sonnet" get a small swap icon). Errors: a quiet left-aligned line in
+  `red` with an alert icon, no card.
+- **Working indicator**: animated glyph + verb in the indicator colour, elapsed time
+  faint, and a `⎿ Tip:` line. When the agent's TUI reports its own status, mirror it
+  ("Synthesizing… (33m 42s · ↓ 109k tokens)" and its tip) unless the user turned
+  "Mirror the agent's own status" off.
+- **Composer**: floating card, `surface` bg, radius 20, **no border at rest**; focused =
+  1px `borderStrong` + a stronger soft shadow. Text area min 2 / max 10 lines, 14pt.
+  - Top (only when the tree is dirty): a slim inline row "± 61 files +20,697 −3,956 ·
+    Review" separated from the text by a 50% hairline; click opens Changes.
+  - Bottom row: [harness + model chip] [Thinking toggle] … [⏎ hint, only when there's
+    text] [30pt round send button — `accent` fill only when there's text, else
+    `elevated` with a `textFaint` arrow]. Enter sends, ⇧⏎ / ⌥⏎ newline.
+- **Approval card**: above the composer, `surface` bg, `yellow @ 30%` outline, radius
+  16, soft shadow; Approve (solid green) / Deny (red soft) with key hints.
+
+## 6. Model picker
+
+- **Chip**: harness icon + agent short name + `·` + model (mono, `textFaint` when it's
+  "Default") + a small ⇄ when routed through CLIProxyAPI + up/down chevron. Ghost
+  style; `elevated` when hovered or open. Lives in the composer (⌘⇧M) and, compact
+  (no agent name), in the session toolbar.
+- **Popover** (380 wide, `surface` bg): search field at the top (filters model ids and
+  group labels; ↑/↓ move, ⏎ selects, Esc closes), then one section per service from
+  `GET /api/v1/models`: header = availability dot (green / `textFaint`) + harness icon +
+  label (11.5 semibold `textMuted`) + note (`textFaint`). Unavailable groups stay visible
+  at 45–55% opacity and aren't selectable. Native groups start with a "Default" row.
+  Rows are 28pt, mono model ids, `elevated` highlight, `accent` checkmark on the current
+  selection (harness + profile + model). A "Custom model…" row turns the field into a
+  free-form id input. Footer: key hints + "Applies to the next turn".
+- Selecting a native model switches the agent (`harness`, `profile_id: native`); a
+  CLIProxy model keeps the current agent and sets `profile_id: cliproxy-default`. The
+  change is optimistic; failures (e.g. 409 mid-turn) roll back and show an error toast.

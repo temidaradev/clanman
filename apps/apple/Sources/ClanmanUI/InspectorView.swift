@@ -1,0 +1,502 @@
+import SwiftUI
+
+struct InspectorView: View {
+    @ObservedObject var vm: ClanmanViewModel
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                SegmentedControl(
+                    selection: $vm.inspectorSection,
+                    options: InspectorSection.allCases.map { .init($0, title: $0.rawValue, icon: $0.icon) },
+                    stretch: true
+                )
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .overlay(alignment: .bottom) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
+
+            Group {
+                switch vm.inspectorSection {
+                case .diffs: ChangesPanel(vm: vm)
+                case .usage: UsagePanel(vm: vm)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(t.panel)
+    }
+}
+
+// MARK: - Changes
+
+struct ChangesPanel: View {
+    @ObservedObject var vm: ClanmanViewModel
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        if vm.selectedSession == nil {
+            EmptyState(icon: "plusminus", title: "No session", message: "Select a session to review its working-tree changes.", compact: true)
+        } else if let diff = vm.activeDiff {
+            if !diff.is_git_repo {
+                EmptyState(icon: "folder.badge.questionmark", title: "Not a git repository", message: "This workspace isn't tracked by git, so there are no changes to show.", compact: true)
+            } else if diff.files.isEmpty {
+                EmptyState(icon: "checkmark.seal", title: "Working tree clean", message: "No uncommitted changes on \(diff.branch ?? "this branch").", compact: true)
+            } else {
+                content(diff)
+            }
+        } else {
+            VStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Loading changes…").font(ClanFont.meta).foregroundStyle(t.textFaint)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func content(_ diff: GitDiffSummary) -> some View {
+        let adds = diff.files.reduce(0) { $0 + $1.insertions }
+        let dels = diff.files.reduce(0) { $0 + $1.deletions }
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(t.textFaint)
+                Text(diff.branch ?? "detached")
+                    .font(ClanFont.mono(12))
+                    .foregroundStyle(t.text)
+                    .lineLimit(1)
+                Spacer()
+                Text("\(diff.files.count) file\(diff.files.count == 1 ? "" : "s")")
+                    .font(ClanFont.meta)
+                    .foregroundStyle(t.textMuted)
+                DiffCounts(insertions: adds, deletions: dels)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+
+            ScrollView {
+                LazyVStack(spacing: 1) {
+                    ForEach(diff.files) { file in
+                        DiffFileRow(file: file, isSelected: vm.selectedDiffFile == file.path) {
+                            Task { await vm.loadPatch(for: file.path) }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+            .frame(maxHeight: vm.selectedDiffFile == nil ? .infinity : 220)
+
+            if vm.selectedDiffFile != nil {
+                Rectangle().fill(t.border.opacity(0.5)).frame(height: 1)
+                PatchViewer(path: vm.selectedDiffFile ?? "", patch: vm.activeFilePatch?.path == vm.selectedDiffFile ? vm.activeFilePatch?.patch : nil) {
+                    withAnimation(.snappy) {
+                        vm.selectedDiffFile = nil
+                        vm.activeFilePatch = nil
+                    }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "cursorarrow.click")
+                    Text("Select a file to review its patch")
+                }
+                .font(ClanFont.meta)
+                .foregroundStyle(t.textFaint)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .overlay(alignment: .top) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: vm.selectedDiffFile)
+    }
+}
+
+struct DiffCounts: View {
+    let insertions: Int
+    let deletions: Int
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("+\(insertions.formatted())").foregroundStyle(t.green)
+            Text("−\(deletions.formatted())").foregroundStyle(t.red)
+        }
+        .font(ClanFont.mono(11, weight: .medium))
+    }
+}
+
+struct DiffFileRow: View {
+    let file: GitFileChange
+    let isSelected: Bool
+    let action: () -> Void
+    @Environment(\.clanTheme) private var t
+
+    private var letter: String {
+        if file.untracked == true || file.status == "??" { return "U" }
+        return String(file.status.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+    }
+
+    private var color: Color {
+        switch letter {
+        case "A", "U": return t.green
+        case "D": return t.red
+        case "R", "C": return t.cyan
+        case "M": return t.yellow
+        default: return t.textMuted
+        }
+    }
+
+    var body: some View {
+        let url = URL(fileURLWithPath: file.path)
+        let dir = url.deletingLastPathComponent().relativePath
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(letter)
+                    .font(ClanFont.mono(10, weight: .bold))
+                    .foregroundStyle(color)
+                    .frame(width: 18, height: 18)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(color.opacity(0.14)))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(url.lastPathComponent)
+                        .font(ClanFont.mono(12, weight: .medium))
+                        .foregroundStyle(t.text)
+                        .lineLimit(1)
+                    if dir != "." && !dir.isEmpty {
+                        Text(dir)
+                            .font(ClanFont.mono(10))
+                            .foregroundStyle(t.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                Spacer(minLength: 4)
+                DiffCounts(insertions: file.insertions, deletions: file.deletions)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .hoverHighlight(selected: isSelected, radius: 6)
+        }
+        .buttonStyle(.plain)
+        .help(file.path)
+    }
+}
+
+struct PatchViewer: View {
+    let path: String
+    let patch: String?
+    let onClose: () -> Void
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(t.textFaint)
+                Text(path)
+                    .font(ClanFont.mono(11, weight: .medium))
+                    .foregroundStyle(t.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer()
+                IconButton("xmark", help: "Close patch", action: onClose)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .frame(height: 34)
+            .overlay(alignment: .bottom) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
+
+            if let patch {
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(patch.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                            PatchLine(line: line)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .textSelection(.enabled)
+                }
+                .background(t.canvas)
+            } else {
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(t.canvas)
+            }
+        }
+    }
+}
+
+struct PatchLine: View {
+    let line: String
+    @Environment(\.clanTheme) private var t
+
+    var body: some View {
+        let (fg, bg, rule) = style
+        Text(line.isEmpty ? " " : line)
+            .font(ClanFont.mono(11))
+            .foregroundStyle(fg)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.leading, 12)
+            .padding(.trailing, 16)
+            .padding(.vertical, 1)
+            .frame(minWidth: 360, alignment: .leading)
+            .background(bg)
+            .overlay(alignment: .leading) {
+                Rectangle().fill(rule).frame(width: 2)
+            }
+    }
+
+    private var style: (Color, Color, Color) {
+        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
+            return (t.textFaint, .clear, .clear)
+        }
+        if line.hasPrefix("@@") { return (t.accent, t.accentSoft.opacity(0.6), .clear) }
+        if line.hasPrefix("+") { return (t.text, t.greenSoft, t.green) }
+        if line.hasPrefix("-") { return (t.text, t.redSoft, t.red) }
+        return (t.textMuted, .clear, .clear)
+    }
+}
+
+// MARK: - Usage
+
+/// Compact usage list: a totals line, one row per active provider (expandable), and
+/// providers with no activity collapsed under a disclosure.
+struct UsagePanel: View {
+    @ObservedObject var vm: ClanmanViewModel
+    @Environment(\.clanTheme) private var t
+    @State private var expanded: Set<String> = []
+    @State private var showInactive = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Group {
+                if let u = vm.usage {
+                    let active = u.providers.filter(Self.hasActivity)
+                    let inactive = u.providers.filter { !Self.hasActivity($0) }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            totals(u)
+                                .padding(.horizontal, 14)
+                                .padding(.top, 14)
+                                .padding(.bottom, 18)
+                            if !active.isEmpty {
+                                SectionLabel("Providers")
+                                    .padding(.horizontal, 14)
+                                    .padding(.bottom, 4)
+                                ForEach(active) { p in providerRow(p, dimmed: false) }
+                            }
+                            if !inactive.isEmpty {
+                                inactiveDisclosure(count: inactive.count)
+                                    .padding(.top, active.isEmpty ? 0 : 10)
+                                if showInactive {
+                                    ForEach(inactive) { p in providerRow(p, dimmed: true) }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 12)
+                        .animation(.snappy(duration: 0.2), value: expanded)
+                        .animation(.snappy(duration: 0.2), value: showInactive)
+                    }
+                } else if vm.usageLoading {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading usage…").font(ClanFont.meta).foregroundStyle(t.textFaint)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    EmptyState(
+                        icon: "gauge.with.dots.needle.33percent",
+                        title: "No usage yet",
+                        message: vm.daemonOnline ? "Usage appears once sessions start reporting tokens." : "Connect to the daemon to see usage and limits.",
+                        compact: true
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        // Fetch (served from the daemon's cache) whenever the tab becomes visible.
+        .task { await vm.refreshUsage() }
+    }
+
+    static func hasActivity(_ p: ProviderUsage) -> Bool {
+        p.sessions_count > 0 || p.turns_count > 0 || p.input_tokens > 0 || p.output_tokens > 0
+            || p.cost_usd > 0 || p.used_percent != nil
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            if let updated = vm.usage?.generatedDate ?? vm.usageFetchedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    Text("Updated \(agoText(updated, now: ctx.date))")
+                        .font(ClanFont.meta.monospacedDigit())
+                        .foregroundStyle(t.textFaint)
+                        .lineLimit(1)
+                }
+                .help(updated.formatted(date: .abbreviated, time: .standard))
+            } else {
+                Text(vm.usageLoading ? "Updating…" : "Not loaded yet")
+                    .font(ClanFont.meta)
+                    .foregroundStyle(t.textFaint)
+            }
+            Spacer()
+            RefreshButton(isLoading: vm.usageLoading, help: "Recompute usage now") {
+                Task { await vm.refreshUsage(force: true) }
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: 36)
+    }
+
+    /// Daemon now sends just the duration ("1d 12h"); strip a legacy "resets in" prefix if present.
+    private func resetDuration(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let prefix = "resets in"
+        if trimmed.lowercased().hasPrefix(prefix) {
+            return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return trimmed
+    }
+
+    private func totals(_ u: UsageOverview) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            stat("Input", formatTokens(u.total_input_tokens))
+            stat("Output", formatTokens(u.total_output_tokens))
+            stat("Cost", formatCost(u.total_cost_usd))
+        }
+    }
+
+    private func stat(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value).font(.system(size: 15, weight: .medium).monospacedDigit()).foregroundStyle(t.text)
+            Text(label).font(.system(size: 11)).foregroundStyle(t.textFaint)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func barColor(_ pct: Double?) -> Color {
+        guard let pct else { return t.textMuted }
+        return pct >= 85 ? t.red : (pct >= 60 ? t.yellow : t.green)
+    }
+
+    @ViewBuilder
+    private func providerRow(_ p: ProviderUsage, dimmed: Bool) -> some View {
+        let pct = p.used_percent.map { min(max($0, 0), 100) }
+        let isOpen = expanded.contains(p.id)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if isOpen { expanded.remove(p.id) } else { expanded.insert(p.id) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: HarnessStyle.icon(p.provider))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(t.textMuted)
+                        .frame(width: 16)
+                    Text(p.label)
+                        .font(ClanFont.body)
+                        .foregroundStyle(t.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if let pct {
+                        CapsuleProgress(value: pct / 100, color: barColor(pct), height: 4)
+                            .frame(width: 56)
+                        Text("\(Int(pct.rounded()))%")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(pct >= 60 ? barColor(pct) : t.textMuted)
+                            .frame(minWidth: 32, alignment: .trailing)
+                    } else if p.input_tokens + p.output_tokens > 0 {
+                        Text(formatTokens(p.input_tokens + p.output_tokens) + " tok")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(t.textMuted)
+                    } else if p.sessions_count > 0 {
+                        Text("\(p.sessions_count) session\(p.sessions_count == 1 ? "" : "s")")
+                            .font(.system(size: 12))
+                            .foregroundStyle(t.textMuted)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(t.textFaint)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .hoverHighlight(radius: 7)
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                providerDetails(p)
+                    .padding(.leading, 36)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 10)
+                    .transition(.opacity)
+            }
+        }
+        .opacity(dimmed ? 0.6 : 1)
+    }
+
+    private func providerDetails(_ p: ProviderUsage) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            detail("Sessions", "\(p.sessions_count) · \(p.turns_count) turn\(p.turns_count == 1 ? "" : "s")")
+            if p.input_tokens > 0 || p.output_tokens > 0 {
+                detail("Tokens", "↓ \(formatTokens(p.input_tokens))  ↑ \(formatTokens(p.output_tokens))")
+            }
+            if p.cost_usd > 0 { detail("Cost", formatCost(p.cost_usd)) }
+            if let resets = p.resets_in.map(resetDuration), !resets.isEmpty {
+                detail("Resets in", resets)
+            }
+            if !p.limit_note.isEmpty {
+                Text(p.limit_note)
+                    .font(.system(size: 11))
+                    .foregroundStyle(t.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    private func detail(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label).font(.system(size: 11.5)).foregroundStyle(t.textFaint)
+                .frame(width: 66, alignment: .leading)
+            Text(value).font(ClanFont.mono(11.5)).foregroundStyle(t.textMuted)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func inactiveDisclosure(count: Int) -> some View {
+        Button { showInactive.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .rotationEffect(.degrees(showInactive ? 90 : 0))
+                Text("No activity")
+                    .font(.system(size: 11, weight: .medium))
+                Text("\(count)")
+                    .font(.system(size: 11).monospacedDigit())
+                Spacer()
+            }
+            .foregroundStyle(t.textFaint)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Providers with no sessions, tokens or limits yet")
+    }
+}
+
+func formatTokens(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+    if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
+    return "\(n)"
+}
+
+func formatCost(_ usd: Double) -> String {
+    usd >= 100 ? String(format: "$%.0f", usd) : String(format: "$%.2f", usd)
+}

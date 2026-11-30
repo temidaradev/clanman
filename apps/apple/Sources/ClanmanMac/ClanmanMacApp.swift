@@ -11,10 +11,18 @@ struct ClanmanMacApp: App {
     var body: some Scene {
         WindowGroup("Clanman") {
             ClanmanRootView()
-                .frame(minWidth: 1120, minHeight: 720)
+                .frame(minWidth: 1080, minHeight: 680)
         }
-        .windowStyle(.titleBar)
+        // Custom sidebar reaches the top edge; traffic lights float over it.
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1440, height: 900)
+        .commands { ClanmanCommands() }
+
+        // ⌘, — chat / working-indicator preferences.
+        Settings {
+            ClanmanSettingsWindow()
+        }
     }
 }
 
@@ -22,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
     }
 }
 #endif
