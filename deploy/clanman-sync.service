@@ -1,7 +1,7 @@
 # systemd unit for running clanman-sync on an always-on Linux box (home server).
 #
 #   sudo install -m 755 clanman-sync /usr/local/bin/
-#   sudo install -m 600 .env /etc/clanman-sync.env       # CLERK_* keys etc.
+#   sudo install -m 600 .env /etc/clanman-sync.env       # optional settings (see .env.example)
 #   sudo cp clanman-sync.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now clanman-sync
 #   journalctl -u clanman-sync -f
@@ -12,7 +12,8 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/clanman-sync
-EnvironmentFile=/etc/clanman-sync.env
+# Optional settings file (the leading '-' means it may be absent).
+EnvironmentFile=-/etc/clanman-sync.env
 Environment=CLANMAN_SYNC_DATA_DIR=/var/lib/clanman-sync
 StateDirectory=clanman-sync
 DynamicUser=yes

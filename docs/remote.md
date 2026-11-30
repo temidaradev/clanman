@@ -71,7 +71,7 @@ cargo run --release -p clanman-sync          # listens on 0.0.0.0:7430
 
 In the app, open **Account & Devices** (SwiftUI) or **Remote & Sync** (GPUI),
 enter the sync server URL, then **Sign in**. A browser tab opens. Enter your
-email and password; the first sign-in creates the account.
+a username and password; the first sign-in creates the account.
 
 Each `clanmand` then registers itself every 2 minutes with its reachable
 addresses, in this order: Cloudflare tunnel, Tailscale DNS name, Tailscale IP,
@@ -96,43 +96,13 @@ terminal streams its tmux session over WebSocket.
    or build it on the server. clanman-sync needs no GUI libraries:
    `cargo build --release -p clanman-sync`. The release binaries are built on
    Ubuntu 24.04, so older distros may need the source build.
-2. Put your `.env` (Clerk keys) on the server as `/etc/clanman-sync.env`
+2. Optional: put settings (see `.env.example`) in `/etc/clanman-sync.env`
    (`chmod 600`).
 3. Install the unit from [`deploy/clanman-sync.service`](../deploy/clanman-sync.service);
    its header has the exact commands. Data goes to `/var/lib/clanman-sync`.
 4. With Tailscale on the server, every machine reaches it at
    `http://<server-name>:7430`. Enter that in the app under
    **Account & Devices → Advanced: self-hosted sync server**, then **Sign in**.
-
-## Sign in with Google / GitHub (Clerk OAuth)
-
-The sync server can use [Clerk](https://clerk.com) for sign-in, replacing the
-email + password form. Approving a device then shows Clerk's sign-in widget with
-whichever providers you enable. The server verifies Clerk's session token
-against your instance's public keys (JWKS) and issues its own long-lived device
-token, so daemons and apps never talk to Clerk.
-
-1. In the Clerk dashboard, create an application and enable providers
-   (**User & Authentication → Social connections**: Google, GitHub, …).
-2. Copy the keys from **API Keys** and start the sync server with them:
-
-   ```bash
-   CLERK_PUBLISHABLE_KEY=pk_live_... \
-   CLERK_SECRET_KEY=sk_live_... \
-   cargo run --release -p clanman-sync
-   ```
-
-   - `CLERK_PUBLISHABLE_KEY` (required) turns Clerk on. The Frontend API host
-     and JWKS URL are derived from it; override with `CLERK_FRONTEND_API` if
-     you use a custom domain.
-   - `CLERK_SECRET_KEY` (optional, recommended) lets the server read your email
-     and name for the account; without it, accounts are named by Clerk user ID.
-     Keep it in the environment or a secrets manager, never in the repo.
-3. **Production instances** (`pk_live_…`) only work on the domain you
-   configure in Clerk, so host the sync server on that domain, e.g.
-   `https://sync.example.com`. **Development instances** (`pk_test_…`) also work
-   on `localhost` and other development origins.
-4. Lock sign-ups after your account exists: `CLANMAN_SYNC_ALLOW_SIGNUP=false`.
 
 ## How access is checked
 
