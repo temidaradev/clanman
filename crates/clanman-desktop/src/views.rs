@@ -691,6 +691,12 @@ impl ClanmanApp {
             .as_ref()
             .map(|c| c.is_working)
             .unwrap_or(false);
+        let active_session = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+        let harness_label = active_session
+            .map(|s| s.harness.display_name().to_string())
+            .unwrap_or_else(|| "Agent".into());
 
         div()
             .flex_1()
@@ -699,156 +705,201 @@ impl ClanmanApp {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(0x0b0d12))
-            // Scrollable T3 Code-style conversation timeline
+            // Centered T3 Code-style scrollable conversation column
             .child(
                 div()
                     .id("chat-timeline-scroll")
                     .flex_1()
                     .w_full()
                     .px_6()
-                    .py_4()
+                    .py_5()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .items_center()
                     .overflow_y_scroll()
-                    .when(turns.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .p_4()
-                                .rounded_md()
-                                .bg(rgb(0x141722))
-                                .border_1()
-                                .border_color(rgb(0x232736))
-                                .text_xs()
-                                .text_color(rgb(0x9ca3af))
-                                .child("Session is live inside tmux. Send a message below or switch to 'Terminal (tmux)' anytime for the raw TUI."),
-                        )
-                    })
-                    .children(turns.into_iter().map(|turn| match turn.role {
-                        ChatRole::User => div()
+                    .child(
+                        div()
                             .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .max_w(px(640.0))
-                                    .px_3p5()
-                                    .py_2p5()
-                                    .rounded_lg()
-                                    .bg(rgb(0x1e3a8a))
-                                    .border_1()
-                                    .border_color(rgb(0x3b82f6))
-                                    .text_xs()
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child(turn.content),
-                            )
-                            .into_any_element(),
-                        ChatRole::Tool => div()
-                            .max_w(px(760.0))
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(rgb(0x111520))
-                            .border_1()
-                            .border_color(rgb(0x23293a))
+                            .max_w(px(820.0))
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
+                            .gap_3()
+                            .when(turns.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .mt_8()
+                                        .p_5()
+                                        .rounded_lg()
+                                        .bg(rgb(0x121520))
+                                        .border_1()
+                                        .border_color(rgb(0x202434))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf4f4f5))
+                                                .child(format!("{harness_label} — Ready")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x9ca3af))
+                                                .child("Send a prompt below for structured streaming chat, or switch to 'Terminal (tmux)' anytime for the live interactive TUI."),
+                                        ),
+                                )
+                            })
+                            .children(turns.into_iter().map(|turn| match turn.role {
+                                ChatRole::User => div()
+                                    .w_full()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .justify_end()
+                                    .pt_1()
                                     .child(
                                         div()
-                                            .px_1p5()
+                                            .max_w(px(620.0))
+                                            .px_4()
+                                            .py_2p5()
+                                            .rounded_xl()
+                                            .bg(rgb(0x1d3b72))
+                                            .border_1()
+                                            .border_color(rgb(0x2e5aac))
+                                            .text_sm()
+                                            .text_color(rgb(0xf8fafc))
+                                            .child(turn.content),
+                                    )
+                                    .into_any_element(),
+                                ChatRole::Tool => div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x10131c))
+                                    .border_1()
+                                    .border_color(rgb(0x1f2433))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .px_2()
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(rgb(0x1e293b))
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0x60a5fa))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x93c5fd))
                                             .child(turn.title.unwrap_or_else(|| "Tool".into())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
-                                    .child(turn.content),
-                            )
-                            .into_any_element(),
-                        ChatRole::Status => div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(0x161925))
-                            .text_xs()
-                            .text_color(rgb(0x9ca3af))
-                            .child(turn.content)
-                            .into_any_element(),
-                        ChatRole::Assistant => div()
-                            .max_w(px(780.0))
-                            .p_3p5()
-                            .rounded_lg()
-                            .bg(rgb(0x141722))
-                            .border_1()
-                            .border_color(rgb(0x232736))
-                            .text_xs()
-                            .text_color(rgb(0xe4e4e7))
-                            .child(turn.content)
-                            .into_any_element(),
-                    }))
-                    .when(is_working, |el| {
-                        el.child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .bg(rgb(0x172554))
-                                .text_xs()
-                                .text_color(rgb(0x93c5fd))
-                                .child("Agent is working in tmux…"),
-                        )
-                    }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(rgb(0xa1a1aa))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(turn.content),
+                                    )
+                                    .into_any_element(),
+                                ChatRole::Status => {
+                                    let is_err = turn.title.as_deref() == Some("Error");
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(if is_err { rgb(0x3b1116) } else { rgb(0x121520) })
+                                        .border_1()
+                                        .border_color(if is_err {
+                                            rgb(0x991b1b)
+                                        } else {
+                                            rgb(0x1e2230)
+                                        })
+                                        .text_xs()
+                                        .text_color(if is_err {
+                                            rgb(0xfca5a5)
+                                        } else {
+                                            rgb(0x71717a)
+                                        })
+                                        .child(turn.content)
+                                        .into_any_element()
+                                }
+                                ChatRole::Assistant => div()
+                                    .w_full()
+                                    .px_1()
+                                    .py_1()
+                                    .text_sm()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child(turn.content)
+                                    .into_any_element(),
+                            }))
+                            .when(is_working, |el| {
+                                el.child(
+                                    div()
+                                        .mt_1()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(rgb(0x121b30))
+                                        .border_1()
+                                        .border_color(rgb(0x1e3a8a))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().size(px(7.0)).rounded_full().bg(rgb(0x60a5fa)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .child(format!("{harness_label} is streaming…")),
+                                        ),
+                                )
+                            }),
+                    ),
             )
-            // Bottom T3 Code-style Chat Composer
+            // Centered floating-style Chat Composer
             .child(
                 div()
                     .w_full()
-                    .p_3()
-                    .bg(rgb(0x11131a))
+                    .px_6()
+                    .py_3()
+                    .bg(rgb(0x0d1017))
                     .border_t_1()
-                    .border_color(rgb(0x232736))
+                    .border_color(rgb(0x1f2433))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        if ev.keystroke.key == "enter" {
-                            this.send_chat_prompt(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(div().flex_1().child(self.input_chat_prompt.clone()))
-                    .child(self.small_btn(
-                        "chat-send-btn",
-                        "Send",
-                        rgb(0x2563eb),
-                        rgb(0xffffff),
-                        cx.listener(|this, _, _, cx| {
-                            this.send_chat_prompt(cx);
-                        }),
-                    ))
-                    .child(self.small_btn(
-                        "chat-stop-btn",
-                        "Interrupt",
-                        rgb(0x27272a),
-                        rgb(0xfca5a5),
-                        cx.listener(|this, _, _, cx| {
-                            // Send Escape to interrupt active generation
-                            this.send_quick_keys("\x1b", false, cx);
-                        }),
-                    )),
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(820.0))
+                            .p_2()
+                            .rounded_lg()
+                            .bg(rgb(0x141722))
+                            .border_1()
+                            .border_color(rgb(0x272c3f))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key == "enter" {
+                                    this.send_chat_prompt(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(div().flex_1().child(self.input_chat_prompt.clone()))
+                            .child(self.small_btn(
+                                "chat-send-btn",
+                                "Send",
+                                rgb(0x2563eb),
+                                rgb(0xffffff),
+                                cx.listener(|this, _, _, cx| {
+                                    this.send_chat_prompt(cx);
+                                }),
+                            )),
+                    ),
             )
     }
 
