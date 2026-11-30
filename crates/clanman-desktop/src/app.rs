@@ -142,6 +142,11 @@ pub struct ClanmanApp {
     /// Subagents of the selected session, and the one opened in the main column.
     pub subagents: Vec<clanman_protocol::SubagentInfo>,
     pub pending_attachments: Vec<PendingAttachment>,
+    /// Chat transcript: scroll position, expanded tool/thinking rows, and the
+    /// turn count seen last render (to auto-follow new turns at the bottom).
+    pub chat_scroll: ScrollHandle,
+    pub chat_expanded: std::collections::HashSet<usize>,
+    pub chat_seen_turns: std::cell::Cell<usize>,
     pub next_attachment_id: u64,
     pub viewing_subagent: Option<String>,
     pub subagent_chat: Option<SessionChatSnapshot>,
@@ -192,6 +197,7 @@ impl ClanmanApp {
 
         let theme = load_saved_theme();
         cx.set_global(ActivePalette(theme.palette()));
+        crate::theme::apply_component_theme(&theme.palette(), cx);
 
         let mut recent_projects = load_recent_projects();
         if !recent_projects.contains(&cwd) {
@@ -308,6 +314,9 @@ impl ClanmanApp {
             show_archived: false,
             subagents: Vec::new(),
             pending_attachments: Vec::new(),
+            chat_scroll: ScrollHandle::new(),
+            chat_expanded: Default::default(),
+            chat_seen_turns: std::cell::Cell::new(0),
             next_attachment_id: 1,
             viewing_subagent: None,
             subagent_chat: None,
@@ -405,6 +414,7 @@ impl ClanmanApp {
         save_theme(kind);
         let palette = kind.palette();
         cx.set_global(ActivePalette(palette));
+        crate::theme::apply_component_theme(&palette, cx);
         if let Some(term) = &self.active_terminal {
             term.update(cx, |t, cx| t.set_palette(palette, cx));
         }
@@ -653,6 +663,8 @@ impl ClanmanApp {
 
         if changed {
             self.pending_attachments.clear();
+            self.chat_expanded.clear();
+            self.chat_seen_turns.set(0);
             self.subagents.clear();
             self.viewing_subagent = None;
             self.subagent_chat = None;

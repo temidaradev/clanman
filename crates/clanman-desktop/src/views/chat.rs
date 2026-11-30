@@ -44,25 +44,21 @@ impl ClanmanApp {
             .or_else(|| session.and_then(|s| s.profile_id.clone()))
             .unwrap_or_else(|| "native".into());
 
-        // Assistant header only on the first assistant message of a run.
-        let mut prev_role: Option<ChatRole> = None;
-        let mut rendered: Vec<AnyElement> = Vec::with_capacity(turns.len());
-        for (idx, turn) in turns.into_iter().enumerate() {
-            let starts_run = matches!(turn.role, ChatRole::Assistant)
-                && !matches!(
-                    prev_role,
-                    Some(ChatRole::Assistant | ChatRole::Thinking | ChatRole::Tool)
-                );
-            prev_role = Some(turn.role);
-            rendered.push(chat_turn(
-                idx,
-                turn,
-                starts_run,
-                &harness_label,
-                harness_ico,
-                &t,
-            ));
+        // Open at the newest message; afterwards follow new turns only while the
+        // reader is already at (or near) the bottom.
+        let count = turns.len();
+        let seen = self.chat_seen_turns.get();
+        if count != seen {
+            let max_y = f32::from(self.chat_scroll.max_offset().y);
+            let y = -f32::from(self.chat_scroll.offset().y);
+            let near_bottom = max_y - y < 160.0;
+            if seen == 0 || count < seen || near_bottom {
+                self.chat_scroll.scroll_to_bottom();
+            }
+            self.chat_seen_turns.set(count);
         }
+
+        let rendered = self.render_transcript(turns, harness_ico, cx);
         let empty = rendered.is_empty();
 
         div()
@@ -127,6 +123,7 @@ impl ClanmanApp {
             .child(
                 div()
                     .id("chat-timeline-scroll")
+                    .track_scroll(&self.chat_scroll)
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -292,13 +289,11 @@ fn chat_turn(
             .justify_end()
             .child(
                 div()
-                    .max_w(relative(0.8))
+                    .max_w(relative(0.75))
                     .px_4()
                     .py_2p5()
-                    .rounded(px(16.0))
-                    .bg(t.accent_soft())
-                    .border_1()
-                    .border_color(t.accent_line())
+                    .rounded(px(18.0))
+                    .bg(t.elevated())
                     .text_sm()
                     .text_color(t.text())
                     .flex()
@@ -652,9 +647,327 @@ impl ClanmanApp {
     }
 }
 
+/// One row of the transcript: a turn, or a run of consecutive tool calls.
+enum TranscriptItem {
+    Turn(usize, ChatTurn),
+    Tools(usize, Vec<ChatTurn>),
+}
+
+fn group_items(turns: Vec<ChatTurn>) -> Vec<TranscriptItem> {
+    let mut items: Vec<TranscriptItem> = Vec::new();
+    for (idx, turn) in turns.into_iter().enumerate() {
+        if turn.role == ChatRole::Tool {
+            match items.last_mut() {
+                Some(TranscriptItem::Tools(_, run)) => {
+                    run.push(turn);
+                    continue;
+                }
+                Some(TranscriptItem::Turn(prev_idx, prev)) if prev.role == ChatRole::Tool => {
+                    let start = *prev_idx;
+                    let first = prev.clone();
+                    items.pop();
+                    items.push(TranscriptItem::Tools(start, vec![first, turn]));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        items.push(TranscriptItem::Turn(idx, turn));
+    }
+    items
+}
+
+/// "Bash ×3, Read, Edit ×2" (in order of first use).
+fn tool_summary(run: &[ChatTurn]) -> String {
+    let mut order: Vec<(String, usize)> = Vec::new();
+    for t in run {
+        let name = t.title.clone().unwrap_or_else(|| "Tool".into());
+        match order.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, c)) => *c += 1,
+            None => order.push((name, 1)),
+        }
+    }
+    order
+        .into_iter()
+        .map(|(n, c)| if c > 1 { format!("{n} ×{c}") } else { n })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl ClanmanApp {
+    /// Calm, flat transcript: plain assistant Markdown, faint one-line tool runs
+    /// and thoughts that expand on click, soft user bubbles.
+    fn render_transcript(
+        &self,
+        turns: Vec<ChatTurn>,
+        harness_ico: IconName,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = self.theme.palette();
+        let mut prev_role: Option<ChatRole> = None;
+        let mut out = Vec::new();
+        for item in group_items(turns) {
+            match item {
+                TranscriptItem::Tools(start, run) => {
+                    prev_role = Some(ChatRole::Tool);
+                    let open = self.chat_expanded.contains(&start);
+                    let summary = format!("Ran {} tools · {}", run.len(), tool_summary(&run));
+                    out.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(self.faint_toggle_row(
+                                start,
+                                IconName::Wrench,
+                                summary,
+                                open,
+                                cx,
+                            ))
+                            .when(open, |el| {
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(run.into_iter().map(|turn| tool_line(turn, &t))),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+                TranscriptItem::Turn(idx, turn) => {
+                    let role = turn.role;
+                    match role {
+                        ChatRole::Assistant => {
+                            let starts_run = !matches!(
+                                prev_role,
+                                Some(ChatRole::Assistant | ChatRole::Thinking | ChatRole::Tool)
+                            );
+                            out.push(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .pt(px(3.0))
+                                            .flex_none()
+                                            .when(starts_run, |el| {
+                                                el.child(ui::icon(harness_ico, 13.0, t.accent()))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(t.text())
+                                            .child(
+                                                gpui_kit::component::text::TextView::markdown(
+                                                    SharedString::from(format!("md-{idx}")),
+                                                    turn.content,
+                                                )
+                                                .selectable(true),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        ChatRole::Thinking => {
+                            let open = self.chat_expanded.contains(&idx);
+                            let first: String = turn
+                                .content
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("")
+                                .chars()
+                                .take(90)
+                                .collect();
+                            out.push(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(self.faint_toggle_row(
+                                        idx,
+                                        IconName::Brain,
+                                        format!("Thought · {first}"),
+                                        open,
+                                        cx,
+                                    ))
+                                    .when(open, |el| {
+                                        el.child(
+                                            div()
+                                                .ml(px(24.0))
+                                                .pl_3()
+                                                .border_l_2()
+                                                .border_color(t.purple())
+                                                .text_xs()
+                                                .line_height(px(18.0))
+                                                .text_color(t.text_muted())
+                                                .child(turn.content),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            );
+                        }
+                        ChatRole::Tool => {
+                            let open = self.chat_expanded.contains(&idx);
+                            let title = turn.title.clone().unwrap_or_else(|| "Tool".into());
+                            let summary = format!(
+                                "{title} · {}",
+                                turn.content.lines().next().unwrap_or_default()
+                            );
+                            out.push(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(self.faint_toggle_row(
+                                        idx,
+                                        IconName::Wrench,
+                                        summary,
+                                        open,
+                                        cx,
+                                    ))
+                                    .when(open, |el| {
+                                        el.child(
+                                            div()
+                                                .pl(px(24.0))
+                                                .font_family(ui::MONO)
+                                                .text_xs()
+                                                .text_color(t.text_muted())
+                                                .child(turn.content),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            );
+                        }
+                        _ => out.push(chat_turn(idx, turn, false, "", harness_ico, &t)),
+                    }
+                    prev_role = Some(role);
+                }
+            }
+        }
+        out
+    }
+
+    /// A faint, single-line, clickable row (tool runs, thoughts).
+    fn faint_toggle_row(
+        &self,
+        key: usize,
+        icon: IconName,
+        label: String,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.palette();
+        div()
+            .id(SharedString::from(format!("toggle-{key}")))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(t.text_faint())
+            .hover(move |s| s.text_color(t.text_muted()))
+            .child(div().w(px(16.0)).flex().justify_center().child(ui::icon(
+                icon,
+                12.0,
+                t.text_faint(),
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(ui::icon(
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                12.0,
+                t.text_faint(),
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.chat_expanded.remove(&key) {
+                    this.chat_expanded.insert(key);
+                }
+                cx.notify();
+            }))
+    }
+}
+
+/// An expanded tool call: name + monospace summary, no box.
+fn tool_line(turn: ChatTurn, t: &ThemePalette) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .flex_none()
+                .text_color(t.cyan())
+                .child(turn.title.unwrap_or_else(|| "Tool".into())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(ui::MONO)
+                .text_color(t.text_faint())
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(turn.content.lines().next().unwrap_or_default().to_string()),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_attachments;
+    use super::{TranscriptItem, group_items, split_attachments, tool_summary};
+    use clanman_protocol::{ChatRole, ChatTurn};
+
+    fn turn(role: ChatRole, title: &str) -> ChatTurn {
+        ChatTurn {
+            role,
+            title: Some(title.into()),
+            content: "x".into(),
+        }
+    }
+
+    #[test]
+    fn groups_consecutive_tool_calls() {
+        let items = group_items(vec![
+            turn(ChatRole::User, "u"),
+            turn(ChatRole::Tool, "Bash"),
+            turn(ChatRole::Tool, "Read"),
+            turn(ChatRole::Tool, "Bash"),
+            turn(ChatRole::Assistant, "a"),
+            turn(ChatRole::Tool, "Edit"),
+        ]);
+        assert_eq!(items.len(), 4);
+        match &items[1] {
+            TranscriptItem::Tools(start, run) => {
+                assert_eq!(*start, 1);
+                assert_eq!(tool_summary(run), "Bash ×2, Read");
+            }
+            _ => panic!("expected a tool run"),
+        }
+        // A single tool call stays a plain turn.
+        assert!(matches!(items[3], TranscriptItem::Turn(5, _)));
+    }
 
     #[test]
     fn splits_attachment_suffix() {

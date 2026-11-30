@@ -313,3 +313,24 @@ pub fn save_theme(kind: ThemeKind) {
     }
     let _ = std::fs::write(path, kind.id());
 }
+
+/// Point gpui-component's theme (used by its Markdown view) at our palette.
+pub fn apply_component_theme(palette: &ThemePalette, cx: &mut gpui_kit::App) {
+    use gpui_kit::Hsla;
+    use gpui_kit::component::{Theme, ThemeMode};
+    Theme::change(ThemeMode::Dark, None, cx);
+    let c = &mut Theme::global_mut(cx).colors;
+    c.foreground = Hsla::from(palette.text());
+    c.background = Hsla::from(palette.canvas());
+    c.muted = Hsla::from(palette.surface());
+    c.muted_foreground = Hsla::from(palette.text_muted());
+    c.border = Hsla::from(palette.border());
+    c.secondary = Hsla::from(palette.elevated());
+    c.accent = Hsla::from(palette.elevated());
+    c.accent_foreground = Hsla::from(palette.text());
+    c.primary = Hsla::from(palette.accent());
+    c.primary_foreground = Hsla::from(palette.on_accent());
+    c.link = Hsla::from(palette.accent());
+    c.ring = Hsla::from(palette.accent());
+    c.selection = Hsla::from(palette.accent().alpha(0.3));
+}
