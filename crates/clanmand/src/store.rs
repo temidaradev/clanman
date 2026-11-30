@@ -118,6 +118,16 @@ impl Store {
                 session_id TEXT PRIMARY KEY,
                 provider_session_id TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -350,6 +360,56 @@ impl Store {
             params![session_id.to_string(), provider_id],
         )?;
         Ok(())
+    }
+
+    // ---- Usage Tracking ----
+
+    pub fn record_usage(
+        &self,
+        provider: &str,
+        session_id: Uuid,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_events (provider, session_id, input_tokens, output_tokens, cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                provider,
+                session_id.to_string(),
+                input_tokens as i64,
+                output_tokens as i64,
+                cost_usd,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn usage_totals_by_provider(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (u64, u64, u64, f64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0.0)
+             FROM usage_events GROUP BY provider",
+        )?;
+        let mut map = std::collections::HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            let p: String = r.get(0)?;
+            let turns: i64 = r.get(1)?;
+            let inp: i64 = r.get(2)?;
+            let out: i64 = r.get(3)?;
+            let cost: f64 = r.get(4)?;
+            Ok((p, (turns.max(0) as u64, inp.max(0) as u64, out.max(0) as u64, cost)))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
     }
 
     // ---- Profiles ----

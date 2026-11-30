@@ -9,6 +9,7 @@ mod server;
 mod state;
 mod store;
 mod tmux;
+mod usage;
 
 use anyhow::Result;
 use clanman_protocol::DEFAULT_DAEMON_PORT;

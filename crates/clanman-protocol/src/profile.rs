@@ -84,3 +84,23 @@ pub struct CliProxyAutoConfigResponse {
     pub updated_profile_id: String,
     pub message: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub provider: String,
+    pub label: String,
+    pub sessions_count: u64,
+    pub turns_count: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub limit_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageOverview {
+    pub providers: Vec<ProviderUsage>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+}

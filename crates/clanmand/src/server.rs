@@ -28,6 +28,7 @@ use crate::state::DaemonState;
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/usage", get(usage_overview))
         .route("/api/v1/harnesses", get(list_harnesses))
         .route("/api/v1/harnesses/{kind}/login", post(harness_login))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
@@ -80,6 +81,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
 
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "service": "clanmand" }))
+}
+
+async fn usage_overview(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(crate::usage::collect_usage_overview(&st).await)
 }
 
 async fn list_harnesses(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {

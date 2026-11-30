@@ -75,6 +75,7 @@ pub struct RenameSessionRequest {
 #[serde(rename_all = "snake_case")]
 pub enum ChatRole {
     User,
+    Thinking,
     Assistant,
     Tool,
     Status,

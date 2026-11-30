@@ -4,7 +4,7 @@ use clanman_protocol::{
     CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, GitFilePatch,
     HarnessInfo, OAuthPollResponse, OAuthStartResponse, Orchestration, OrchestrationDetail,
     OrchestrationNode, PairingPayload, ProviderProfile, RemoteStatus, SendAgentMessageRequest,
-    SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest,
+    SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest, UsageOverview,
 };
 use reqwest::{header, Client, Response};
 use serde::de::DeserializeOwned;
@@ -85,6 +85,15 @@ impl ClanmanClient {
             .send()
             .await?;
         Ok(resp.status().is_success())
+    }
+
+    pub async fn usage_overview(&self) -> Result<UsageOverview> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/usage", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn list_harnesses(&self) -> Result<Vec<HarnessInfo>> {

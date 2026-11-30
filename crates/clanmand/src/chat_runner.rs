@@ -231,6 +231,19 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                 for block in blocks {
                     let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match btype {
+                        "thinking" => {
+                            if let Some(txt) = block.get("thinking").and_then(|v| v.as_str()) {
+                                let t = txt.trim();
+                                if !t.is_empty() {
+                                    let _ = state.store.append_chat_turn(
+                                        session_id,
+                                        ChatRole::Thinking,
+                                        Some("Thinking"),
+                                        t,
+                                    );
+                                }
+                            }
+                        }
                         "text" => {
                             if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
                                 let t = txt.trim();
@@ -280,17 +293,39 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                 );
             } else {
                 let dur_ms = val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let cost = val
+                let cost_usd = val
                     .get("total_cost_usd")
                     .and_then(|v| v.as_f64())
-                    .map(|c| format!(" · ${c:.4}"))
-                    .unwrap_or_default();
+                    .unwrap_or(0.0);
+                let usage = val.get("usage");
+                let in_tok = usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let out_tok = usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let _ = state
+                    .store
+                    .record_usage("claude", session_id, in_tok, out_tok, cost_usd);
+
+                let cost = if cost_usd > 0.0 {
+                    format!(" · ${cost_usd:.4}")
+                } else {
+                    String::new()
+                };
+                let toks = if in_tok + out_tok > 0 {
+                    format!(" · {} in / {} out tok", in_tok, out_tok)
+                } else {
+                    String::new()
+                };
                 let secs = (dur_ms as f64) / 1000.0;
                 let _ = state.store.append_chat_turn(
                     session_id,
                     ChatRole::Status,
                     None,
-                    &format!("Completed in {secs:.1}s{cost}"),
+                    &format!("Completed in {secs:.1}s{toks}{cost}"),
                 );
             }
         }
@@ -393,6 +428,19 @@ fn handle_codex_event(state: &DaemonState, session_id: Uuid, val: &Value) {
             if let Some(item) = val.get("item") {
                 let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match itype {
+                    "reasoning" => {
+                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                            let t = txt.trim();
+                            if !t.is_empty() {
+                                let _ = state.store.append_chat_turn(
+                                    session_id,
+                                    ChatRole::Thinking,
+                                    Some("Reasoning"),
+                                    t,
+                                );
+                            }
+                        }
+                    }
                     "agent_message" => {
                         if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                             let t = txt.trim();
@@ -432,12 +480,26 @@ fn handle_codex_event(state: &DaemonState, session_id: Uuid, val: &Value) {
             }
         }
         "turn.completed" => {
-            let _ = state.store.append_chat_turn(
-                session_id,
-                ChatRole::Status,
-                None,
-                "Turn completed",
-            );
+            let usage = val.get("usage");
+            let in_tok = usage
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let out_tok = usage
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let _ = state
+                .store
+                .record_usage("codex", session_id, in_tok, out_tok, 0.0);
+            let note = if in_tok + out_tok > 0 {
+                format!("Turn completed · {in_tok} in / {out_tok} out tok")
+            } else {
+                "Turn completed".into()
+            };
+            let _ = state
+                .store
+                .append_chat_turn(session_id, ChatRole::Status, None, &note);
         }
         _ => {}
     }
@@ -540,6 +602,18 @@ pub fn load_claude_jsonl_history(
                 {
                     for block in arr {
                         match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "thinking" => {
+                                if let Some(s) = block.get("thinking").and_then(|v| v.as_str()) {
+                                    let trimmed = s.trim();
+                                    if !trimmed.is_empty() {
+                                        turns.push(clanman_protocol::ChatTurn {
+                                            role: ChatRole::Thinking,
+                                            title: Some("Thinking".into()),
+                                            content: trimmed.to_string(),
+                                        });
+                                    }
+                                }
+                            }
                             "text" => {
                                 if let Some(s) = block.get("text").and_then(|v| v.as_str()) {
                                     let trimmed = s.trim();
