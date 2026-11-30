@@ -1,14 +1,13 @@
 use anyhow::{anyhow, Result};
+use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
-    AgentRole, CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, HarnessInfo,
-    HarnessKind, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
-    RemoteStatus, SendAgentMessageRequest, Session, SpawnAgentRequest, DEFAULT_DAEMON_PORT,
+    AgentRole, CliProxyConnectRequest, CreateOrchestrationRequest, CreateSessionRequest,
+    HarnessKind, SendAgentMessageRequest, Session, SpawnAgentRequest, DEFAULT_DAEMON_PORT,
     TMUX_SOCKET_NAME,
 };
 use clap::{Parser, Subcommand};
 use qrcode::render::unicode;
 use qrcode::QrCode;
-use reqwest::Client;
 use std::process::Command;
 use uuid::Uuid;
 
@@ -77,10 +76,27 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ProxyCommands {
+    /// Show CLIProxyAPI status, models, and connected OAuth accounts
     Status,
+    /// Auto-discover or generate config, start CLIProxyAPI, and sync profile
+    Autoconfig,
+    /// Connect to a local or remote CLIProxyAPI endpoint
+    Connect {
+        #[arg(long, default_value = "http://127.0.0.1:8317")]
+        url: String,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        management_key: Option<String>,
+    },
     Start,
     Stop,
-    Login { provider: String },
+    /// Launch interactive OAuth login (claude | codex | gemini | antigravity | install)
+    Login {
+        provider: String,
+        #[arg(long)]
+        attach: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -146,18 +162,11 @@ async fn main() -> Result<()> {
     let base = cli
         .api_url
         .unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_DAEMON_PORT}"));
-    let base = base.trim_end_matches('/').to_string();
-    let http = Client::new();
+    let client = ClanmanClient::new(base);
 
     match cli.command {
         Commands::Ls => {
-            let sessions: Vec<Session> = http
-                .get(format!("{base}/api/v1/sessions"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let sessions = client.list_sessions().await?;
             if sessions.is_empty() {
                 println!("No sessions. Create one with `clanman new --harness claude`.");
                 return Ok(());
@@ -181,14 +190,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Harnesses => {
-            let harnesses: Vec<HarnessInfo> = http
-                .get(format!("{base}/api/v1/harnesses"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            for h in harnesses {
+            for h in client.list_harnesses().await? {
                 let mark = if h.available { "OK" } else { "MISSING" };
                 println!(
                     "[{mark:<7}] {:<18} ({}) -> {}",
@@ -199,14 +201,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Profiles => {
-            let profiles: Vec<ProviderProfile> = http
-                .get(format!("{base}/api/v1/profiles"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            for p in profiles {
+            for p in client.list_profiles().await? {
                 println!(
                     "- {} ({}): {}",
                     p.id,
@@ -226,23 +221,17 @@ async fn main() -> Result<()> {
             prompt,
             attach,
         } => {
-            let req = CreateSessionRequest {
-                name,
-                workspace_path: cwd,
-                harness: harness.parse::<HarnessKind>().unwrap(),
-                profile_id: profile,
-                model_override: model,
-                use_worktree: worktree,
-                worktree_branch: branch,
-                initial_prompt: prompt,
-            };
-            let session: Session = http
-                .post(format!("{base}/api/v1/sessions"))
-                .json(&req)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
+            let session = client
+                .create_session(&CreateSessionRequest {
+                    name,
+                    workspace_path: cwd,
+                    harness: harness.parse::<HarnessKind>().unwrap(),
+                    profile_id: profile,
+                    model_override: model,
+                    use_worktree: worktree,
+                    worktree_branch: branch,
+                    initial_prompt: prompt,
+                })
                 .await?;
             println!(
                 "Created session {} ({}) -> tmux -L {} attach -t {}",
@@ -253,84 +242,88 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Attach { id_or_name } => {
-            let session = resolve_session(&http, &base, &id_or_name).await?;
+            let session = resolve_session(&client, &id_or_name).await?;
             exec_tmux_attach(&session.tmux_session)?;
         }
         Commands::Kill {
             id_or_name,
             remove_worktree,
         } => {
-            let session = resolve_session(&http, &base, &id_or_name).await?;
-            http.delete(format!(
-                "{base}/api/v1/sessions/{}?remove_worktree={remove_worktree}",
-                session.id
-            ))
-            .send()
-            .await?
-            .error_for_status()?;
+            let session = resolve_session(&client, &id_or_name).await?;
+            client.kill_session(session.id, remove_worktree).await?;
             println!("Killed session {} ({})", session.id, session.name);
         }
         Commands::Proxy { action } => match action {
             ProxyCommands::Status => {
-                let st: CliProxyStatus = http
-                    .get(format!("{base}/api/v1/cliproxy/status"))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let st = client.cliproxy_status().await?;
                 println!("CLIProxyAPI @ {}", st.base_url);
-                println!("  Installed : {} ({})", st.installed, st.binary_path.as_deref().unwrap_or("-"));
-                println!("  Running   : {} (managed={})", st.running, st.managed_by_daemon);
-                println!("  Models    : {}", if st.available_models.is_empty() { "-".into() } else { st.available_models.join(", ") });
+                println!(
+                    "  Installed : {} ({})",
+                    st.installed,
+                    st.binary_path.as_deref().unwrap_or("-")
+                );
+                println!(
+                    "  Running   : {} (managed={})",
+                    st.running, st.managed_by_daemon
+                );
+                println!(
+                    "  Models    : {}",
+                    if st.available_models.is_empty() {
+                        "-".into()
+                    } else {
+                        st.available_models.join(", ")
+                    }
+                );
                 println!("  Accounts  : {}", st.accounts.len());
                 for a in st.accounts {
                     println!("    - [{}] {} ({})", a.provider, a.label, a.status);
                 }
             }
+            ProxyCommands::Autoconfig => {
+                let res = client.cliproxy_autoconfig().await?;
+                println!("{}", res.message);
+                if let Some(p) = res.detected_config_path {
+                    println!("  Config : {p}");
+                }
+                println!("  Profile: {}", res.updated_profile_id);
+            }
+            ProxyCommands::Connect {
+                url,
+                api_key,
+                management_key,
+            } => {
+                let res = client
+                    .cliproxy_connect(&CliProxyConnectRequest {
+                        base_url: url,
+                        api_key,
+                        management_key,
+                        start_if_stopped: false,
+                    })
+                    .await?;
+                println!("{}", res.message);
+            }
             ProxyCommands::Start => {
-                http.post(format!("{base}/api/v1/cliproxy/start"))
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                client.cliproxy_start().await?;
                 println!("Started CLIProxyAPI.");
             }
             ProxyCommands::Stop => {
-                http.post(format!("{base}/api/v1/cliproxy/stop"))
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                client.cliproxy_stop().await?;
                 println!("Stopped managed CLIProxyAPI.");
             }
-            ProxyCommands::Login { provider } => {
-                let resp: serde_json::Value = http
-                    .post(format!("{base}/api/v1/cliproxy/login-cmd"))
-                    .json(&serde_json::json!({ "provider": provider }))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                if let Some(cmd) = resp.get("command").and_then(|v| v.as_str()) {
-                    println!("Run this command to complete OAuth login:\n  {cmd}");
+            ProxyCommands::Login { provider, attach } => {
+                let session = client.cliproxy_login_session(&provider).await?;
+                println!(
+                    "Launched interactive CLIProxy session '{}' -> tmux -L {} attach -t {}",
+                    session.name, TMUX_SOCKET_NAME, session.tmux_session
+                );
+                if attach {
+                    exec_tmux_attach(&session.tmux_session)?;
                 }
             }
         },
         Commands::Pair => {
-            let remote: RemoteStatus = http
-                .get(format!("{base}/api/v1/remote/status"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let pair: PairingPayload = http
-                .post(format!("{base}/api/v1/remote/pair"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let remote = client.remote_status().await?;
+            let pair = client.create_pairing().await?;
             println!("Host: {} ({})", remote.hostname, remote.host_id);
             println!(
                 "Tailscale : running={} ip={} dns={}",
@@ -355,15 +348,11 @@ async fn main() -> Result<()> {
         }
         Commands::Orch { action } => match action {
             OrchCommands::Ls => {
-                let list: Vec<Orchestration> = http
-                    .get(format!("{base}/api/v1/orchestrations"))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                for o in list {
-                    println!("{} | {} | {:?} | god={}", o.id, o.name, o.status, o.god_session_id);
+                for o in client.list_orchestrations().await? {
+                    println!(
+                        "{} | {} | {:?} | god={}",
+                        o.id, o.name, o.status, o.god_session_id
+                    );
                 }
             }
             OrchCommands::Start {
@@ -374,21 +363,15 @@ async fn main() -> Result<()> {
                 profile,
                 model,
             } => {
-                let req = CreateOrchestrationRequest {
-                    name,
-                    goal,
-                    workspace_path: cwd,
-                    god_harness: harness.parse::<HarnessKind>().unwrap(),
-                    god_profile_id: profile,
-                    god_model_override: model,
-                };
-                let detail: OrchestrationDetail = http
-                    .post(format!("{base}/api/v1/orchestrations"))
-                    .json(&req)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
+                let detail = client
+                    .create_orchestration(&CreateOrchestrationRequest {
+                        name,
+                        goal,
+                        workspace_path: cwd,
+                        god_harness: harness.parse::<HarnessKind>().unwrap(),
+                        god_profile_id: profile,
+                        god_model_override: model,
+                    })
                     .await?;
                 println!(
                     "Started orchestration {} (God session: {})",
@@ -411,34 +394,31 @@ async fn main() -> Result<()> {
                     "subagent" => AgentRole::Subagent,
                     _ => AgentRole::Agent,
                 };
-                let req = SpawnAgentRequest {
-                    parent_session_id: parent,
-                    role: role_enum,
-                    title,
-                    task_prompt: task,
-                    harness: harness.parse::<HarnessKind>().unwrap(),
-                    profile_id: profile,
-                    model_override: model,
-                    use_worktree: worktree,
-                };
-                let resp: serde_json::Value = http
-                    .post(format!("{base}/api/v1/orchestrations/{orch}/spawn"))
-                    .json(&req)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
+                let (node, session) = client
+                    .spawn_orchestration_agent(
+                        orch,
+                        &SpawnAgentRequest {
+                            parent_session_id: parent,
+                            role: role_enum,
+                            title,
+                            task_prompt: task,
+                            harness: harness.parse::<HarnessKind>().unwrap(),
+                            profile_id: profile,
+                            model_override: model,
+                            use_worktree: worktree,
+                        },
+                    )
                     .await?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                println!(
+                    "Spawned [{}] {} (session={}, tmux={})",
+                    node.role.as_str().to_uppercase(),
+                    node.title,
+                    session.id,
+                    session.tmux_session
+                );
             }
             OrchCommands::Tree { orch } => {
-                let detail: OrchestrationDetail = http
-                    .get(format!("{base}/api/v1/orchestrations/{orch}"))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let detail = client.get_orchestration(orch).await?;
                 println!(
                     "Orchestration: {} ({}) — {:?}",
                     detail.orchestration.name, detail.orchestration.id, detail.orchestration.status
@@ -473,17 +453,17 @@ async fn main() -> Result<()> {
                 from,
                 message,
             } => {
-                let req = SendAgentMessageRequest {
-                    from_session_id: from,
-                    to_session_id: to,
-                    content: message,
-                    inject_to_tmux: true,
-                };
-                http.post(format!("{base}/api/v1/orchestrations/{orch}/messages"))
-                    .json(&req)
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                client
+                    .send_agent_message(
+                        orch,
+                        &SendAgentMessageRequest {
+                            from_session_id: from,
+                            to_session_id: to,
+                            content: message,
+                            inject_to_tmux: true,
+                        },
+                    )
+                    .await?;
                 println!("Message sent to {to}");
             }
         },
@@ -492,14 +472,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn resolve_session(http: &Client, base: &str, needle: &str) -> Result<Session> {
-    let sessions: Vec<Session> = http
-        .get(format!("{base}/api/v1/sessions"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+async fn resolve_session(client: &ClanmanClient, needle: &str) -> Result<Session> {
+    let sessions = client.list_sessions().await?;
     sessions
         .into_iter()
         .find(|s| {

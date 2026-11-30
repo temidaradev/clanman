@@ -10,6 +10,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 anyhow.workspace = true
 clanman-protocol.workspace = true
+dirs.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
