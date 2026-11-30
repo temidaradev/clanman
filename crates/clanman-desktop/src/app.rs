@@ -65,6 +65,21 @@ pub struct ActiveHost {
     pub token: Option<String>,
 }
 
+/// A file waiting to go out with the next chat message.
+pub struct PendingAttachment {
+    pub id: u64,
+    pub name: String,
+    pub is_image: bool,
+    pub status: AttachmentStatus,
+}
+
+pub enum AttachmentStatus {
+    Uploading,
+    /// Path on the session's machine, to reference in the message.
+    Ready(String),
+    Failed(String),
+}
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -126,6 +141,8 @@ pub struct ClanmanApp {
     pub show_archived: bool,
     /// Subagents of the selected session, and the one opened in the main column.
     pub subagents: Vec<clanman_protocol::SubagentInfo>,
+    pub pending_attachments: Vec<PendingAttachment>,
+    pub next_attachment_id: u64,
     pub viewing_subagent: Option<String>,
     pub subagent_chat: Option<SessionChatSnapshot>,
     pub input_sidebar_search: Entity<TextInput>,
@@ -290,6 +307,8 @@ impl ClanmanApp {
             show_host_menu: false,
             show_archived: false,
             subagents: Vec::new(),
+            pending_attachments: Vec::new(),
+            next_attachment_id: 1,
             viewing_subagent: None,
             subagent_chat: None,
             input_sidebar_search,
@@ -633,6 +652,7 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            self.pending_attachments.clear();
             self.subagents.clear();
             self.viewing_subagent = None;
             self.subagent_chat = None;
@@ -975,9 +995,30 @@ impl ClanmanApp {
             return;
         };
         let prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
+        if self
+            .pending_attachments
+            .iter()
+            .any(|a| matches!(a.status, AttachmentStatus::Uploading))
+        {
+            self.set_banner(
+                "Still uploading attachments. Send again in a moment.",
+                false,
+            );
+            cx.notify();
             return;
         }
+        let attachments: Vec<String> = self
+            .pending_attachments
+            .iter()
+            .filter_map(|a| match &a.status {
+                AttachmentStatus::Ready(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        if prompt.is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.pending_attachments.clear();
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
         // Show the working indicator immediately rather than on the next poll.
@@ -987,7 +1028,11 @@ impl ClanmanApp {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { client.send_prompt(session_id, &prompt).await })
+                .spawn(async move {
+                    client
+                        .send_prompt_with(session_id, &prompt, &attachments)
+                        .await
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match res {
@@ -999,6 +1044,121 @@ impl ClanmanApp {
             });
         })
         .detach();
+    }
+
+    /// Upload a file for the selected session; it's sent with the next message.
+    pub fn add_attachment(
+        &mut self,
+        name: String,
+        mime: Option<String>,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.selected_session_id else {
+            return;
+        };
+        if bytes.len() > 25 * 1024 * 1024 {
+            self.set_banner(format!("{name} is larger than 25 MB."), true);
+            cx.notify();
+            return;
+        }
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let is_image = mime.as_deref().is_some_and(|m| m.starts_with("image/"));
+        self.pending_attachments.push(PendingAttachment {
+            id,
+            name: name.clone(),
+            is_image,
+            status: AttachmentStatus::Uploading,
+        });
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    client
+                        .upload_attachment(session_id, &name, mime.as_deref(), bytes)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(a) = app.pending_attachments.iter_mut().find(|a| a.id == id) {
+                    a.status = match res {
+                        Ok(Ok(info)) => {
+                            a.is_image = info.is_image;
+                            AttachmentStatus::Ready(info.path)
+                        }
+                        Ok(Err(e)) => AttachmentStatus::Failed(e.to_string()),
+                        Err(e) => AttachmentStatus::Failed(e.to_string()),
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_attachment_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if path.is_dir() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let mime = mime_for(&name);
+                    self.add_attachment(name, mime, bytes, cx);
+                }
+                Err(e) => self.set_banner(format!("Couldn't read {name}: {e}"), true),
+            }
+        }
+    }
+
+    pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| app.add_attachment_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// ⌘V in the composer with an image or files on the clipboard.
+    pub fn paste_attachments(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut handled = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(img) => {
+                    let ext = format!("{:?}", img.format).to_ascii_lowercase();
+                    let name = format!(
+                        "pasted-{}.{ext}",
+                        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                    );
+                    let mime = mime_for(&name);
+                    self.add_attachment(name, mime, img.bytes.clone(), cx);
+                    handled = true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.add_attachment_paths(paths.paths().to_vec(), cx);
+                    handled = true;
+                }
+                _ => {}
+            }
+        }
+        handled
     }
 
     pub fn fetch_diff_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
@@ -1810,6 +1970,30 @@ fn try_create_terminal(
 
     let attached = TmuxTerminal::open_pty(tmux_session, cols, rows)?;
     Ok(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)))
+}
+
+/// Best-effort MIME type from a file name (the daemon re-checks).
+fn mime_for(name: &str) -> Option<String> {
+    let ext = std::path::Path::new(name)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    Some(
+        match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "svg" => "image/svg+xml",
+            "bmp" => "image/bmp",
+            "tif" | "tiff" => "image/tiff",
+            "pdf" => "application/pdf",
+            "json" => "application/json",
+            "txt" | "log" | "md" => "text/plain",
+            _ => return None,
+        }
+        .to_string(),
+    )
 }
 
 fn recent_projects_path() -> PathBuf {

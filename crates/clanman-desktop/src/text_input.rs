@@ -64,8 +64,9 @@ impl TextInput {
                 self.value
                     .push_str(text.trim_end_matches(&['\r', '\n'][..]));
                 cx.notify();
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
+            // No text (e.g. a copied image or file): let the parent handle it.
             return;
         }
         if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("backspace") {

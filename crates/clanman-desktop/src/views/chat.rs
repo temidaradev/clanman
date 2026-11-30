@@ -187,11 +187,25 @@ impl ClanmanApp {
                             .flex()
                             .flex_col()
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                                let ks = &ev.keystroke;
+                                if ks.key == "enter" && !ks.modifiers.shift {
                                     this.send_chat_prompt(cx);
+                                    cx.stop_propagation();
+                                } else if ks.modifiers.secondary(cx)
+                                    && ks.key.eq_ignore_ascii_case("v")
+                                    && this.paste_attachments(cx)
+                                {
+                                    // A copied image or file became an attachment.
                                     cx.stop_propagation();
                                 }
                             }))
+                            // Drop files from Finder / the file manager onto the composer.
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.add_attachment_paths(paths.paths().to_vec(), cx);
+                            }))
+                            .when(!self.pending_attachments.is_empty(), |el| {
+                                el.child(self.render_attachment_chips(cx))
+                            })
                             .child(
                                 // Borderless field area: the TextInput draws its own chrome, so we
                                 // pad around it to read as part of the card.
@@ -204,6 +218,13 @@ impl ClanmanApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(
+                                        ui::icon_button("chat-attach", IconName::Paperclip, false, &t)
+                                            .size(px(24.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_attachments(cx);
+                                            })),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -280,7 +301,51 @@ fn chat_turn(
                     .border_color(t.accent_line())
                     .text_sm()
                     .text_color(t.text())
-                    .child(turn.content),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .map(|el| {
+                        // The daemon appends "\n\nAttached:\n<paths>" for attachments.
+                        let (text, files) = split_attachments(&turn.content);
+                        el.when(!text.is_empty(), |el| el.child(text)).when(
+                            !files.is_empty(),
+                            |el| {
+                                el.child(div().flex().flex_wrap().gap_1p5().children(
+                                    files.into_iter().map(|path| {
+                                        let name = std::path::Path::new(&path)
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or(path.clone());
+                                        // Strip the "YYYYMMDD-HHMMSS-xxxxxx-" storage prefix.
+                                        let shown =
+                                            name.splitn(4, '-').nth(3).unwrap_or(&name).to_string();
+                                        div()
+                                            .h(px(24.0))
+                                            .px_2()
+                                            .rounded(px(6.0))
+                                            .bg(t.surface())
+                                            .border_1()
+                                            .border_color(t.border())
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(t.text_muted())
+                                            .child(ui::icon(
+                                                if is_image_name(&shown) {
+                                                    IconName::Image
+                                                } else {
+                                                    IconName::File
+                                                },
+                                                12.0,
+                                                t.text_muted(),
+                                            ))
+                                            .child(shown)
+                                    }),
+                                ))
+                            },
+                        )
+                    }),
             )
             .into_any_element(),
 
@@ -487,5 +552,122 @@ impl ClanmanApp {
                         .child(format!("Tip: {tip}")),
                 )
             })
+    }
+}
+
+/// Split a user message into its text and the attachment paths the daemon appended.
+fn split_attachments(content: &str) -> (String, Vec<String>) {
+    let (text, list) = if let Some((t, l)) = content.split_once("\n\nAttached:\n") {
+        (t.to_string(), l)
+    } else if let Some(l) = content.strip_prefix("Attached:\n") {
+        (String::new(), l)
+    } else {
+        return (content.to_string(), Vec::new());
+    };
+    let files = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("/.clanman/attachments/"))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        (content.to_string(), Vec::new())
+    } else {
+        (text, files)
+    }
+}
+
+fn is_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".bmp"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+}
+
+impl ClanmanApp {
+    /// Pending attachments above the composer input: name, state, remove.
+    fn render_attachment_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        div().px_3().pt_2p5().flex().flex_wrap().gap_1p5().children(
+            self.pending_attachments.iter().map(|a| {
+                let id = a.id;
+                let (status_icon, color, tooltip) = match &a.status {
+                    crate::app::AttachmentStatus::Uploading => {
+                        (IconName::LoaderCircle, t.text_faint(), None)
+                    }
+                    crate::app::AttachmentStatus::Ready(_) => (
+                        if a.is_image {
+                            IconName::Image
+                        } else {
+                            IconName::File
+                        },
+                        t.text_muted(),
+                        None,
+                    ),
+                    crate::app::AttachmentStatus::Failed(e) => {
+                        (IconName::CircleAlert, t.red(), Some(e.clone()))
+                    }
+                };
+                div()
+                    .h(px(26.0))
+                    .pl_2()
+                    .pr_1()
+                    .rounded(px(7.0))
+                    .bg(t.elevated())
+                    .border_1()
+                    .border_color(if tooltip.is_some() {
+                        t.line(t.red())
+                    } else {
+                        t.border()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(ui::icon(status_icon, 12.0, color))
+                    .child(
+                        div()
+                            .max_w(px(180.0))
+                            .text_xs()
+                            .text_color(t.text())
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(a.name.clone()),
+                    )
+                    .child(
+                        ui::icon_button(
+                            SharedString::from(format!("att-remove-{id}")),
+                            IconName::X,
+                            false,
+                            &t,
+                        )
+                        .size(px(18.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pending_attachments.retain(|a| a.id != id);
+                            cx.notify();
+                        })),
+                    )
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_attachments;
+
+    #[test]
+    fn splits_attachment_suffix() {
+        let (text, files) = split_attachments(
+            "look at this\n\nAttached:\n/w/.clanman/attachments/20261130-1-ab12cd-shot.png",
+        );
+        assert_eq!(text, "look at this");
+        assert_eq!(files.len(), 1);
+        let (text, files) = split_attachments("Attached:\n/w/.clanman/attachments/x-y-z-a.txt");
+        assert!(text.is_empty() && files.len() == 1);
+        // Ordinary text that merely mentions "Attached:" is left alone.
+        let (text, files) = split_attachments("notes\n\nAttached:\nsee wiki");
+        assert_eq!(text, "notes\n\nAttached:\nsee wiki");
+        assert!(files.is_empty());
     }
 }
