@@ -1,11 +1,13 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clanman_protocol::{
     AgentMessage, CliProxyAutoConfigResponse, CliProxyConnectRequest, CliProxyLoginRequest,
-    CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, HarnessInfo,
-    Orchestration, OrchestrationDetail, OrchestrationNode, PairingPayload, ProviderProfile,
-    RemoteStatus, SendAgentMessageRequest, Session, SpawnAgentRequest,
+    CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, GitFilePatch,
+    HarnessInfo, OAuthPollResponse, OAuthStartResponse, Orchestration, OrchestrationDetail,
+    OrchestrationNode, PairingPayload, ProviderProfile, RemoteStatus, SendAgentMessageRequest,
+    Session, SpawnAgentRequest,
 };
-use reqwest::{header, Client};
+use reqwest::{header, Client, Response};
+use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -17,7 +19,6 @@ pub struct ClanmanClient {
 }
 
 impl ClanmanClient {
-    /// Create a client using an explicit bearer token, or auto-load from `CLANMAN_AUTH_TOKEN` / `~/.local/share/clanman/auth.token`.
     pub fn new(base_url: impl Into<String>) -> Self {
         let token = load_local_auth_token();
         Self::with_token(base_url, token)
@@ -44,6 +45,39 @@ impl ClanmanClient {
         &self.base_url
     }
 
+    async fn decode_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+                    return Err(anyhow!("{msg}"));
+                }
+            }
+            let snippet = text.trim();
+            if snippet.is_empty() {
+                return Err(anyhow!("Daemon returned HTTP {status}"));
+            }
+            return Err(anyhow!("Daemon returned HTTP {status}: {snippet}"));
+        }
+        serde_json::from_str::<T>(&text)
+            .map_err(|e| anyhow!("Invalid JSON response ({status}): {e}"))
+    }
+
+    async fn check_ok(resp: Response) -> Result<()> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+                return Err(anyhow!("{msg}"));
+            }
+        }
+        Err(anyhow!("Daemon returned HTTP {status}"))
+    }
+
     pub async fn health(&self) -> Result<bool> {
         let resp = self
             .http
@@ -54,227 +88,236 @@ impl ClanmanClient {
     }
 
     pub async fn list_harnesses(&self) -> Result<Vec<HarnessInfo>> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/harnesses", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<Session>> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/sessions", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<Session> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/sessions", self.base_url))
             .json(req)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn kill_session(&self, id: Uuid, remove_worktree: bool) -> Result<()> {
-        self.http
+        let resp = self
+            .http
             .delete(format!(
                 "{}/api/v1/sessions/{id}?remove_worktree={remove_worktree}",
                 self.base_url
             ))
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        Self::check_ok(resp).await
     }
 
     pub async fn send_keys(&self, id: Uuid, keys: &str, enter: bool) -> Result<()> {
-        self.http
+        let resp = self
+            .http
             .post(format!("{}/api/v1/sessions/{id}/keys", self.base_url))
             .json(&serde_json::json!({ "keys": keys, "enter": enter }))
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        Self::check_ok(resp).await
     }
 
     pub async fn session_diff(&self, id: Uuid) -> Result<GitDiffSummary> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/sessions/{id}/diff", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn session_file_patch(&self, id: Uuid, path: &str) -> Result<GitFilePatch> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sessions/{id}/diff/file", self.base_url))
+            .query(&[("path", path)])
+            .send()
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<ProviderProfile>> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/profiles", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn upsert_profile(&self, profile: &ProviderProfile) -> Result<ProviderProfile> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/profiles", self.base_url))
             .json(profile)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     // ---- CLIProxyAPI ----
 
     pub async fn cliproxy_status(&self) -> Result<CliProxyStatus> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/cliproxy/status", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn cliproxy_autoconfig(&self) -> Result<CliProxyAutoConfigResponse> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/cliproxy/autoconfig", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn cliproxy_connect(
         &self,
         req: &CliProxyConnectRequest,
     ) -> Result<CliProxyAutoConfigResponse> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/cliproxy/connect", self.base_url))
             .json(req)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn cliproxy_start(&self) -> Result<()> {
-        self.http
+        let resp = self
+            .http
             .post(format!("{}/api/v1/cliproxy/start", self.base_url))
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        Self::check_ok(resp).await
     }
 
     pub async fn cliproxy_stop(&self) -> Result<()> {
-        self.http
+        let resp = self
+            .http
             .post(format!("{}/api/v1/cliproxy/stop", self.base_url))
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        Self::check_ok(resp).await
     }
 
     pub async fn cliproxy_login_session(&self, provider: &str) -> Result<Session> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/cliproxy/login-session", self.base_url))
             .json(&CliProxyLoginRequest {
                 provider: provider.to_string(),
             })
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
-    // ---- Remote ----
+    // ---- Remote & OAuth Device Sync ----
 
     pub async fn remote_status(&self) -> Result<RemoteStatus> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/remote/status", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn create_pairing(&self) -> Result<PairingPayload> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/remote/pair", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn remote_oauth_start(&self, sync_url: Option<String>) -> Result<OAuthStartResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/remote/oauth/start", self.base_url))
+            .json(&serde_json::json!({ "sync_url": sync_url }))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn remote_oauth_poll(&self, device_code: &str) -> Result<OAuthPollResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/remote/oauth/poll", self.base_url))
+            .json(&serde_json::json!({ "device_code": device_code }))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn remote_sync_logout(&self) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/remote/oauth/logout", self.base_url))
+            .send()
+            .await?;
+        Self::check_ok(resp).await
     }
 
     // ---- Orchestration ----
 
     pub async fn list_orchestrations(&self) -> Result<Vec<Orchestration>> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/orchestrations", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn create_orchestration(
         &self,
         req: &CreateOrchestrationRequest,
     ) -> Result<OrchestrationDetail> {
-        Ok(self
+        let resp = self
             .http
             .post(format!("{}/api/v1/orchestrations", self.base_url))
             .json(req)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn get_orchestration(&self, id: Uuid) -> Result<OrchestrationDetail> {
-        Ok(self
+        let resp = self
             .http
             .get(format!("{}/api/v1/orchestrations/{id}", self.base_url))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn spawn_orchestration_agent(
@@ -282,7 +325,7 @@ impl ClanmanClient {
         orch_id: Uuid,
         req: &SpawnAgentRequest,
     ) -> Result<(OrchestrationNode, Session)> {
-        let val: serde_json::Value = self
+        let resp = self
             .http
             .post(format!(
                 "{}/api/v1/orchestrations/{orch_id}/spawn",
@@ -290,10 +333,8 @@ impl ClanmanClient {
             ))
             .json(req)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let val: serde_json::Value = Self::decode_json(resp).await?;
         let node: OrchestrationNode = serde_json::from_value(val["node"].clone())?;
         let session: Session = serde_json::from_value(val["session"].clone())?;
         Ok((node, session))
@@ -304,7 +345,7 @@ impl ClanmanClient {
         orch_id: Uuid,
         req: &SendAgentMessageRequest,
     ) -> Result<AgentMessage> {
-        Ok(self
+        let resp = self
             .http
             .post(format!(
                 "{}/api/v1/orchestrations/{orch_id}/messages",
@@ -312,10 +353,8 @@ impl ClanmanClient {
             ))
             .json(req)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Self::decode_json(resp).await
     }
 }
 
