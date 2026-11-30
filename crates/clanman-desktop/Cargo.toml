@@ -7,11 +7,13 @@ license.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 clanman-client-core = { path = "../clanman-client-core" }
 clanman-protocol.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 portable-pty.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

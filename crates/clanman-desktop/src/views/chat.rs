@@ -1,0 +1,430 @@
+use clanman_protocol::{ChatRole, ChatTurn};
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use super::harness_icon;
+use crate::app::ClanmanApp;
+use crate::theme::ThemePalette;
+use crate::ui::{self};
+
+const COLUMN_W: f32 = 760.0;
+
+impl ClanmanApp {
+    pub(super) fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let turns: Vec<ChatTurn> = self
+            .active_chat
+            .as_ref()
+            .map(|c| c.turns.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|turn| self.show_thinking || turn.role != ChatRole::Thinking)
+            .collect();
+        let is_working = self
+            .active_chat
+            .as_ref()
+            .map(|c| c.is_working)
+            .unwrap_or(false);
+        let session = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+        let harness_label = session
+            .map(|s| s.harness.display_name().to_string())
+            .unwrap_or_else(|| "Agent".into());
+        let harness_ico = session
+            .map(|s| harness_icon(&s.harness))
+            .unwrap_or(IconName::Bot);
+        let model_label = session
+            .and_then(|s| s.model_override.clone())
+            .or_else(|| session.and_then(|s| s.profile_id.clone()))
+            .unwrap_or_else(|| "native".into());
+
+        // Assistant header only on the first assistant message of a run.
+        let mut prev_role: Option<ChatRole> = None;
+        let mut rendered: Vec<AnyElement> = Vec::with_capacity(turns.len());
+        for (idx, turn) in turns.into_iter().enumerate() {
+            let starts_run = matches!(turn.role, ChatRole::Assistant)
+                && !matches!(
+                    prev_role,
+                    Some(ChatRole::Assistant | ChatRole::Thinking | ChatRole::Tool)
+                );
+            prev_role = Some(turn.role);
+            rendered.push(chat_turn(
+                idx,
+                turn,
+                starts_run,
+                &harness_label,
+                harness_ico,
+                &t,
+            ));
+        }
+        let empty = rendered.is_empty();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(t.canvas())
+            // Conversation column
+            .child(
+                div()
+                    .id("chat-timeline-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_6()
+                    .pt_6()
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(COLUMN_W))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .when(empty, |el| {
+                                el.child(
+                                    div()
+                                        .pt(px(72.0))
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            ui::empty_state(
+                                                harness_ico,
+                                                format!("{harness_label} is ready"),
+                                                "Send a prompt below for structured streaming chat, or switch to Terminal for the live TUI.",
+                                                &t,
+                                            ),
+                                        ),
+                                )
+                            })
+                            .children(rendered)
+                            .when(is_working || self.working.is_some(), |el| {
+                                el.child(self.render_working_indicator())
+                            }),
+                    ),
+            )
+            // Floating composer
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px_6()
+                    .pb_5()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(COLUMN_W))
+                            .rounded(px(16.0))
+                            .bg(t.surface())
+                            .border_1()
+                            .border_color(t.border_strong())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                                    this.send_chat_prompt(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(
+                                // Borderless field area: the TextInput draws its own chrome, so we
+                                // pad around it to read as part of the card.
+                                div().px_2().pt_2().child(self.input_chat_prompt.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_2()
+                                            .h(px(22.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.elevated())
+                                            .text_xs()
+                                            .text_color(t.text_muted())
+                                            .child(ui::icon(harness_ico, 12.0, t.text_muted()))
+                                            .child(harness_label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(ui::MONO)
+                                            .text_xs()
+                                            .text_color(t.text_faint())
+                                            .child(model_label),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_faint())
+                                            .child("⏎ to send"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("chat-send-btn")
+                                            .size(px(28.0))
+                                            .rounded_full()
+                                            .bg(t.accent())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.88))
+                                            .active(|s| s.opacity(0.75))
+                                            .child(ui::icon(IconName::ArrowUp, 15.0, t.on_accent()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.send_chat_prompt(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn chat_turn(
+    idx: usize,
+    turn: ChatTurn,
+    starts_run: bool,
+    harness_label: &str,
+    harness_ico: IconName,
+    t: &ThemePalette,
+) -> AnyElement {
+    let t = *t;
+    match turn.role {
+        ChatRole::User => div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(relative(0.8))
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(16.0))
+                    .bg(t.accent_soft())
+                    .border_1()
+                    .border_color(t.accent_line())
+                    .text_sm()
+                    .text_color(t.text())
+                    .child(turn.content),
+            )
+            .into_any_element(),
+
+        ChatRole::Assistant => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(starts_run, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent_soft())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ui::icon(harness_ico, 12.0, t.accent())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted())
+                                .child(harness_label.to_string()),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(px(22.0))
+                    .text_color(t.text())
+                    .child(turn.content),
+            )
+            .into_any_element(),
+
+        ChatRole::Thinking => div()
+            .id(SharedString::from(format!("think-{idx}")))
+            .w_full()
+            .pl_3()
+            .pr_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(t.soft(t.purple()))
+            .border_l_2()
+            .border_color(t.purple())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(ui::icon(IconName::Brain, 12.0, t.purple()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.purple())
+                            .child(turn.title.unwrap_or_else(|| "Thinking".into())),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(t.text_muted())
+                    .child(turn.content),
+            )
+            .into_any_element(),
+
+        ChatRole::Tool => div()
+            .w_full()
+            .h(px(32.0))
+            .px_2p5()
+            .rounded(px(8.0))
+            .bg(t.surface())
+            .border_1()
+            .border_color(t.border())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(ui::icon(IconName::Wrench, 13.0, t.cyan()))
+            .child(ui::badge(
+                turn.title.unwrap_or_else(|| "Tool".into()),
+                t.cyan(),
+                &t,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(ui::MONO)
+                    .text_xs()
+                    .text_color(t.text_muted())
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(turn.content.lines().next().unwrap_or_default().to_string()),
+            )
+            .into_any_element(),
+
+        ChatRole::Status => {
+            if turn.title.as_deref() == Some("Error") {
+                ui::callout(IconName::CircleAlert, t.red(), turn.content, &t).into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().h_px().bg(t.border()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_faint())
+                            .child(turn.content),
+                    )
+                    .child(div().flex_1().h_px().bg(t.border()))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl ClanmanApp {
+    /// Claude Code-style indicator: `✻ Synthesizing… (12s)` + `⎿ Tip: …`.
+    /// Style, verbs and tips come from `indicator.json` (see `crate::indicator`).
+    fn render_working_indicator(&self) -> impl IntoElement {
+        let t = self.theme.palette();
+        let cfg = &self.indicator;
+        let (elapsed, verb, seed) = match &self.working {
+            Some(w) => (w.since.elapsed(), w.verb.clone(), w.seed),
+            None => (std::time::Duration::ZERO, cfg.pick_verb(0), 0),
+        };
+        let secs = elapsed.as_secs();
+        let elapsed_label = if secs >= 60 {
+            format!("{}m {}s", secs / 60, secs % 60)
+        } else {
+            format!("{secs}s")
+        };
+        // Gentle breathing on the verb (0.55..1.0 opacity, ~2s period).
+        let phase = (elapsed.as_millis() % 2000) as f32 / 2000.0;
+        let breathe = 0.55 + 0.45 * (1.0 - (phase * 2.0 - 1.0).abs());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .py_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .font_family(ui::MONO)
+                            .text_sm()
+                            .text_color(t.accent())
+                            .child(cfg.style.frame(elapsed)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.accent().alpha(breathe))
+                            .child(format!("{verb}…")),
+                    )
+                    .when(cfg.show_elapsed, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_faint())
+                                .child(format!("({elapsed_label})")),
+                        )
+                    }),
+            )
+            .when_some(cfg.tip_at(elapsed, seed).map(str::to_string), |el, tip| {
+                el.child(
+                    div()
+                        .pl(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(t.text_faint())
+                        .child(div().font_family(ui::MONO).child("⎿"))
+                        .child(format!("Tip: {tip}")),
+                )
+            })
+    }
+}

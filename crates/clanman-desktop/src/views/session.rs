@@ -1,0 +1,493 @@
+use clanman_protocol::{ApprovalFormat, SessionStatus, TMUX_SOCKET_NAME};
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use super::{harness_icon, short_path, status_color, status_label};
+use crate::app::{ActiveTab, CONFIRM_BAR_H, ClanmanApp, SessionViewMode};
+use crate::ui::{self, Btn};
+
+impl ClanmanApp {
+    pub fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.active_tab {
+            ActiveTab::Sessions => self.render_sessions_center(cx).into_any_element(),
+            ActiveTab::Orchestration => self.render_orchestration_view(cx).into_any_element(),
+            ActiveTab::Agents => self.render_agents_view(cx).into_any_element(),
+            ActiveTab::CliProxy => self.render_cliproxy_view(cx).into_any_element(),
+            ActiveTab::Remote => self.render_remote_view(cx).into_any_element(),
+        }
+    }
+
+    /// Shared toolbar for full-page (non-session) views.
+    pub(super) fn page_toolbar(
+        &self,
+        icon: IconName,
+        title: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme.palette();
+        ui::toolbar(&t)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon(icon, 15.0, t.text_muted()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text())
+                            .child(title),
+                    ),
+            )
+            .child(ui::drag_area())
+            .child(self.inspector_toggle(cx))
+    }
+
+    pub(super) fn inspector_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        ui::icon_button(
+            "toggle-inspector",
+            if self.inspector_open {
+                IconName::PanelRightClose
+            } else {
+                IconName::PanelRight
+            },
+            self.inspector_open,
+            &t,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.inspector_open = !this.inspector_open;
+            cx.notify();
+        }))
+    }
+
+    fn render_sessions_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let selected = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .cloned();
+
+        let Some(s) = selected else {
+            // ---- No session selected ----------------------------------------------------
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    ui::toolbar(&t)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text())
+                                .child("Sessions"),
+                        )
+                        .child(ui::drag_area())
+                        .child(self.inspector_toggle(cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if self.daemon_online {
+                            ui::empty_state(
+                                IconName::SquareTerminal,
+                                "No session selected",
+                                "Pick a session from the sidebar, or start a new agent in a persistent tmux session.",
+                                &t,
+                            )
+                            .child(
+                                ui::button(
+                                    "empty-new-session",
+                                    Some(IconName::Plus),
+                                    "New session",
+                                    Btn::Primary,
+                                    &t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx))),
+                            )
+                        } else {
+                            ui::empty_state(
+                                IconName::LoaderCircle,
+                                "Connecting to clanmand",
+                                "Starting the local daemon on :7420. This usually takes a second.",
+                                &t,
+                            )
+                        }),
+                )
+                .into_any_element();
+        };
+
+        let sid = s.id;
+        let has_wt = s.worktree_path.is_some();
+        let confirming = self.confirming_end_session == Some(sid);
+        let yes_no = matches!(
+            &s.status,
+            SessionStatus::NeedsAttention {
+                response_format: Some(ApprovalFormat::YesNo),
+                ..
+            }
+        );
+        let (dot, halo) = status_color(&s.status, &t);
+        let path = short_path(s.worktree_path.as_deref().unwrap_or(&s.workspace_path));
+        let attach_cmd = format!("tmux -L {} attach -t {}", TMUX_SOCKET_NAME, s.tmux_session);
+        let is_chat = self.session_view_mode == SessionViewMode::Chat;
+
+        // ---- Toolbar ----------------------------------------------------------------------
+        let toolbar = ui::toolbar(&t)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(ui::icon(harness_icon(&s.harness), 15.0, t.accent()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text())
+                            .whitespace_nowrap()
+                            .child(s.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(t.text_muted())
+                            .child(ui::status_dot(dot, halo))
+                            .child(status_label(&s.status)),
+                    )
+                    .when_some(s.branch.clone(), |el, b| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(t.text_muted())
+                                .child(ui::icon(IconName::GitBranch, 12.0, t.text_faint()))
+                                .child(b),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("copy-path-chip")
+                            .cursor_pointer()
+                            .min_w_0()
+                            .child(ui::code_chip(path, &t))
+                            .on_click({
+                                let cmd = attach_cmd.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                    this.set_banner("Copied tmux attach command.", false);
+                                    cx.notify();
+                                })
+                            }),
+                    ),
+            )
+            .child(ui::drag_area())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(yes_no, |el| {
+                        el.child(
+                            ui::button(
+                                "btn-approve",
+                                Some(IconName::Check),
+                                "Approve",
+                                Btn::Success,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_quick_keys("y", true, cx);
+                            })),
+                        )
+                        .child(
+                            ui::button("btn-deny", Some(IconName::X), "Deny", Btn::Danger, &t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_quick_keys("n", true, cx);
+                                })),
+                        )
+                        .child(div().w(px(6.0)))
+                    })
+                    .child(
+                        ui::segmented_track(&t)
+                            .child(
+                                ui::segment(
+                                    "mode-chat",
+                                    Some(IconName::MessageSquare),
+                                    "Chat",
+                                    is_chat,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.session_view_mode = SessionViewMode::Chat;
+                                        if let Some(id) = this.selected_session_id {
+                                            this.fetch_chat_for_session(id, cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::segment(
+                                    "mode-terminal",
+                                    Some(IconName::SquareTerminal),
+                                    "Terminal",
+                                    !is_chat,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.session_view_mode = SessionViewMode::Terminal;
+                                        if let Some(term) = &this.active_terminal {
+                                            let fh = term.read(cx).focus_handle();
+                                            window.focus(&fh, cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(div().w(px(4.0)))
+                    .when(is_chat, |el| {
+                        el.child(
+                            ui::icon_button(
+                                "btn-toggle-thinking",
+                                IconName::Brain,
+                                self.show_thinking,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_thinking = !this.show_thinking;
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(!is_chat, |el| {
+                        el.child(
+                            ui::icon_button("btn-focus-term", IconName::Keyboard, false, &t)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(term) = &this.active_terminal {
+                                        let fh = term.read(cx).focus_handle();
+                                        window.focus(&fh, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        ui::icon_button("btn-end-session", IconName::Power, confirming, &t)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirming_end_session =
+                                    if this.confirming_end_session == Some(sid) {
+                                        None
+                                    } else {
+                                        Some(sid)
+                                    };
+                                this.end_remove_worktree = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.inspector_toggle(cx)),
+            );
+
+        // ---- End-session confirmation strip ------------------------------------------------
+        let confirm_bar = confirming.then(|| {
+            div()
+                .flex_none()
+                .h(px(CONFIRM_BAR_H))
+                .px_4()
+                .bg(t.soft(t.red()))
+                .border_b_1()
+                .border_color(t.line(t.red()))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(ui::icon(IconName::TriangleAlert, 15.0, t.red()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t.text())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(format!(
+                            "End “{}”? This kills tmux session {}.",
+                            s.name, s.tmux_session
+                        )),
+                )
+                .when(has_wt, |el| {
+                    el.child(
+                        ui::switch(
+                            "toggle-rm-wt",
+                            self.end_remove_worktree,
+                            "Also remove worktree",
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.end_remove_worktree = !this.end_remove_worktree;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    ui::button("confirm-end-cancel", None, "Cancel", Btn::Ghost, &t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.confirming_end_session = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    ui::button(
+                        "confirm-end-yes",
+                        Some(IconName::Power),
+                        "End session",
+                        Btn::DangerSolid,
+                        &t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let rm_wt = this.end_remove_worktree;
+                        this.kill_session(sid, rm_wt, cx);
+                    })),
+                )
+        });
+
+        // ---- Body ---------------------------------------------------------------------------
+        let body = if is_chat {
+            self.render_chat_view(cx).into_any_element()
+        } else if let Some(fail) = &self.attach_failure {
+            let retry_sid = fail.session_id;
+            let retry_tmux = fail.tmux_session.clone();
+            let copy_cmd = format!(
+                "clanman attach {}",
+                &fail.session_id.simple().to_string()[..8]
+            );
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    ui::card(&t)
+                        .w(px(520.0))
+                        .child(ui::card_header(
+                            Some((IconName::Unplug, t.red())),
+                            "Couldn’t attach the embedded terminal",
+                            Some(
+                                "The tmux session may still be starting, or tmux isn’t on PATH."
+                                    .into(),
+                            ),
+                            &t,
+                        ))
+                        .child(ui::callout(
+                            IconName::CircleAlert,
+                            t.red(),
+                            fail.error.clone(),
+                            &t,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(t.panel())
+                                        .border_1()
+                                        .border_color(t.border())
+                                        .font_family(ui::MONO)
+                                        .text_xs()
+                                        .text_color(t.text_muted())
+                                        .child(format!("$ {copy_cmd}")),
+                                )
+                                .child(
+                                    ui::icon_button("copy-attach-cmd", IconName::Copy, false, &t)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_cmd.clone(),
+                                            ));
+                                            this.set_banner(
+                                                "Copied `clanman attach` command.",
+                                                false,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div().flex().justify_end().child(
+                                ui::button(
+                                    "retry-attach",
+                                    Some(IconName::RefreshCw),
+                                    "Retry attach",
+                                    Btn::Primary,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.attach_terminal_for_session(
+                                            retry_sid,
+                                            retry_tmux.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else if let Some(term) = &self.active_terminal {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(term.clone())
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::empty_state(
+                    IconName::LoaderCircle,
+                    "Attaching terminal…",
+                    "Connecting to the tmux session.",
+                    &t,
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .children(confirm_bar)
+            .child(body)
+            .into_any_element()
+    }
+}

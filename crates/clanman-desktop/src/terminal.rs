@@ -4,10 +4,9 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
-use clanman_protocol::TMUX_SOCKET_NAME;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +60,8 @@ pub struct TmuxTerminal {
     selection_end_row: Option<usize>,
     selecting: bool,
     palette: ThemePalette,
+    /// Trackpad pixels accumulated toward the next tmux wheel report.
+    scroll_remainder: f32,
 }
 
 pub struct AttachedPty {
@@ -90,14 +91,19 @@ impl TmuxTerminal {
         })?;
 
         let mut cmd = CommandBuilder::new("tmux");
-        cmd.args([
-            "-L",
-            TMUX_SOCKET_NAME,
-            "attach-session",
-            "-t",
-            &tmux_session,
-        ]);
+        cmd.args(clanman_protocol::tmux_styled_attach_args(&tmux_session));
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        // Apps launched from Finder/launchd have no locale; tmux would then
+        // replace every non-ASCII glyph with `_`.
+        if !std::env::var("LANG")
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+            .contains("UTF-8")
+        {
+            cmd.env("LANG", "en_US.UTF-8");
+            cmd.env("LC_CTYPE", "en_US.UTF-8");
+        }
 
         let _child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -124,8 +130,10 @@ impl TmuxTerminal {
             cols: attached.cols as usize,
             rows: attached.rows as usize,
         };
-        let mut cfg = TermConfig::default();
-        cfg.scrolling_history = 10_000;
+        let cfg = TermConfig {
+            scrolling_history: 10_000,
+            ..Default::default()
+        };
         let term = Arc::new(Mutex::new(Term::new(cfg, &size, VoidListener)));
 
         let term_reader = term.clone();
@@ -168,6 +176,7 @@ impl TmuxTerminal {
             selection_start_row: None,
             selection_end_row: None,
             selecting: false,
+            scroll_remainder: 0.0,
             palette,
         }
     }
@@ -253,14 +262,34 @@ impl TmuxTerminal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta_y = match event.delta {
-            ScrollDelta::Lines(p) => p.y.round() as i32 * 3,
-            ScrollDelta::Pixels(p) => (f32::from(p.y) / LINE_HEIGHT_PX).round() as i32,
-        };
-        if delta_y != 0 {
-            if let Ok(mut guard) = self.term.lock() {
-                guard.scroll_display(Scroll::Delta(delta_y));
+        // tmux owns the scrollback (the pane is drawn on tmux's alternate screen, so
+        // the local grid has no history). Forward the wheel to tmux as SGR mouse
+        // reports; with `mouse on` it scrolls the pane in copy-mode, 5 lines per
+        // report, and leaves copy-mode again at the bottom.
+        let reports = match event.delta {
+            ScrollDelta::Lines(p) => {
+                self.scroll_remainder = 0.0;
+                p.y.signum() as i32
             }
+            ScrollDelta::Pixels(p) => {
+                let per_report = 5.0 * LINE_HEIGHT_PX;
+                self.scroll_remainder += f32::from(p.y);
+                let n = (self.scroll_remainder / per_report).trunc();
+                self.scroll_remainder -= n * per_report;
+                n as i32
+            }
+        };
+        if reports != 0 {
+            // Clear any local scrollback offset so the live tmux view is shown.
+            if let Ok(mut guard) = self.term.lock() {
+                guard.scroll_display(Scroll::Bottom);
+            }
+            let seq: &[u8] = if reports > 0 {
+                b"\x1b[<64;1;1M"
+            } else {
+                b"\x1b[<65;1;1M"
+            };
+            self.write_bytes(&seq.repeat(reports.unsigned_abs().min(10) as usize));
             cx.notify();
         }
     }
@@ -282,33 +311,33 @@ impl TmuxTerminal {
 
         // Cmd+V paste
         if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard() {
-                if let Some(text) = item.text() {
-                    self.write_bytes(text.as_bytes());
-                }
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                self.write_bytes(text.as_bytes());
             }
             cx.stop_propagation();
             return;
         }
 
         // Typing jumps back to live bottom of scrollback
-        if let Ok(mut guard) = self.term.lock() {
-            if guard.grid().display_offset() > 0 {
-                guard.scroll_display(Scroll::Bottom);
-            }
+        if let Ok(mut guard) = self.term.lock()
+            && guard.grid().display_offset() > 0
+        {
+            guard.scroll_display(Scroll::Bottom);
         }
         self.selection_start_row = None;
         self.selection_end_row = None;
 
-        if ks.modifiers.control {
-            if let Some(ch) = ks.key.chars().next() {
-                let lower = ch.to_ascii_lowercase();
-                if lower.is_ascii_alphabetic() {
-                    let ctrl_byte = (lower as u8) - b'a' + 1;
-                    self.write_bytes(&[ctrl_byte]);
-                    cx.stop_propagation();
-                    return;
-                }
+        if ks.modifiers.control
+            && let Some(ch) = ks.key.chars().next()
+        {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphabetic() {
+                let ctrl_byte = (lower as u8) - b'a' + 1;
+                self.write_bytes(&[ctrl_byte]);
+                cx.stop_propagation();
+                return;
             }
         }
 
@@ -333,11 +362,12 @@ impl TmuxTerminal {
         if let Some(bytes) = seq {
             self.write_bytes(bytes);
             cx.stop_propagation();
-        } else if let Some(ch) = &ks.key_char {
-            if !ks.modifiers.platform && !ks.modifiers.control {
-                self.write_bytes(ch.as_bytes());
-                cx.stop_propagation();
-            }
+        } else if let Some(ch) = &ks.key_char
+            && !ks.modifiers.platform
+            && !ks.modifiers.control
+        {
+            self.write_bytes(ch.as_bytes());
+            cx.stop_propagation();
         }
     }
 
@@ -381,11 +411,11 @@ impl TmuxTerminal {
                     is_cursor,
                 };
 
-                if let Some(last) = spans.last_mut() {
-                    if last.style == style {
-                        last.text.push(c);
-                        continue;
-                    }
+                if let Some(last) = spans.last_mut()
+                    && last.style == style
+                {
+                    last.text.push(c);
+                    continue;
                 }
                 let mut text = String::with_capacity(16);
                 text.push(c);
@@ -525,7 +555,9 @@ fn map_ansi_fg(color: Color, p: &ThemePalette) -> Rgba {
 fn map_ansi_bg(color: Color, p: &ThemePalette) -> Option<Rgba> {
     match color {
         Color::Named(NamedColor::Background) => None,
-        Color::Spec(c) => Some(rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))),
+        Color::Spec(c) => Some(rgb(((c.r as u32) << 16)
+            | ((c.g as u32) << 8)
+            | (c.b as u32))),
         Color::Named(named) => Some(map_named(named, false, p)),
         Color::Indexed(idx) => Some(map_indexed(idx, p)),
     }
@@ -543,7 +575,13 @@ fn map_named(named: NamedColor, is_fg: bool, p: &ThemePalette) -> Rgba {
         NamedColor::White | NamedColor::BrightWhite => p.text(),
         NamedColor::BrightBlack | NamedColor::DimForeground => p.text_muted(),
         NamedColor::Foreground | NamedColor::BrightForeground => p.text(),
-        NamedColor::Background => if is_fg { p.text() } else { p.bg() },
+        NamedColor::Background => {
+            if is_fg {
+                p.text()
+            } else {
+                p.bg()
+            }
+        }
         _ => p.text(),
     }
 }

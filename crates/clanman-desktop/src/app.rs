@@ -1,10 +1,10 @@
 use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
-    CreateSessionRequest, GitDiffSummary, GitFilePatch, HarnessInfo, HarnessKind,
-    OAuthStartResponse, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
-    RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest, UsageOverview,
-    DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
+    CreateSessionRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT, GitDiffSummary, GitFilePatch,
+    HarnessInfo, HarnessKind, OAuthStartResponse, Orchestration, OrchestrationDetail,
+    PairingPayload, ProviderProfile, RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest,
+    UsageOverview,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -15,7 +15,14 @@ use uuid::Uuid;
 
 use crate::terminal::TmuxTerminal;
 use crate::text_input::TextInput;
-use crate::theme::{load_saved_theme, save_theme, ThemeKind, ThemePalette};
+use crate::theme::{ActivePalette, ThemeKind, ThemePalette, load_saved_theme, save_theme};
+use crate::ui::{self, TOOLBAR_H};
+use gpui_kit::assets::IconName;
+
+pub const SIDEBAR_W: f32 = 264.0;
+pub const INSPECTOR_W: f32 = 360.0;
+pub const CONFIRM_BAR_H: f32 = 44.0;
+const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -39,6 +46,13 @@ pub enum SessionViewMode {
     Terminal,
 }
 
+/// A chat turn in flight, for the animated working indicator.
+pub struct WorkingTurn {
+    pub since: std::time::Instant,
+    pub verb: String,
+    pub seed: u64,
+}
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -57,6 +71,11 @@ pub struct ClanmanApp {
     pub show_thinking: bool,
     pub theme: ThemeKind,
     pub usage: Option<UsageOverview>,
+    pub usage_fetched_at: Option<std::time::Instant>,
+    /// Chat "working" indicator: settings plus the in-flight turn, if any.
+    pub indicator: crate::indicator::IndicatorSettings,
+    pub working: Option<WorkingTurn>,
+    pub usage_loading: bool,
 
     // Live daemon state
     pub sessions: Vec<Session>,
@@ -86,6 +105,8 @@ pub struct ClanmanApp {
     pub orchestrations: Vec<Orchestration>,
     pub selected_orch: Option<OrchestrationDetail>,
     pub status_banner: Option<(String, bool)>,
+    pub banner_set_at: Option<std::time::Instant>,
+    pub show_theme_menu: bool,
 
     // Interactive New Session composer
     pub show_new_session_panel: bool,
@@ -128,6 +149,9 @@ impl ClanmanApp {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
 
+        let theme = load_saved_theme();
+        cx.set_global(ActivePalette(theme.palette()));
+
         let mut recent_projects = load_recent_projects();
         if !recent_projects.contains(&cwd) {
             recent_projects.insert(0, cwd.clone());
@@ -155,8 +179,13 @@ impl ClanmanApp {
             )
         });
         let input_proxy_key = cx.new(|cx| {
-            TextInput::new("in-proxy-key", "CLIProxyAPI client API key (optional)", "", cx)
-                .masked(true)
+            TextInput::new(
+                "in-proxy-key",
+                "CLIProxyAPI client API key (optional)",
+                "",
+                cx,
+            )
+            .masked(true)
         });
 
         let default_sync =
@@ -179,12 +208,7 @@ impl ClanmanApp {
         let input_spawn_task =
             cx.new(|cx| TextInput::new("in-spawn-task", "Task prompt for child agent...", "", cx));
         let input_chat_prompt = cx.new(|cx| {
-            TextInput::new(
-                "in-chat-prompt",
-                "Ask your agent anything… (runs live inside tmux)",
-                "",
-                cx,
-            )
+            TextInput::new("in-chat-prompt", "Ask your agent anything…", "", cx).borderless(true)
         });
 
         let mut app = Self {
@@ -197,8 +221,12 @@ impl ClanmanApp {
             inspector_tab: InspectorTab::Diffs,
             inspector_open: true,
             show_thinking: true,
-            theme: load_saved_theme(),
+            theme,
             usage: None,
+            usage_fetched_at: None,
+            indicator: crate::indicator::load_settings(),
+            working: None,
+            usage_loading: false,
             sessions: Vec::new(),
             selected_session_id: None,
             active_terminal: None,
@@ -223,6 +251,8 @@ impl ClanmanApp {
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
+            banner_set_at: None,
+            show_theme_menu: false,
             show_new_session_panel: false,
             launching_session: false,
             launch_error: None,
@@ -247,12 +277,18 @@ impl ClanmanApp {
 
         app.ensure_daemon_and_refresh(cx);
 
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(3))
-                .await;
-            if this.update(cx, |app, cx| app.refresh_all(cx)).is_err() {
-                break;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                if this
+                    .update(cx, |app, cx| {
+                        app.expire_banner();
+                        app.refresh_all(cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -290,16 +326,33 @@ impl ClanmanApp {
 
     pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+        self.banner_set_at = Some(std::time::Instant::now());
     }
 
-    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme = self.theme.next();
-        save_theme(self.theme);
-        let palette = self.theme.palette();
+    /// Info toasts auto-dismiss after a few seconds; errors stay until closed.
+    pub fn expire_banner(&mut self) {
+        if let (Some((_, false)), Some(at)) = (&self.status_banner, self.banner_set_at)
+            && at.elapsed() >= Duration::from_secs(5)
+        {
+            self.status_banner = None;
+            self.banner_set_at = None;
+        }
+    }
+
+    pub fn set_theme(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
+        self.theme = kind;
+        save_theme(kind);
+        let palette = kind.palette();
+        cx.set_global(ActivePalette(palette));
         if let Some(term) = &self.active_terminal {
             term.update(cx, |t, cx| t.set_palette(palette, cx));
         }
         cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.set_theme(self.theme.next(), cx);
     }
 
     pub fn pick_workspace_folder(&mut self, cx: &mut Context<Self>) {
@@ -310,16 +363,16 @@ impl ClanmanApp {
             prompt: Some("Select Workspace Folder".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(first) = paths.into_iter().next() {
-                    let path_str = first.display().to_string();
-                    let _ = this.update(cx, |app, cx| {
-                        app.input_workspace
-                            .update(cx, |i, cx| i.set_value(path_str.clone(), cx));
-                        app.record_recent_project(&path_str);
-                        cx.notify();
-                    });
-                }
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let path_str = first.display().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    app.input_workspace
+                        .update(cx, |i, cx| i.set_value(path_str.clone(), cx));
+                    app.record_recent_project(&path_str);
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -342,6 +395,14 @@ impl ClanmanApp {
         self.client = client.clone();
         let requested_session_id = self.selected_session_id;
         let selected_orch_id = self.selected_orch.as_ref().map(|o| o.orchestration.id);
+        // Usage is expensive (and cached by the daemon): poll it once a minute, not
+        // on every 3s tick. The Usage tab's refresh button forces it.
+        let usage_due = self
+            .usage_fetched_at
+            .is_none_or(|t| t.elapsed() >= USAGE_REFRESH_EVERY);
+        if usage_due {
+            self.usage_fetched_at = Some(std::time::Instant::now());
+        }
 
         cx.spawn(async move |this, cx| {
             let snapshot = rt
@@ -367,7 +428,11 @@ impl ClanmanApp {
                     let profiles = client.list_profiles().await.unwrap_or_default();
                     let cliproxy = client.cliproxy_status().await.ok();
                     let remote = client.remote_status().await.ok();
-                    let usage = client.usage_overview().await.ok();
+                    let usage = if usage_due {
+                        client.usage_overview().await.ok()
+                    } else {
+                        None
+                    };
                     let orchestrations = client.list_orchestrations().await.unwrap_or_default();
                     let diff = match requested_session_id {
                         Some(id) => client.session_diff(id).await.ok(),
@@ -377,12 +442,11 @@ impl ClanmanApp {
                         Some(id) => client.session_chat(id).await.ok(),
                         None => None,
                     };
-                    let orch_detail = match selected_orch_id
-                        .or_else(|| orchestrations.first().map(|o| o.id))
-                    {
-                        Some(oid) => client.get_orchestration(oid).await.ok(),
-                        None => None,
-                    };
+                    let orch_detail =
+                        match selected_orch_id.or_else(|| orchestrations.first().map(|o| o.id)) {
+                            Some(oid) => client.get_orchestration(oid).await.ok(),
+                            None => None,
+                        };
                     (
                         true,
                         sessions,
@@ -430,12 +494,12 @@ impl ClanmanApp {
                         let current_installed = harnesses
                             .iter()
                             .any(|h| h.kind == app.new_sess_harness && h.available);
-                        if !current_installed {
-                            if let Some(first_avail) = harnesses.iter().find(|h| h.available) {
-                                app.new_sess_harness = first_avail.kind.clone();
-                                app.orch_god_harness = first_avail.kind.clone();
-                                app.spawn_harness = first_avail.kind.clone();
-                            }
+                        if !current_installed
+                            && let Some(first_avail) = harnesses.iter().find(|h| h.available)
+                        {
+                            app.new_sess_harness = first_avail.kind.clone();
+                            app.orch_god_harness = first_avail.kind.clone();
+                            app.spawn_harness = first_avail.kind.clone();
                         }
                     }
 
@@ -447,22 +511,22 @@ impl ClanmanApp {
                     if !app.settings_hydrated {
                         if let Some(cp) = &cliproxy {
                             let url = cp.base_url.clone();
-                            app.input_proxy_url
-                                .update(cx, |i, cx| i.set_value(url, cx));
+                            app.input_proxy_url.update(cx, |i, cx| i.set_value(url, cx));
                             app.settings_hydrated = true;
                         }
-                        if let Some(rm) = &remote {
-                            if let Some(su) = &rm.sync_server_url {
-                                let url = su.clone();
-                                app.input_sync_url
-                                    .update(cx, |i, cx| i.set_value(url, cx));
-                            }
+                        if let Some(rm) = &remote
+                            && let Some(su) = &rm.sync_server_url
+                        {
+                            let url = su.clone();
+                            app.input_sync_url.update(cx, |i, cx| i.set_value(url, cx));
                         }
                     }
 
                     app.cliproxy = cliproxy;
                     app.remote = remote;
-                    app.usage = usage;
+                    if usage.is_some() {
+                        app.usage = usage;
+                    }
                     app.orchestrations = orchestrations;
                     app.selected_orch = orch_detail;
 
@@ -471,16 +535,45 @@ impl ClanmanApp {
                         app.active_diff_session_id = requested_session_id;
                         app.active_diff = diff;
                         app.active_chat = chat;
+                        let working = app.active_chat.as_ref().is_some_and(|c| c.is_working);
+                        app.sync_working(working, cx);
                     }
 
-                    if app.selected_session_id.is_none() {
-                        if let Some(first) = app.sessions.first().cloned() {
-                            app.select_session(&first, cx);
-                        }
+                    if app.selected_session_id.is_none()
+                        && let Some(first) = app.sessions.first().cloned()
+                    {
+                        app.select_session(&first, cx);
                     }
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Fetch usage now. `force` makes the daemon recompute instead of serving its cache.
+    pub fn refresh_usage(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.usage_loading {
+            return;
+        }
+        self.usage_loading = true;
+        self.usage_fetched_at = Some(std::time::Instant::now());
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.usage_overview_with(force).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.usage_loading = false;
+                match res {
+                    Ok(Ok(u)) => app.usage = Some(u),
+                    Ok(Err(e)) => app.set_banner(format!("Usage refresh failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -503,6 +596,7 @@ impl ClanmanApp {
             self.active_diff_session_id = None;
             self.active_diff = None;
             self.active_chat = None;
+            self.working = None;
             self.selected_diff_file = None;
             self.active_file_patch = None;
             self.loading_file_patch = false;
@@ -548,6 +642,46 @@ impl ClanmanApp {
         cx.notify();
     }
 
+    /// Start/stop the animated working indicator to match the agent's state.
+    pub fn sync_working(&mut self, is_working: bool, cx: &mut Context<Self>) {
+        match (is_working, self.working.is_some()) {
+            (true, false) => {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                self.working = Some(WorkingTurn {
+                    since: std::time::Instant::now(),
+                    verb: self.indicator.pick_verb(seed),
+                    seed,
+                });
+                // Re-render on a short timer for the spinner while the turn runs.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let alive = this
+                            .update(cx, |app, cx| {
+                                let alive = app.working.is_some();
+                                if alive {
+                                    cx.notify();
+                                }
+                                alive
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            (false, true) => self.working = None,
+            _ => {}
+        }
+    }
+
     pub fn fetch_chat_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let client = self.client.clone();
@@ -558,7 +692,9 @@ impl ClanmanApp {
             if let Ok(Ok(chat)) = res {
                 let _ = this.update(cx, |app, cx| {
                     if app.selected_session_id == Some(session_id) {
+                        let working = chat.is_working;
                         app.active_chat = Some(chat);
+                        app.sync_working(working, cx);
                         cx.notify();
                     }
                 });
@@ -577,6 +713,8 @@ impl ClanmanApp {
         }
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
+        // Show the working indicator immediately rather than on the next poll.
+        self.sync_working(true, cx);
 
         let rt = self.rt.clone();
         let client = self.client.clone();
@@ -665,7 +803,12 @@ impl ClanmanApp {
             if v.is_empty() { None } else { Some(v) }
         };
         let model_override = {
-            let v = self.input_model_override.read(cx).value().trim().to_string();
+            let v = self
+                .input_model_override
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
             if v.is_empty() { None } else { Some(v) }
         };
 
@@ -688,7 +831,9 @@ impl ClanmanApp {
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn(async move { client.create_session(&req).await }).await;
+            let res = rt
+                .spawn(async move { client.create_session(&req).await })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 app.launching_session = false;
                 match res {
@@ -878,7 +1023,10 @@ impl ClanmanApp {
                 match res {
                     Ok(Ok(session)) => {
                         app.set_banner(
-                            format!("Opened '{}' — complete sign-in in the terminal.", session.name),
+                            format!(
+                                "Opened '{}' — complete sign-in in the terminal.",
+                                session.name
+                            ),
                             false,
                         );
                         app.session_view_mode = SessionViewMode::Terminal;
@@ -948,10 +1096,8 @@ impl ClanmanApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(start)) => {
-                        // Open browser automatically on macOS
-                        let _ = std::process::Command::new("open")
-                            .arg(&start.verification_url)
-                            .spawn();
+                        // Open the verification page in the default browser (any OS).
+                        cx.open_url(&start.verification_url);
                         let device_code = start.device_code.clone();
                         app.set_banner(
                             format!(
@@ -980,22 +1126,24 @@ impl ClanmanApp {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let c = client.clone();
                 let dc = device_code.clone();
-                let res = rt.spawn(async move { c.remote_oauth_poll(&dc).await }).await;
-                if let Ok(Ok(polled)) = res {
-                    if polled.completed {
-                        let _ = this.update(cx, |app, cx| {
-                            app.pending_oauth = None;
-                            let who = polled
-                                .account
-                                .as_ref()
-                                .map(|a| format!("{} ({})", a.name, a.email))
-                                .unwrap_or_else(|| "account".into());
-                            app.set_banner(format!("Signed in & syncing devices as {who}."), false);
-                            app.refresh_all(cx);
-                            cx.notify();
-                        });
-                        break;
-                    }
+                let res = rt
+                    .spawn(async move { c.remote_oauth_poll(&dc).await })
+                    .await;
+                if let Ok(Ok(polled)) = res
+                    && polled.completed
+                {
+                    let _ = this.update(cx, |app, cx| {
+                        app.pending_oauth = None;
+                        let who = polled
+                            .account
+                            .as_ref()
+                            .map(|a| format!("{} ({})", a.name, a.email))
+                            .unwrap_or_else(|| "account".into());
+                        app.set_banner(format!("Signed in & syncing devices as {who}."), false);
+                        app.refresh_all(cx);
+                        cx.notify();
+                    });
+                    break;
                 }
             }
         })
@@ -1006,7 +1154,9 @@ impl ClanmanApp {
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let _ = rt.spawn(async move { client.remote_sync_logout().await }).await;
+            let _ = rt
+                .spawn(async move { client.remote_sync_logout().await })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 app.pending_oauth = None;
                 app.set_banner("Signed out of Clanman Sync.", false);
@@ -1052,7 +1202,10 @@ impl ClanmanApp {
         };
         let rt = self.rt.clone();
         let client = self.client.clone();
-        self.set_banner("Launching Chief + auto-spawning Agents & Subagents...", false);
+        self.set_banner(
+            "Launching Chief + auto-spawning Agents & Subagents...",
+            false,
+        );
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1130,7 +1283,8 @@ impl ClanmanApp {
                             ),
                             false,
                         );
-                        app.input_spawn_title.update(cx, |i, cx| i.set_value("", cx));
+                        app.input_spawn_title
+                            .update(cx, |i, cx| i.set_value("", cx));
                         app.input_spawn_task.update(cx, |i, cx| i.set_value("", cx));
                         app.refresh_all(cx);
                     }
@@ -1162,15 +1316,22 @@ impl ClanmanApp {
 impl Render for ClanmanApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Dynamically resize the active PTY to match the actual available terminal pane bounds!
+        // Size the PTY to the terminal pane: window minus sidebar, inspector, toolbar
+        // and (when visible) the end-session confirmation strip. The composer and
+        // toasts are overlays, so they never steal terminal rows.
         let vp = window.viewport_size();
-        let sidebar_w = 276.0_f32;
-        let inspector_w = if self.inspector_open { 380.0_f32 } else { 0.0_f32 };
-        let header_h = 48.0_f32
-            + if self.status_banner.is_some() { 28.0 } else { 0.0 }
-            + if self.show_new_session_panel { 190.0 } else { 0.0 }
-            + 38.0;
-        let pane_w = (f32::from(vp.width) - sidebar_w - inspector_w).max(320.0);
-        let pane_h = (f32::from(vp.height) - header_h).max(220.0);
+        let inspector_w = if self.inspector_open {
+            INSPECTOR_W
+        } else {
+            0.0
+        };
+        let confirm_h = if self.confirming_end_session.is_some() {
+            CONFIRM_BAR_H
+        } else {
+            0.0
+        };
+        let pane_w = (f32::from(vp.width) - SIDEBAR_W - inspector_w).max(320.0);
+        let pane_h = (f32::from(vp.height) - TOOLBAR_H - confirm_h).max(220.0);
 
         if let Some(term) = &self.active_terminal {
             term.update(cx, |t, _| t.resize_for_pane(pane_w, pane_h));
@@ -1178,49 +1339,100 @@ impl Render for ClanmanApp {
 
         let t = self.theme.palette();
         div()
+            .id("clanman-root")
             .size_full()
+            .relative()
             .flex()
-            .flex_col()
-            .bg(t.bg())
+            .bg(t.canvas())
             .text_color(t.text())
-            .child(self.render_header(cx))
-            .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
-                el.child(
-                    div()
-                        .px_4()
-                        .py_1p5()
-                        .bg(if is_err { rgb(0x450a0a) } else { rgb(0x172554) })
-                        .border_b_1()
-                        .border_color(if is_err { rgb(0x991b1b) } else { rgb(0x1d4ed8) })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(if is_err { rgb(0xfca5a5) } else { rgb(0xbfdbfe) })
-                        .child(msg)
-                        .child(
-                            div()
-                                .id("dismiss-banner")
-                                .cursor_pointer()
-                                .px_1()
-                                .child("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status_banner = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .text_sm()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && (this.show_new_session_panel || this.show_theme_menu)
+                {
+                    this.show_new_session_panel = false;
+                    this.show_theme_menu = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(self.render_sidebar(cx))
             .child(
                 div()
                     .flex_1()
-                    .w_full()
+                    .min_w_0()
+                    .h_full()
                     .flex()
+                    .flex_col()
                     .overflow_hidden()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_center(cx))
-                    .when(self.inspector_open, |el| el.child(self.render_inspector(cx))),
+                    .child(self.render_center(cx)),
             )
+            .when(self.inspector_open, |el| {
+                el.child(self.render_inspector(cx))
+            })
+            .when(self.show_theme_menu, |el| {
+                el.child(self.render_theme_menu(cx))
+            })
+            .when(self.show_new_session_panel, |el| {
+                el.child(self.render_new_session_modal(cx))
+            })
+            .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
+                el.child(
+                    div().absolute().bottom_4().right_4().child(
+                        div()
+                            .id("toast")
+                            .occlude()
+                            .w(px(360.0))
+                            .rounded(px(10.0))
+                            .bg(t.surface())
+                            .border_1()
+                            .border_color(t.border_strong())
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .flex()
+                            .child(
+                                div()
+                                    .w(px(3.0))
+                                    .bg(if is_err { t.red() } else { t.accent() }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2p5()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(div().pt(px(1.0)).child(ui::icon(
+                                        if is_err {
+                                            IconName::CircleAlert
+                                        } else {
+                                            IconName::CircleCheck
+                                        },
+                                        15.0,
+                                        if is_err { t.red() } else { t.accent() },
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(t.text())
+                                            .child(msg),
+                                    )
+                                    .child(
+                                        ui::icon_button("dismiss-banner", IconName::X, false, &t)
+                                            .size(px(20.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.status_banner = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+                )
+            })
     }
 }
 
