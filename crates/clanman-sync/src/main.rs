@@ -106,7 +106,13 @@ impl SyncState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Secrets like CLERK_SECRET_KEY can live in a gitignored `.env` (current dir
+    // or any parent, e.g. the repo root). Real environment variables win.
+    let env_file = dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
+    if let Some(path) = env_file {
+        info!("loaded settings from {}", path.display());
+    }
 
     let port: u16 = std::env::var("CLANMAN_SYNC_PORT")
         .ok()
