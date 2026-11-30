@@ -21,6 +21,7 @@ use crate::theme::{load_saved_theme, save_theme, ThemeKind, ThemePalette};
 pub enum ActiveTab {
     Sessions,
     Orchestration,
+    Agents,
     CliProxy,
     Remote,
 }
@@ -839,6 +840,36 @@ impl ClanmanApp {
                     Err(e) => app.set_banner(format!("Task error: {e}"), true),
                 }
                 app.refresh_all(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn launch_native_harness_login(&mut self, harness_id: String, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        self.set_banner(format!("Opening native login for {harness_id}..."), false);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.harness_login_session(&harness_id).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(session)) => {
+                        app.set_banner(
+                            format!("Opened '{}' — complete sign-in in the terminal.", session.name),
+                            false,
+                        );
+                        app.session_view_mode = SessionViewMode::Terminal;
+                        app.select_session(&session, cx);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Login launch failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
                 cx.notify();
             });
         })

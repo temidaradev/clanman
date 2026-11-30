@@ -46,6 +46,7 @@ impl ClanmanApp {
                     )
                     .child(self.nav_tab("Sessions", ActiveTab::Sessions, None, cx))
                     .child(self.nav_tab("Orchestration", ActiveTab::Orchestration, None, cx))
+                    .child(self.nav_tab("Agents & Logins", ActiveTab::Agents, None, cx))
                     .child(self.nav_tab(
                         "CLIProxyAPI",
                         ActiveTab::CliProxy,
@@ -355,9 +356,168 @@ impl ClanmanApp {
         match self.active_tab {
             ActiveTab::Sessions => self.render_sessions_center(cx).into_any_element(),
             ActiveTab::Orchestration => self.render_orchestration_view(cx).into_any_element(),
+            ActiveTab::Agents => self.render_agents_view(cx).into_any_element(),
             ActiveTab::CliProxy => self.render_cliproxy_view(cx).into_any_element(),
             ActiveTab::Remote => self.render_remote_view(cx).into_any_element(),
         }
+    }
+
+    fn render_agents_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let cards: Vec<AnyElement> = self
+            .harnesses
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                let kind_id = h.kind.as_str().to_string();
+                let kind_clone = h.kind.clone();
+                let available = h.available;
+                let login_hint = match h.kind {
+                    clanman_protocol::HarnessKind::Claude => "claude auth login",
+                    clanman_protocol::HarnessKind::Codex => "codex login",
+                    clanman_protocol::HarnessKind::Autolith => "autolith auth",
+                    clanman_protocol::HarnessKind::OpenCode => "opencode auth login",
+                    clanman_protocol::HarnessKind::Agy => "agy (interactive login)",
+                    clanman_protocol::HarnessKind::Custom(_) => "native login",
+                };
+
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(t.surface())
+                    .border_1()
+                    .border_color(t.border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .bg(if available { t.green() } else { t.text_muted() }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text())
+                                            .child(h.display_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(if available { t.accent_soft() } else { t.surface_alt() })
+                                            .text_xs()
+                                            .text_color(if available { t.green() } else { t.text_muted() })
+                                            .child(if available { "Installed" } else { "Not Installed" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(t.text_muted())
+                                    .child(format!(
+                                        "{}  •  {}",
+                                        h.resolved_path.as_deref().unwrap_or("not found in PATH"),
+                                        login_hint
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(available, |el| {
+                                let login_id = kind_id.clone();
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("agent-signin-{idx}")))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(t.accent())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.bg())
+                                        .cursor_pointer()
+                                        .child("Sign in")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.launch_native_harness_login(login_id.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("agent-new-{idx}")))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(t.surface_alt())
+                                        .border_1()
+                                        .border_color(t.border())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text())
+                                        .cursor_pointer()
+                                        .child("Start Session")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.new_sess_harness = kind_clone.clone();
+                                            this.new_sess_profile_id = "native".into();
+                                            this.active_tab = ActiveTab::Sessions;
+                                            this.show_new_session_panel = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("agents-scroll")
+            .flex_1()
+            .h_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .overflow_y_scroll()
+            .bg(t.bg())
+            .text_color(t.text())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Agents & Native Subscription Logins"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted())
+                            .child("Sign in directly to each installed agent using its native OAuth/login flow — no CLIProxyAPI required."),
+                    ),
+            )
+            .children(cards)
     }
 
     fn render_sessions_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1415,65 +1575,6 @@ impl ClanmanApp {
                                 .child(err),
                         )
                     }),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(0x141722))
-                    .border_1()
-                    .border_color(rgb(0x232736))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .child("1-CLICK OAUTH SUBSCRIPTION LOGIN"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.small_btn(
-                                "oauth-claude",
-                                "+ Login Claude",
-                                rgb(0xb45309),
-                                rgb(0xffffff),
-                                cx.listener(|this, _, _, cx| {
-                                    this.cliproxy_launch_oauth("claude", cx);
-                                }),
-                            ))
-                            .child(self.small_btn(
-                                "oauth-codex",
-                                "+ Login Codex / ChatGPT",
-                                rgb(0x047857),
-                                rgb(0xffffff),
-                                cx.listener(|this, _, _, cx| {
-                                    this.cliproxy_launch_oauth("codex", cx);
-                                }),
-                            ))
-                            .child(self.small_btn(
-                                "oauth-gemini",
-                                "+ Login Gemini",
-                                rgb(0x1d4ed8),
-                                rgb(0xffffff),
-                                cx.listener(|this, _, _, cx| {
-                                    this.cliproxy_launch_oauth("gemini", cx);
-                                }),
-                            ))
-                            .child(self.small_btn(
-                                "oauth-agy",
-                                "+ Login Antigravity",
-                                rgb(0x6d28d9),
-                                rgb(0xffffff),
-                                cx.listener(|this, _, _, cx| {
-                                    this.cliproxy_launch_oauth("antigravity", cx);
-                                }),
-                            )),
-                    ),
             )
             .when_some(cp, |el, st| {
                 el.child(
