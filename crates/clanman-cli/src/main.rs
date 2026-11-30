@@ -236,6 +236,7 @@ async fn main() -> Result<()> {
                     use_worktree: worktree,
                     worktree_branch: branch,
                     initial_prompt: prompt,
+                    resume_conversation: None,
                 })
                 .await?;
             println!(

@@ -45,6 +45,7 @@ impl DaemonState {
                     use_worktree: false,
                     worktree_branch: None,
                     initial_prompt: None,
+                    resume_conversation: None,
                 },
                 Some(OrchestrationLaunchCtx {
                     orchestration_id: orch_id,
@@ -275,6 +276,7 @@ impl DaemonState {
                     use_worktree: req.use_worktree,
                     worktree_branch: None,
                     initial_prompt: None,
+                    resume_conversation: None,
                 },
                 Some(OrchestrationLaunchCtx {
                     orchestration_id: orch_id,

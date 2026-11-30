@@ -1260,6 +1260,7 @@ impl ClanmanApp {
             use_worktree: self.new_sess_worktree,
             worktree_branch: None,
             initial_prompt: None,
+            resume_conversation: None,
         };
 
         // Keep form open until request succeeds!

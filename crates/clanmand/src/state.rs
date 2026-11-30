@@ -131,6 +131,7 @@ impl DaemonState {
             profile.as_ref(),
             req.model_override.as_deref(),
             orch_ctx,
+            req.resume_conversation.as_deref(),
         );
         // Pass auth token so agents running `clanman orch ...` authenticate automatically.
         env_vars.insert("CLANMAN_AUTH_TOKEN".into(), self.auth_token.clone());
@@ -159,7 +160,11 @@ impl DaemonState {
 
         self.store.upsert_session(&session)?;
         if matches!(session.harness, HarnessKind::Claude) {
-            let _ = self.store.set_provider_session_id(id, &id.to_string());
+            let conversation = req
+                .resume_conversation
+                .clone()
+                .unwrap_or_else(|| id.to_string());
+            let _ = self.store.set_provider_session_id(id, &conversation);
         }
         self.emit(DaemonEvent::SessionCreated {
             session: session.clone(),

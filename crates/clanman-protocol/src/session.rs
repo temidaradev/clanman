@@ -61,6 +61,10 @@ pub struct CreateSessionRequest {
     pub use_worktree: bool,
     pub worktree_branch: Option<String>,
     pub initial_prompt: Option<String>,
+    /// Resume this agent conversation id instead of starting a new one
+    /// (Claude: `claude --resume <id>`). Used when moving a session between machines.
+    #[serde(default)]
+    pub resume_conversation: Option<String>,
 }
 
 /// `PATCH /api/v1/sessions/{id}`: change how future turns run. Every field is optional.
@@ -173,4 +177,48 @@ pub struct SubagentInfo {
     /// Latest assistant text, trimmed (what it's doing / its final report).
     #[serde(default)]
     pub last_text: Option<String>,
+}
+
+/// Everything needed to continue a session on another machine
+/// (`GET /api/v1/sessions/{id}/export`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionExport {
+    pub name: String,
+    pub harness: HarnessKind,
+    pub profile_id: Option<String>,
+    pub model_override: Option<String>,
+    pub source_hostname: String,
+    /// Workspace path on the source machine (reused on the target if it exists).
+    pub workspace_path: String,
+    /// `origin` remote, used to clone the repo when the target doesn't have it.
+    pub repo_remote: Option<String>,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    /// `git diff --binary HEAD` (staged + unstaged changes).
+    pub uncommitted_patch: Option<String>,
+    /// Small untracked files: (relative path, base64 contents).
+    #[serde(default)]
+    pub untracked_files: Vec<(String, String)>,
+    /// Agent conversation id + transcript (Claude Code JSONL), if any.
+    pub conversation_id: Option<String>,
+    pub transcript: Option<String>,
+}
+
+/// `POST /api/v1/sessions/import`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportSessionRequest {
+    pub export: SessionExport,
+    /// Where to put the workspace on this machine; defaults to the source path if
+    /// it exists here, else a clone under `~/clanman/<repo>`.
+    #[serde(default)]
+    pub target_workspace: Option<String>,
+}
+
+/// Result of an import: the new session and anything that needs attention.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportSessionResponse {
+    pub session: Session,
+    pub workspace_path: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }

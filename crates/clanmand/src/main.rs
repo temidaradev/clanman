@@ -3,6 +3,7 @@ mod auth;
 mod chat_runner;
 mod cliproxy;
 mod git;
+mod handoff;
 mod harness;
 mod models;
 mod orchestrator;

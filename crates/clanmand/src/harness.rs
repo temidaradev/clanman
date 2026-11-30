@@ -96,6 +96,7 @@ impl HarnessRegistry {
         profile: Option<&ProviderProfile>,
         model_override: Option<&str>,
         orchestration_ctx: Option<OrchestrationLaunchCtx>,
+        resume_conversation: Option<&str>,
     ) -> (String, BTreeMap<String, String>) {
         let mut env = BTreeMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
@@ -107,7 +108,11 @@ impl HarnessRegistry {
                 resolve_binary("claude")
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "claude".into()),
-                vec!["--session-id".into(), session_id.to_string()],
+                match resume_conversation {
+                    // Continue an existing conversation (e.g. moved from another machine).
+                    Some(conv) => vec!["--resume".into(), conv.to_string()],
+                    None => vec!["--session-id".into(), session_id.to_string()],
+                },
             ),
             HarnessKind::Codex => (
                 resolve_binary("codex")

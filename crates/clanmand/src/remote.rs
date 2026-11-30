@@ -426,6 +426,10 @@ impl RemoteManager {
         Some((s.server_url.clone(), token, self.host_id.clone()))
     }
 
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
     pub fn sync_logout(&self) {
         let mut guard = self.sync.write().unwrap();
         guard.access_token = None;

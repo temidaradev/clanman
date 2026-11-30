@@ -41,6 +41,13 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
+        .route("/api/v1/sessions/{id}/export", get(export_session))
+        .route(
+            "/api/v1/sessions/import",
+            post(import_session).layer(axum::extract::DefaultBodyLimit::max(
+                crate::handoff::MAX_IMPORT_BYTES,
+            )),
+        )
         .route(
             "/api/v1/sessions/{id}/attachments",
             post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
@@ -354,6 +361,40 @@ async fn send_prompt(
 
     match crate::chat_runner::spawn_structured_turn(st.clone(), session, profile, prompt) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// Snapshot a session (workspace state + conversation) for another machine.
+async fn export_session(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    match crate::handoff::export(&st, &session).await {
+        Ok(e) => (StatusCode::OK, Json(serde_json::json!(e))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// Continue a session exported from another machine.
+async fn import_session(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::ImportSessionRequest>,
+) -> impl IntoResponse {
+    match crate::handoff::import(&st, req).await {
+        Ok(r) => (StatusCode::CREATED, Json(serde_json::json!(r))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
