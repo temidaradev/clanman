@@ -153,6 +153,8 @@ impl DaemonState {
             status: SessionStatus::Running,
             created_at: now,
             last_activity_at: now,
+            pinned: false,
+            archived: false,
         };
 
         self.store.upsert_session(&session)?;
@@ -324,6 +326,8 @@ impl DaemonState {
             status: SessionStatus::Running,
             created_at: now,
             last_activity_at: now,
+            pinned: false,
+            archived: false,
         };
         self.store.upsert_session(&session)?;
         self.emit(DaemonEvent::SessionCreated {
@@ -383,6 +387,8 @@ impl DaemonState {
             status: SessionStatus::Running,
             created_at: now,
             last_activity_at: now,
+            pinned: false,
+            archived: false,
         };
         self.store.upsert_session(&session)?;
         if matches!(session.harness, HarnessKind::Claude) {

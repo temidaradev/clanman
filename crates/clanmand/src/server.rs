@@ -201,6 +201,12 @@ async fn update_session(
             session.model_override = new;
         }
     }
+    if let Some(pinned) = req.pinned {
+        session.pinned = pinned;
+    }
+    if let Some(archived) = req.archived {
+        session.archived = archived;
+    }
     if let Some(name) = req
         .name
         .map(|n| n.trim().to_string())

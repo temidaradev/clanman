@@ -42,6 +42,12 @@ pub struct Session {
     pub status: SessionStatus,
     pub created_at: DateTime<Utc>,
     pub last_activity_at: DateTime<Utc>,
+    /// Pinned to the top of the sidebar (synced across devices via the daemon).
+    #[serde(default)]
+    pub pinned: bool,
+    /// Hidden from the main list; the tmux session keeps running.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +78,10 @@ pub struct UpdateSessionRequest {
     pub harness: Option<HarnessKind>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

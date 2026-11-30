@@ -41,7 +41,16 @@ impl Store {
 
     fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch(
+        // Additive column migrations for existing databases (errors = already present).
+        let add_columns = |conn: &Connection| {
+            for sql in [
+                "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            ] {
+                let _ = conn.execute(sql, []);
+            }
+        };
+        let result = conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS sessions (
@@ -128,7 +137,9 @@ impl Store {
                 created_at TEXT NOT NULL
             );
             "#,
-        )?;
+        );
+        result?;
+        add_columns(&conn);
         Ok(())
     }
 
@@ -209,12 +220,16 @@ impl Store {
             r#"
             INSERT INTO sessions (
                 id, name, tmux_session, workspace_path, worktree_path, branch,
-                harness, profile_id, model_override, status_json, created_at, last_activity_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                harness, profile_id, model_override, status_json, created_at, last_activity_at,
+                pinned, archived
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 worktree_path = excluded.worktree_path,
                 branch = excluded.branch,
+                harness = excluded.harness,
+                pinned = excluded.pinned,
+                archived = excluded.archived,
                 profile_id = excluded.profile_id,
                 model_override = excluded.model_override,
                 status_json = excluded.status_json,
@@ -233,6 +248,8 @@ impl Store {
                 serde_json::to_string(&s.status)?,
                 s.created_at.to_rfc3339(),
                 s.last_activity_at.to_rfc3339(),
+                s.pinned,
+                s.archived,
             ],
         )?;
         Ok(())
@@ -241,7 +258,7 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at
+            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at, pinned, archived
              FROM sessions ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -267,6 +284,8 @@ impl Store {
                 last_activity_at: DateTime::parse_from_rfc3339(&last_activity_at)
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
+                pinned: r.get(12)?,
+                archived: r.get(13)?,
             })
         })?;
         let mut out = Vec::new();
