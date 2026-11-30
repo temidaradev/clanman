@@ -13,19 +13,23 @@ const COLUMN_W: f32 = 760.0;
 impl ClanmanApp {
     pub(super) fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.palette();
-        let turns: Vec<ChatTurn> = self
-            .active_chat
+        // A subagent transcript replaces the conversation (read-only, no composer).
+        let subagent = self
+            .viewing_subagent
             .as_ref()
+            .map(|id| self.subagents.iter().find(|a| &a.id == id).cloned());
+        let source = if subagent.is_some() {
+            self.subagent_chat.as_ref()
+        } else {
+            self.active_chat.as_ref()
+        };
+        let turns: Vec<ChatTurn> = source
             .map(|c| c.turns.clone())
             .unwrap_or_default()
             .into_iter()
             .filter(|turn| self.show_thinking || turn.role != ChatRole::Thinking)
             .collect();
-        let is_working = self
-            .active_chat
-            .as_ref()
-            .map(|c| c.is_working)
-            .unwrap_or(false);
+        let is_working = source.map(|c| c.is_working).unwrap_or(false) && subagent.is_none();
         let session = self
             .selected_session_id
             .and_then(|id| self.sessions.iter().find(|s| s.id == id));
@@ -69,6 +73,56 @@ impl ClanmanApp {
             .flex_col()
             .overflow_hidden()
             .bg(t.canvas())
+            // Subagent header: back to the conversation + what this agent is.
+            .when_some(subagent.clone(), |el, info| {
+                let (kind, desc, running, model) = match info {
+                    Some(a) => (
+                        a.agent_type.clone(),
+                        a.description.clone(),
+                        a.status == "running",
+                        a.model.clone(),
+                    ),
+                    None => ("agent".into(), String::new(), false, None),
+                };
+                el.child(
+                    div()
+                        .flex_none()
+                        .h(px(40.0))
+                        .px_4()
+                        .border_b_1()
+                        .border_color(t.border())
+                        .bg(t.panel())
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            ui::button("subagent-back", Some(IconName::ArrowLeft), "Conversation", ui::Btn::Ghost, &t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.viewing_subagent = None;
+                                    this.subagent_chat = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(ui::badge(kind, t.cyan(), &t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(t.text())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(desc),
+                        )
+                        .when_some(model, |el, m| el.child(ui::code_chip(m, &t)))
+                        .child(ui::status_pill(
+                            if running { "Running" } else { "Done" },
+                            if running { t.accent() } else { t.green() },
+                            &t,
+                        )),
+                )
+            })
             // Conversation column
             .child(
                 div()
@@ -112,8 +166,8 @@ impl ClanmanApp {
                             }),
                     ),
             )
-            // Floating composer
-            .child(
+            // Floating composer (hidden for read-only subagent transcripts)
+            .when(subagent.is_none(), |el| el.child(
                 div()
                     .flex_none()
                     .w_full()
@@ -197,7 +251,7 @@ impl ClanmanApp {
                                     ),
                             ),
                     ),
-            )
+            ))
     }
 }
 

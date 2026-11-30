@@ -85,6 +85,29 @@ impl ClanmanClient {
         None
     }
 
+    /// Subagents spawned by a session's agent (Claude Task/Agent tool).
+    pub async fn list_subagents(&self, id: Uuid) -> Result<Vec<clanman_protocol::SubagentInfo>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sessions/{id}/subagents", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// One subagent's transcript.
+    pub async fn subagent_chat(&self, id: Uuid, agent_id: &str) -> Result<SessionChatSnapshot> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/v1/sessions/{id}/subagents/{agent_id}",
+                self.base_url
+            ))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     /// Hosts on the signed-in account plus the account token (local daemon only).
     pub async fn remote_hosts(&self) -> Result<RemoteHostsResponse> {
         let resp = self

@@ -124,6 +124,10 @@ pub struct ClanmanApp {
     pub connecting_host: Option<String>,
     pub show_host_menu: bool,
     pub show_archived: bool,
+    /// Subagents of the selected session, and the one opened in the main column.
+    pub subagents: Vec<clanman_protocol::SubagentInfo>,
+    pub viewing_subagent: Option<String>,
+    pub subagent_chat: Option<SessionChatSnapshot>,
     pub input_sidebar_search: Entity<TextInput>,
     pub banner_set_at: Option<std::time::Instant>,
     pub show_theme_menu: bool,
@@ -285,6 +289,9 @@ impl ClanmanApp {
             connecting_host: None,
             show_host_menu: false,
             show_archived: false,
+            subagents: Vec::new(),
+            viewing_subagent: None,
+            subagent_chat: None,
             input_sidebar_search,
             banner_set_at: None,
             show_theme_menu: false,
@@ -428,6 +435,7 @@ impl ClanmanApp {
         let rt = self.rt.clone();
         let client = self.api_client();
         self.client = client.clone();
+        self.fetch_subagents(cx);
         if self
             .hosts_fetched_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
@@ -625,6 +633,9 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            self.subagents.clear();
+            self.viewing_subagent = None;
+            self.subagent_chat = None;
             // Auto-select Chat for structured streaming harnesses (claude, codex, agy)
             // and Terminal for interactive-only harnesses (autolith, opencode).
             self.session_view_mode = match session.harness {
@@ -700,6 +711,57 @@ impl ClanmanApp {
             Some(h) => ClanmanClient::with_token(h.base_url.clone(), h.token.clone()),
             None => ClanmanClient::new(self.base_url.clone()),
         }
+    }
+
+    /// Subagents of the selected Claude session, plus the open subagent's transcript.
+    pub fn fetch_subagents(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .filter(|s| matches!(s.harness, HarnessKind::Claude))
+            .cloned()
+        else {
+            return;
+        };
+        let viewing = self.viewing_subagent.clone();
+        let rt = self.rt.clone();
+        let client = self.api_client();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let list = client.list_subagents(session.id).await.ok();
+                    let chat = match &viewing {
+                        Some(aid) => client.subagent_chat(session.id, aid).await.ok(),
+                        None => None,
+                    };
+                    (list, chat)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.selected_session_id != Some(session.id) {
+                    return;
+                }
+                if let Ok((list, chat)) = res {
+                    if let Some(list) = list {
+                        app.subagents = list;
+                    }
+                    if app.viewing_subagent.is_some() && chat.is_some() {
+                        app.subagent_chat = chat;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_subagent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.viewing_subagent = Some(agent_id);
+        self.subagent_chat = None;
+        self.session_view_mode = SessionViewMode::Chat;
+        self.active_tab = ActiveTab::Sessions;
+        self.fetch_subagents(cx);
+        cx.notify();
     }
 
     /// Account hosts always come from the *local* daemon (it holds the token).

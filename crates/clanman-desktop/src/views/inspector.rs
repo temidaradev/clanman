@@ -82,8 +82,19 @@ impl ClanmanApp {
                             .child(
                                 ui::segment(
                                     "insp-harnesses",
-                                    Some(IconName::Bot),
-                                    "Agents",
+                                    Some(IconName::GitFork),
+                                    {
+                                        let running = self
+                                            .subagents
+                                            .iter()
+                                            .filter(|a| a.status == "running")
+                                            .count();
+                                        if running > 0 {
+                                            format!("Subagents {running}")
+                                        } else {
+                                            "Subagents".into()
+                                        }
+                                    },
                                     tab == InspectorTab::Harnesses,
                                     &t,
                                 )
@@ -100,7 +111,7 @@ impl ClanmanApp {
             .child(match tab {
                 InspectorTab::Diffs => self.render_diff_panel(cx).into_any_element(),
                 InspectorTab::Usage => self.render_usage_panel(cx).into_any_element(),
-                InspectorTab::Harnesses => self.render_harness_panel().into_any_element(),
+                InspectorTab::Harnesses => self.render_subagent_panel(cx).into_any_element(),
             })
     }
 
@@ -539,6 +550,116 @@ impl ClanmanApp {
             .into_any_element()
     }
 
+    /// Subagents spawned by the selected session: running first, then done.
+    fn render_subagent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        if self.subagents.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(ui::empty_state(
+                    IconName::GitFork,
+                    "No subagents",
+                    "When the agent delegates work (Claude's Task tool), each subagent shows up here with its own transcript.",
+                    &t,
+                ))
+                .into_any_element();
+        }
+        let mut list = self.subagents.clone();
+        list.sort_by_key(|a| (a.status != "running", std::cmp::Reverse(a.updated_at)));
+        let now = chrono::Utc::now();
+        div()
+            .id("subagent-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(list.into_iter().map(|a| {
+                let running = a.status == "running";
+                let ago = a
+                    .updated_at
+                    .map(|u| {
+                        let s = (now - u).num_seconds().max(0);
+                        match s {
+                            0..=59 => "now".to_string(),
+                            60..=3599 => format!("{}m ago", s / 60),
+                            3600..=86_399 => format!("{}h ago", s / 3600),
+                            _ => format!("{}d ago", s / 86_400),
+                        }
+                    })
+                    .unwrap_or_default();
+                let open = a.id.clone();
+                let viewing = self.viewing_subagent.as_deref() == Some(a.id.as_str());
+                div()
+                    .id(SharedString::from(format!("subagent-{}", a.id)))
+                    .p_2p5()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(viewing, |el| el.bg(t.elevated()))
+                    .when(!viewing, |el| el.hover(move |s| s.bg(t.surface())))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(if running {
+                                ui::icon(IconName::LoaderCircle, 13.0, t.accent())
+                                    .into_any_element()
+                            } else {
+                                ui::icon(IconName::CircleCheck, 13.0, t.green()).into_any_element()
+                            })
+                            .child(ui::badge(a.agent_type.clone(), t.cyan(), &t))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(t.text())
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(if a.description.is_empty() {
+                                        a.id.clone()
+                                    } else {
+                                        a.description.clone()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(21.0))
+                            .text_xs()
+                            .text_color(t.text_faint())
+                            .child(format!("{} tools · {}", a.tool_calls, ago)),
+                    )
+                    .when_some(a.last_text.clone(), |el, txt| {
+                        el.child(
+                            div()
+                                .pl(px(21.0))
+                                .text_xs()
+                                .text_color(t.text_muted())
+                                .max_h(px(34.0))
+                                .overflow_hidden()
+                                .child(txt.replace('\n', " ")),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_subagent(open.clone(), cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    #[allow(dead_code)]
     fn render_harness_panel(&self) -> impl IntoElement {
         let t = self.theme.palette();
         div()
