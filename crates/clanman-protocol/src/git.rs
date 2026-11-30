@@ -16,4 +16,14 @@ pub struct GitFileChange {
     pub status: String,
     pub insertions: u32,
     pub deletions: u32,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub untracked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitFilePatch {
+    pub path: String,
+    pub patch: String,
 }

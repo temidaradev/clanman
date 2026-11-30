@@ -4,13 +4,25 @@ use uuid::Uuid;
 
 use crate::HarnessKind;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalFormat {
+    YesNo,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Starting,
     Running,
     Idle,
-    NeedsAttention { reason: String },
+    NeedsAttention {
+        reason: String,
+        #[serde(default)]
+        prompt_snippet: String,
+        #[serde(default)]
+        response_format: Option<ApprovalFormat>,
+    },
     Exited { code: i32 },
 }
 

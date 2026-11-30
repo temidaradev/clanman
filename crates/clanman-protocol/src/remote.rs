@@ -2,6 +2,38 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncAccount {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDevice {
+    pub host_id: String,
+    pub hostname: String,
+    pub platform: String,
+    pub endpoints: Vec<String>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthStartResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthPollResponse {
+    pub completed: bool,
+    pub access_token: Option<String>,
+    pub account: Option<SyncAccount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteStatus {
     pub host_id: String,
     pub hostname: String,
@@ -10,6 +42,10 @@ pub struct RemoteStatus {
     pub cloudflare: CloudflareStatus,
     pub sync_connected: bool,
     pub sync_server_url: Option<String>,
+    #[serde(default)]
+    pub sync_account: Option<SyncAccount>,
+    #[serde(default)]
+    pub synced_devices: Vec<SyncDevice>,
     pub paired_devices_count: usize,
 }
 
