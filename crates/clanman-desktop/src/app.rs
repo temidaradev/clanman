@@ -3,8 +3,8 @@ use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
     CreateSessionRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT, GitDiffSummary, GitFilePatch,
     HarnessInfo, HarnessKind, OAuthStartResponse, Orchestration, OrchestrationDetail,
-    PairingPayload, ProviderProfile, RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest,
-    UsageOverview,
+    PairingPayload, ProviderProfile, RemoteHost, RemoteHostsResponse, RemoteStatus, Session,
+    SessionChatSnapshot, SpawnAgentRequest, UpdateSessionRequest, UsageOverview,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -51,6 +51,15 @@ pub struct WorkingTurn {
     pub since: std::time::Instant,
     pub verb: String,
     pub seed: u64,
+}
+
+/// Another machine's daemon this window is currently driving.
+#[derive(Clone)]
+pub struct ActiveHost {
+    pub host_id: String,
+    pub hostname: String,
+    pub base_url: String,
+    pub token: String,
 }
 
 pub struct AttachFailure {
@@ -105,6 +114,14 @@ pub struct ClanmanApp {
     pub orchestrations: Vec<Orchestration>,
     pub selected_orch: Option<OrchestrationDetail>,
     pub status_banner: Option<(String, bool)>,
+    /// Machines on the signed-in account (from the local daemon) and the one we drive.
+    pub hosts: Option<RemoteHostsResponse>,
+    pub hosts_fetched_at: Option<std::time::Instant>,
+    pub active_host: Option<ActiveHost>,
+    pub connecting_host: Option<String>,
+    pub show_host_menu: bool,
+    pub show_archived: bool,
+    pub input_sidebar_search: Entity<TextInput>,
     pub banner_set_at: Option<std::time::Instant>,
     pub show_theme_menu: bool,
 
@@ -207,6 +224,8 @@ impl ClanmanApp {
             cx.new(|cx| TextInput::new("in-spawn-title", "Agent title (e.g. Backend API)", "", cx));
         let input_spawn_task =
             cx.new(|cx| TextInput::new("in-spawn-task", "Task prompt for child agent...", "", cx));
+        let input_sidebar_search =
+            cx.new(|cx| TextInput::new("in-sidebar-search", "Search sessions", "", cx));
         let input_chat_prompt = cx.new(|cx| {
             TextInput::new("in-chat-prompt", "Ask your agent anything…", "", cx).borderless(true)
         });
@@ -251,6 +270,13 @@ impl ClanmanApp {
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
+            hosts: None,
+            hosts_fetched_at: None,
+            active_host: None,
+            connecting_host: None,
+            show_host_menu: false,
+            show_archived: false,
+            input_sidebar_search,
             banner_set_at: None,
             show_theme_menu: false,
             show_new_session_panel: false,
@@ -314,7 +340,7 @@ impl ClanmanApp {
                 .unwrap_or(false);
 
             let _ = this.update(cx, |app, cx| {
-                app.client = ClanmanClient::new(app.base_url.clone());
+                app.client = app.api_client();
                 if started {
                     app.set_banner("Auto-started local clanmand daemon.", false);
                 }
@@ -391,8 +417,14 @@ impl ClanmanApp {
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
-        let client = ClanmanClient::new(self.base_url.clone());
+        let client = self.api_client();
         self.client = client.clone();
+        if self
+            .hosts_fetched_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.refresh_hosts(cx);
+        }
         let requested_session_id = self.selected_session_id;
         let selected_orch_id = self.selected_orch.as_ref().map(|o| o.orchestration.id);
         // Usage is expensive (and cached by the daemon): poll it once a minute, not
@@ -625,7 +657,17 @@ impl ClanmanApp {
     ) {
         self.attach_failure = None;
         let palette = self.theme.palette();
-        match try_create_terminal(tmux_session.clone(), 112, 36, palette, cx) {
+        // Remote hosts stream their tmux session over the daemon's PTY WebSocket.
+        let remote_ws = self
+            .active_host
+            .as_ref()
+            .map(|_| self.api_client().pty_ws_url(session_id));
+        let result = match remote_ws {
+            Some(url) => TmuxTerminal::open_ws(&self.rt, url, tmux_session.clone(), 112, 36)
+                .map(|attached| cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx))),
+            None => try_create_terminal(tmux_session.clone(), 112, 36, palette, cx),
+        };
+        match result {
             Ok(term) => {
                 self.active_terminal = Some(term);
                 self.attach_failure = None;
@@ -640,6 +682,149 @@ impl ClanmanApp {
             }
         }
         cx.notify();
+    }
+
+    /// Client for whichever daemon this window drives: the local one, or another
+    /// machine on the account (authenticated with the account token).
+    pub fn api_client(&self) -> ClanmanClient {
+        match &self.active_host {
+            Some(h) => ClanmanClient::with_token(h.base_url.clone(), Some(h.token.clone())),
+            None => ClanmanClient::new(self.base_url.clone()),
+        }
+    }
+
+    /// Account hosts always come from the *local* daemon (it holds the token).
+    pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
+        self.hosts_fetched_at = Some(std::time::Instant::now());
+        let rt = self.rt.clone();
+        let local = ClanmanClient::new(self.base_url.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { local.remote_hosts().await }).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Ok(Ok(hosts)) = res {
+                    app.hosts = Some(hosts);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drive another machine (`Some`) or this one (`None`). Picks the first of
+    /// the host's endpoints that answers, then reloads everything from it.
+    pub fn switch_host(&mut self, target: Option<RemoteHost>, cx: &mut Context<Self>) {
+        self.show_host_menu = false;
+        let Some(host) = target.filter(|h| !h.is_self) else {
+            self.active_host = None;
+            self.reset_for_host_change(cx);
+            return;
+        };
+        let Some(token) = self.hosts.as_ref().and_then(|h| h.access_token.clone()) else {
+            self.set_banner("Sign in to Clanman Sync first (Remote & Sync).", true);
+            cx.notify();
+            return;
+        };
+        self.connecting_host = Some(host.hostname.clone());
+        cx.notify();
+        let endpoints: Vec<String> = host
+            .endpoints
+            .iter()
+            .filter(|e| !e.contains("127.0.0.1") && !e.contains("localhost"))
+            .cloned()
+            .collect();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move { ClanmanClient::pick_reachable_endpoint(&endpoints).await })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |app, cx| {
+                app.connecting_host = None;
+                match picked {
+                    Some(base_url) => {
+                        app.set_banner(
+                            format!("Connected to {} ({base_url})", host.hostname),
+                            false,
+                        );
+                        app.active_host = Some(ActiveHost {
+                            host_id: host.host_id.clone(),
+                            hostname: host.hostname.clone(),
+                            base_url,
+                            token,
+                        });
+                        app.reset_for_host_change(cx);
+                    }
+                    None => {
+                        app.set_banner(
+                            format!(
+                                "Couldn't reach {}. Is it online and on the same tailnet/LAN?",
+                                host.hostname
+                            ),
+                            true,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reset_for_host_change(&mut self, cx: &mut Context<Self>) {
+        self.selected_session_id = None;
+        self.sessions.clear();
+        self.active_terminal = None;
+        self.active_chat = None;
+        self.working = None;
+        self.active_diff = None;
+        self.active_diff_session_id = None;
+        self.active_file_patch = None;
+        self.selected_diff_file = None;
+        self.attach_failure = None;
+        self.usage = None;
+        self.usage_fetched_at = None;
+        self.client = self.api_client();
+        self.refresh_all(cx);
+        cx.notify();
+    }
+
+    /// Pin / archive a session (persisted by its daemon, so every device agrees).
+    pub fn update_session_flags(
+        &mut self,
+        id: Uuid,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            if let Some(p) = pinned {
+                s.pinned = p;
+            }
+            if let Some(a) = archived {
+                s.archived = a;
+            }
+        }
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        let req = UpdateSessionRequest {
+            pinned,
+            archived,
+            ..Default::default()
+        };
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.update_session(id, &req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !matches!(res, Ok(Ok(_))) {
+                    app.set_banner("Couldn't update the session.", true);
+                }
+                app.refresh_all(cx);
+            });
+        })
+        .detach();
     }
 
     /// Start/stop the animated working indicator to match the agent's state.
@@ -1348,10 +1533,11 @@ impl Render for ClanmanApp {
             .text_sm()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape"
-                    && (this.show_new_session_panel || this.show_theme_menu)
+                    && (this.show_new_session_panel || this.show_theme_menu || this.show_host_menu)
                 {
                     this.show_new_session_panel = false;
                     this.show_theme_menu = false;
+                    this.show_host_menu = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1369,6 +1555,9 @@ impl Render for ClanmanApp {
             )
             .when(self.inspector_open, |el| {
                 el.child(self.render_inspector(cx))
+            })
+            .when(self.show_host_menu, |el| {
+                el.child(self.render_host_menu(cx))
             })
             .when(self.show_theme_menu, |el| {
                 el.child(self.render_theme_menu(cx))

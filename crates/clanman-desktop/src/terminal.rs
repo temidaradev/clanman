@@ -6,7 +6,7 @@ use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
@@ -51,7 +51,7 @@ pub struct TmuxTerminal {
     tmux_session: String,
     term: Arc<Mutex<Term<VoidListener>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    resizer: Arc<Mutex<Resizer>>,
     focus_handle: FocusHandle,
     cols: u16,
     rows: u16,
@@ -64,13 +64,63 @@ pub struct TmuxTerminal {
     scroll_remainder: f32,
 }
 
+/// Resizes the far end of the terminal: the local PTY, or the remote one via a
+/// WebSocket control frame.
+type Resizer = Box<dyn Fn(u16, u16) + Send>;
+
+/// A connected terminal transport: bytes in, bytes out, and a resize hook.
 pub struct AttachedPty {
     tmux_session: String,
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty + Send>,
+    resizer: Resizer,
     cols: u16,
     rows: u16,
+}
+
+/// Blocking reader over chunks delivered on a channel (WebSocket → terminal).
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.pending.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.pending = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0), // connection closed
+            }
+        }
+        let n = buf.len().min(self.pending.len() - self.pos);
+        buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+enum WsOut {
+    Bytes(Vec<u8>),
+    Resize(u16, u16),
+}
+
+/// Writer that forwards keystrokes to the WebSocket task.
+struct ChannelWriter(tokio::sync::mpsc::UnboundedSender<WsOut>);
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .send(WsOut::Bytes(buf.to_vec()))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "terminal closed"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl TmuxTerminal {
@@ -110,12 +160,105 @@ impl TmuxTerminal {
 
         let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
+        let master = pair.master;
 
         Ok(AttachedPty {
             tmux_session,
             reader,
             writer,
-            master: pair.master,
+            resizer: Box::new(move |cols, rows| {
+                let _ = master.resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }),
+            cols,
+            rows,
+        })
+    }
+
+    /// Attach to a session on another machine through its daemon's PTY WebSocket
+    /// (`ws://host/api/v1/sessions/{id}/pty?token=…`). Binary frames carry raw
+    /// terminal bytes both ways; resizes go as `{"type":"resize",…}` text frames.
+    pub fn open_ws(
+        rt: &tokio::runtime::Runtime,
+        url: String,
+        tmux_session: String,
+        initial_cols: u16,
+        initial_rows: u16,
+    ) -> anyhow::Result<AttachedPty> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let cols = initial_cols.clamp(40, 260);
+        let rows = initial_rows.clamp(12, 120);
+        if url.starts_with("wss://") {
+            anyhow::bail!(
+                "TLS endpoints aren't supported for remote terminals yet; use the Tailscale or LAN address"
+            );
+        }
+        let (ws, _) = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    tokio_tungstenite::connect_async(url.as_str()),
+                )
+                .await
+            })
+            .map_err(|_| anyhow::anyhow!("timed out connecting to the remote terminal"))??;
+
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsOut>();
+        let (mut sink, mut stream) = ws.split();
+        let resize_frame = |cols: u16, rows: u16| {
+            Message::Text(
+                serde_json::json!({ "type": "resize", "cols": cols, "rows": rows })
+                    .to_string()
+                    .into(),
+            )
+        };
+        rt.spawn(async move {
+            let _ = sink.send(resize_frame(cols, rows)).await;
+            loop {
+                tokio::select! {
+                    incoming = stream.next() => match incoming {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            if in_tx.send(bytes.to_vec()).is_err() { break; }
+                        }
+                        Some(Ok(Message::Text(txt))) => {
+                            if in_tx.send(txt.as_bytes().to_vec()).is_err() { break; }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    },
+                    outgoing = out_rx.recv() => match outgoing {
+                        Some(WsOut::Bytes(b)) => {
+                            if sink.send(Message::Binary(b.into())).await.is_err() { break; }
+                        }
+                        Some(WsOut::Resize(c, r)) => {
+                            if sink.send(resize_frame(c, r)).await.is_err() { break; }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let _ = sink.close().await;
+        });
+
+        let resize_tx = out_tx.clone();
+        Ok(AttachedPty {
+            tmux_session,
+            reader: Box::new(ChannelReader {
+                rx: in_rx,
+                pending: Vec::new(),
+                pos: 0,
+            }),
+            writer: Box::new(ChannelWriter(out_tx)),
+            resizer: Box::new(move |c, r| {
+                let _ = resize_tx.send(WsOut::Resize(c, r));
+            }),
             cols,
             rows,
         })
@@ -169,7 +312,7 @@ impl TmuxTerminal {
             tmux_session: attached.tmux_session,
             term,
             writer: Arc::new(Mutex::new(attached.writer)),
-            master: Arc::new(Mutex::new(attached.master)),
+            resizer: Arc::new(Mutex::new(attached.resizer)),
             focus_handle: cx.focus_handle(),
             cols: attached.cols,
             rows: attached.rows,
@@ -207,13 +350,8 @@ impl TmuxTerminal {
         self.cols = new_cols;
         self.rows = new_rows;
 
-        if let Ok(master) = self.master.lock() {
-            let _ = master.resize(PtySize {
-                rows: new_rows,
-                cols: new_cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+        if let Ok(resize) = self.resizer.lock() {
+            resize(new_cols, new_rows);
         }
         if let Ok(mut term) = self.term.lock() {
             term.resize(SimpleSize {

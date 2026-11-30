@@ -3,8 +3,9 @@ use clanman_protocol::{
     AgentMessage, CliProxyAutoConfigResponse, CliProxyConnectRequest, CliProxyLoginRequest,
     CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, GitFilePatch,
     HarnessInfo, OAuthPollResponse, OAuthStartResponse, Orchestration, OrchestrationDetail,
-    OrchestrationNode, PairingPayload, ProviderProfile, RemoteStatus, SendAgentMessageRequest,
-    SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest, UsageOverview,
+    OrchestrationNode, PairingPayload, ProviderProfile, RemoteHostsResponse, RemoteStatus,
+    SendAgentMessageRequest, SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest,
+    UpdateSessionRequest, UsageOverview,
 };
 use reqwest::{Client, Response, header};
 use serde::de::DeserializeOwned;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 pub struct ClanmanClient {
     base_url: String,
     http: Client,
+    token: Option<String>,
 }
 
 impl ClanmanClient {
@@ -25,8 +27,11 @@ impl ClanmanClient {
     }
 
     pub fn with_token(base_url: impl Into<String>, auth_token: Option<String>) -> Self {
+        let auth_token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         let mut headers = header::HeaderMap::new();
-        if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty())
+        if let Some(tok) = auth_token.as_deref()
             && let Ok(val) = header::HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
         {
             headers.insert(header::AUTHORIZATION, val);
@@ -38,11 +43,67 @@ impl ClanmanClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
+            token: auth_token,
         }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The bearer token this client sends (used for `?token=` on WebSockets).
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// `ws://…/api/v1/sessions/{id}/pty?token=…` for this daemon.
+    pub fn pty_ws_url(&self, session_id: Uuid) -> String {
+        let ws_base = self
+            .base_url
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        match &self.token {
+            Some(t) => format!("{ws_base}/api/v1/sessions/{session_id}/pty?token={t}"),
+            None => format!("{ws_base}/api/v1/sessions/{session_id}/pty"),
+        }
+    }
+
+    /// First endpoint whose daemon answers `/api/v1/health` quickly, in order.
+    pub async fn pick_reachable_endpoint(endpoints: &[String]) -> Option<String> {
+        let probe = Client::builder()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+            .ok()?;
+        for ep in endpoints {
+            let base = ep.trim_end_matches('/');
+            if let Ok(resp) = probe.get(format!("{base}/api/v1/health")).send().await
+                && resp.status().is_success()
+            {
+                return Some(base.to_string());
+            }
+        }
+        None
+    }
+
+    /// Hosts on the signed-in account plus the account token (local daemon only).
+    pub async fn remote_hosts(&self) -> Result<RemoteHostsResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/remote/hosts", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Change model / profile / harness / pin / archive / name.
+    pub async fn update_session(&self, id: Uuid, req: &UpdateSessionRequest) -> Result<Session> {
+        let resp = self
+            .http
+            .patch(format!("{}/api/v1/sessions/{id}", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
     }
 
     async fn decode_json<T: DeserializeOwned>(resp: Response) -> Result<T> {

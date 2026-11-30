@@ -827,6 +827,19 @@ impl ClanmanApp {
                             &t,
                         ))
                         .children(synced_devices.into_iter().map(|d| {
+                            // Hosts (with online state) from the local daemon, keyed by id.
+                            let host = self
+                                .hosts
+                                .as_ref()
+                                .and_then(|h| h.hosts.iter().find(|x| x.host_id == d.host_id))
+                                .cloned();
+                            let is_self = host.as_ref().is_some_and(|h| h.is_self);
+                            let online = host.as_ref().is_some_and(|h| h.online);
+                            let driving = self
+                                .active_host
+                                .as_ref()
+                                .is_some_and(|a| a.host_id == d.host_id);
+                            let connect_id = SharedString::from(format!("connect-{}", d.host_id));
                             div()
                                 .flex()
                                 .items_center()
@@ -864,6 +877,36 @@ impl ClanmanApp {
                                         ),
                                 )
                                 .child(ui::badge(d.platform, t.text_muted(), &t))
+                                .child(ui::status_dot(
+                                    if online || is_self {
+                                        t.green()
+                                    } else {
+                                        t.text_faint()
+                                    },
+                                    false,
+                                ))
+                                .map(|el| {
+                                    if is_self {
+                                        el.child(ui::badge("This machine", t.accent(), &t))
+                                    } else if driving {
+                                        el.child(ui::badge("Connected", t.green(), &t))
+                                    } else {
+                                        el.when_some(host, |el, host| {
+                                            el.child(
+                                                ui::button(
+                                                    connect_id,
+                                                    Some(IconName::Plug),
+                                                    "Connect",
+                                                    Btn::Secondary,
+                                                    &t,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.switch_host(Some(host.clone()), cx);
+                                                })),
+                                            )
+                                        })
+                                    }
+                                })
                         })),
                 )
             });
