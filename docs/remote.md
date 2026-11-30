@@ -64,6 +64,26 @@ device. The app picks the first address that answers, then shows that machine's
 sessions. Chat, diffs, usage and model switching go to its daemon, and the
 terminal streams its tmux session over WebSocket.
 
+### On a home server (Linux, systemd)
+
+1. Get the binary. Either download it from a release (pick your CPU):
+
+   ```bash
+   curl -L https://github.com/temidaradev/clanman/releases/latest/download/clanman-0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+   # or …-aarch64-unknown-linux-gnu.tar.gz for ARM boards (Raspberry Pi etc.)
+   ```
+
+   or build it on the server. clanman-sync needs no GUI libraries:
+   `cargo build --release -p clanman-sync`. The release binaries are built on
+   Ubuntu 24.04, so older distros may need the source build.
+2. Put your `.env` (Clerk keys) on the server as `/etc/clanman-sync.env`
+   (`chmod 600`).
+3. Install the unit from [`deploy/clanman-sync.service`](../deploy/clanman-sync.service);
+   its header has the exact commands. Data goes to `/var/lib/clanman-sync`.
+4. With Tailscale on the server, every machine reaches it at
+   `http://<server-name>:7430`. Enter that in the app under
+   **Account & Devices → Advanced: self-hosted sync server**, then **Sign in**.
+
 ## Sign in with Google / GitHub (Clerk OAuth)
 
 The sync server can use [Clerk](https://clerk.com) for sign-in, replacing the
