@@ -25,16 +25,28 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
             let left = (100.0 - rl.used_percent).max(0.0);
             let window_label = format_window_minutes(rl.window_minutes);
             let reset_str = format_reset_countdown(rl.resets_at);
+            // Only a real countdown ("1d 12h") goes in `resets_in`; states like
+            // "resetting now" stay in the note.
+            let is_countdown = reset_str.starts_with(|c: char| c.is_ascii_digit());
+            let reset_phrase = if is_countdown {
+                format!("resets in {reset_str}")
+            } else {
+                reset_str.clone()
+            };
             (
                 Some(rl.used_percent),
-                Some(reset_str.clone()),
+                is_countdown.then_some(reset_str),
                 format!(
-                    "{:.0}% left ({:.0}% used of {window_label} window) · {reset_str}",
+                    "{:.0}% left ({:.0}% used of {window_label} window) · {reset_phrase}",
                     left, rl.used_percent
                 ),
             )
         }
-        None => (None, None, "No recent Codex session rate-limit data yet".into()),
+        None => (
+            None,
+            None,
+            "No recent Codex session rate-limit data yet".into(),
+        ),
     };
     providers.push(ProviderUsage {
         provider: "codex".into(),
@@ -55,7 +67,8 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         .iter()
         .filter(|s| s.harness.as_str() == "claude")
         .count() as u64;
-    let (cl_24h_in, cl_24h_out, cl_24h_cache) = sum_recent_claude_tokens(Duration::from_secs(86_400));
+    let (cl_24h_in, cl_24h_out, cl_24h_cache) =
+        sum_recent_claude_tokens(Duration::from_secs(86_400));
     let claude_note = if cl_24h_in + cl_24h_out + cl_24h_cache > 0 {
         format!(
             "Last 24h: {} in · {} out · {} cache read tokens",
@@ -95,7 +108,9 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         cost_usd: 0.0,
         used_percent: None,
         resets_in: None,
-        limit_note: format!("{agy_local} conversations · run `/usage` in agy for bucket reset timers"),
+        limit_note: format!(
+            "{agy_local} conversations · run `/usage` in agy for bucket reset timers"
+        ),
     });
 
     // 4. Autolith & OpenCode
@@ -164,6 +179,35 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         total_input_tokens,
         total_output_tokens,
         total_cost_usd,
+        generated_at: Some(Utc::now()),
+    }
+}
+
+/// How long a computed overview is served from cache. Collecting usage scans every
+/// recent Claude/Codex transcript on disk, so clients polling every few seconds
+/// must not trigger a full recompute each time.
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cached usage snapshot shared by all API clients.
+#[derive(Default)]
+pub struct UsageCache {
+    inner: tokio::sync::Mutex<Option<(std::time::Instant, UsageOverview)>>,
+}
+
+impl UsageCache {
+    /// Return the cached overview, recomputing when stale or when `force` is set.
+    /// The lock is held during recompute so concurrent callers share one scan.
+    pub async fn get(&self, state: &DaemonState, force: bool) -> UsageOverview {
+        let mut guard = self.inner.lock().await;
+        if !force
+            && let Some((at, overview)) = guard.as_ref()
+            && at.elapsed() < USAGE_CACHE_TTL
+        {
+            return overview.clone();
+        }
+        let fresh = collect_usage_overview(state).await;
+        *guard = Some((std::time::Instant::now(), fresh.clone()));
+        fresh
     }
 }
 
@@ -180,7 +224,7 @@ fn read_latest_codex_rate_limit() -> Option<CodexRateLimit> {
     }
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     collect_jsonl_recursive(&root, &mut files);
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
 
     for (_, path) in files.into_iter().take(6) {
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -197,22 +241,22 @@ fn read_latest_codex_rate_limit() -> Option<CodexRateLimit> {
                 .get("payload")
                 .and_then(|p| p.get("rate_limits"))
                 .or_else(|| val.get("rate_limits"));
-            if let Some(primary) = rl.and_then(|r| r.get("primary")) {
-                if let Some(used) = primary.get("used_percent").and_then(|v| v.as_f64()) {
-                    let window_minutes = primary
-                        .get("window_minutes")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(300);
-                    let resets_at = primary
-                        .get("resets_at")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    return Some(CodexRateLimit {
-                        used_percent: used,
-                        window_minutes,
-                        resets_at,
-                    });
-                }
+            if let Some(primary) = rl.and_then(|r| r.get("primary"))
+                && let Some(used) = primary.get("used_percent").and_then(|v| v.as_f64())
+            {
+                let window_minutes = primary
+                    .get("window_minutes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(300);
+                let resets_at = primary
+                    .get("resets_at")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                return Some(CodexRateLimit {
+                    used_percent: used,
+                    window_minutes,
+                    resets_at,
+                });
             }
         }
     }
@@ -226,7 +270,9 @@ fn sum_recent_claude_tokens(window: Duration) -> (u64, u64, u64) {
     if !root.is_dir() {
         return (0, 0, 0);
     }
-    let cutoff = SystemTime::now().checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+    let cutoff = SystemTime::now()
+        .checked_sub(window)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut files = Vec::new();
     collect_jsonl_recursive(&root, &mut files);
 
@@ -285,9 +331,9 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
 }
 
 fn format_window_minutes(mins: u64) -> String {
-    if mins >= 1440 && mins % 1440 == 0 {
+    if mins >= 1440 && mins.is_multiple_of(1440) {
         format!("{}d", mins / 1440)
-    } else if mins >= 60 && mins % 60 == 0 {
+    } else if mins >= 60 && mins.is_multiple_of(60) {
         format!("{}h", mins / 60)
     } else {
         format!("{mins}m")
@@ -308,12 +354,13 @@ fn format_reset_countdown(epoch_secs: i64) -> String {
     let days = diff / 86_400;
     let hours = (diff % 86_400) / 3600;
     let mins = (diff % 3600) / 60;
+    // Bare duration; UIs and the note add their own "resets in" wording.
     if days > 0 {
-        format!("resets in {days}d {hours}h")
+        format!("{days}d {hours}h")
     } else if hours > 0 {
-        format!("resets in {hours}h {mins}m")
+        format!("{hours}h {mins}m")
     } else {
-        format!("resets in {mins}m")
+        format!("{mins}m")
     }
 }
 

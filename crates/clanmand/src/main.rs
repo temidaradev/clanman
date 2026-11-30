@@ -3,6 +3,7 @@ mod chat_runner;
 mod cliproxy;
 mod git;
 mod harness;
+mod models;
 mod orchestrator;
 mod remote;
 mod server;

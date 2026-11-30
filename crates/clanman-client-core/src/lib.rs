@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clanman_protocol::{
     AgentMessage, CliProxyAutoConfigResponse, CliProxyConnectRequest, CliProxyLoginRequest,
     CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, GitFilePatch,
@@ -6,7 +6,7 @@ use clanman_protocol::{
     OrchestrationNode, PairingPayload, ProviderProfile, RemoteStatus, SendAgentMessageRequest,
     SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest, UsageOverview,
 };
-use reqwest::{header, Client, Response};
+use reqwest::{Client, Response, header};
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -26,10 +26,10 @@ impl ClanmanClient {
 
     pub fn with_token(base_url: impl Into<String>, auth_token: Option<String>) -> Self {
         let mut headers = header::HeaderMap::new();
-        if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
-            if let Ok(val) = header::HeaderValue::from_str(&format!("Bearer {}", tok.trim())) {
-                headers.insert(header::AUTHORIZATION, val);
-            }
+        if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty())
+            && let Ok(val) = header::HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
+        {
+            headers.insert(header::AUTHORIZATION, val);
         }
         let http = Client::builder()
             .default_headers(headers)
@@ -49,10 +49,10 @@ impl ClanmanClient {
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
-                    return Err(anyhow!("{msg}"));
-                }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(msg) = val.get("error").and_then(|v| v.as_str())
+            {
+                return Err(anyhow!("{msg}"));
             }
             let snippet = text.trim();
             if snippet.is_empty() {
@@ -70,10 +70,10 @@ impl ClanmanClient {
             return Ok(());
         }
         let text = resp.text().await.unwrap_or_default();
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
-                return Err(anyhow!("{msg}"));
-            }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(msg) = val.get("error").and_then(|v| v.as_str())
+        {
+            return Err(anyhow!("{msg}"));
         }
         Err(anyhow!("Daemon returned HTTP {status}"))
     }
@@ -87,10 +87,17 @@ impl ClanmanClient {
         Ok(resp.status().is_success())
     }
 
+    /// Usage overview (served from the daemon's ~30s cache).
     pub async fn usage_overview(&self) -> Result<UsageOverview> {
+        self.usage_overview_with(false).await
+    }
+
+    /// Usage overview; `refresh = true` forces the daemon to recompute it now.
+    pub async fn usage_overview_with(&self, refresh: bool) -> Result<UsageOverview> {
         let resp = self
             .http
             .get(format!("{}/api/v1/usage", self.base_url))
+            .query(&[("refresh", refresh)])
             .send()
             .await?;
         Self::decode_json(resp).await

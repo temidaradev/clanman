@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use base64::Engine;
 use chrono::{Duration, Utc};
 use clanman_protocol::{
@@ -73,7 +73,10 @@ impl RemoteManager {
         let sync_snap = self.sync.read().unwrap().clone();
 
         let (sync_connected, synced_devices) = if let Some(token) = &sync_snap.access_token {
-            match self.fetch_synced_devices(&sync_snap.server_url, token).await {
+            match self
+                .fetch_synced_devices(&sync_snap.server_url, token)
+                .await
+            {
                 Ok(devs) => (true, devs),
                 Err(_) => (false, Vec::new()),
             }
@@ -138,16 +141,16 @@ impl RemoteManager {
             return Err(anyhow!("OAuth poll failed: HTTP {}", resp.status()));
         }
         let polled: OAuthPollResponse = resp.json().await?;
-        if polled.completed {
-            if let Some(token) = polled.access_token.clone() {
-                {
-                    let mut guard = self.sync.write().unwrap();
-                    guard.access_token = Some(token.clone());
-                    guard.account = polled.account.clone();
-                }
-                // Immediately register this host so mobile/other devices can see it!
-                let _ = self.register_self_device(&url, &token).await;
+        if polled.completed
+            && let Some(token) = polled.access_token.clone()
+        {
+            {
+                let mut guard = self.sync.write().unwrap();
+                guard.access_token = Some(token.clone());
+                guard.account = polled.account.clone();
             }
+            // Immediately register this host so mobile/other devices can see it!
+            let _ = self.register_self_device(&url, &token).await;
         }
         Ok(polled)
     }
@@ -235,11 +238,7 @@ async fn detect_tailscale() -> TailscaleStatus {
     let Some(bin) = resolve_binary("tailscale") else {
         return TailscaleStatus::default();
     };
-    let out = match Command::new(bin)
-        .args(["status", "--json"])
-        .output()
-        .await
-    {
+    let out = match Command::new(bin).args(["status", "--json"]).output().await {
         Ok(o) if o.status.success() => o,
         _ => {
             return TailscaleStatus {
@@ -247,7 +246,7 @@ async fn detect_tailscale() -> TailscaleStatus {
                 running: false,
                 ipv4: None,
                 dns_name: None,
-            }
+            };
         }
     };
 

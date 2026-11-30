@@ -107,4 +107,30 @@ pub struct UsageOverview {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cost_usd: f64,
+    /// When the daemon computed this snapshot (it is cached server-side).
+    #[serde(default)]
+    pub generated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One source of models in the picker: a harness's native models, or CLIProxyAPI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelGroup {
+    pub id: String,
+    pub label: String,
+    /// Harness that runs these models natively; `None` = usable from any harness
+    /// (CLIProxyAPI routes every model through an OpenAI/Anthropic-compatible API).
+    pub harness: Option<crate::HarnessKind>,
+    /// Profile to select alongside a model from this group.
+    pub profile_id: String,
+    /// Installed + signed in (native) or proxy running (CLIProxyAPI).
+    pub available: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub models: Vec<String>,
+}
+
+/// `GET /api/v1/models`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCatalog {
+    pub groups: Vec<ModelGroup>,
 }

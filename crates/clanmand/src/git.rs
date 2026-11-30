@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clanman_protocol::{GitDiffSummary, GitFileChange, GitFilePatch};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,11 +23,7 @@ pub async fn current_branch(dir: &str) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 pub async fn create_worktree(
@@ -209,15 +205,18 @@ pub async fn file_patch(dir: &str, rel_path: &str) -> Result<GitFilePatch> {
 
     // 2. Fallback for repos with no HEAD commit yet: combine cached + working tree diff
     let mut combined = String::new();
-    for extra in [&["diff", "--cached", "--", rel_path][..], &["diff", "--", rel_path][..]] {
+    for extra in [
+        &["diff", "--cached", "--", rel_path][..],
+        &["diff", "--", rel_path][..],
+    ] {
         let mut args = vec!["-C", dir];
         args.extend_from_slice(extra);
-        if let Ok(out) = Command::new("git").args(&args).output().await {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if !s.trim().is_empty() {
-                    combined.push_str(&s);
-                }
+        if let Ok(out) = Command::new("git").args(&args).output().await
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if !s.trim().is_empty() {
+                combined.push_str(&s);
             }
         }
     }
@@ -273,20 +272,16 @@ async fn run_git_diff_all(dir: &str) -> String {
         .args(["-C", dir, "diff", "HEAD"])
         .output()
         .await
+        && out.status.success()
     {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).to_string();
-        }
+        return String::from_utf8_lossy(&out.stdout).to_string();
     }
     let mut combined = String::new();
-    for args in [
-        vec!["-C", dir, "diff", "--cached"],
-        vec!["-C", dir, "diff"],
-    ] {
-        if let Ok(out) = Command::new("git").args(&args).output().await {
-            if out.status.success() {
-                combined.push_str(&String::from_utf8_lossy(&out.stdout));
-            }
+    for args in [vec!["-C", dir, "diff", "--cached"], vec!["-C", dir, "diff"]] {
+        if let Ok(out) = Command::new("git").args(&args).output().await
+            && out.status.success()
+        {
+            combined.push_str(&String::from_utf8_lossy(&out.stdout));
         }
     }
     combined

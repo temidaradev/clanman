@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use base64::Engine;
 use clanman_protocol::{
     CliProxyAccount, CliProxyConnectRequest, CliProxyStatus, DEFAULT_CLIPROXY_PORT,
@@ -103,15 +103,15 @@ impl CliProxyManager {
         if !trimmed.is_empty() {
             guard.base_url = trimmed;
         }
-        if let Some(k) = &req.api_key {
-            if !k.trim().is_empty() {
-                guard.api_key = k.trim().to_string();
-            }
+        if let Some(k) = &req.api_key
+            && !k.trim().is_empty()
+        {
+            guard.api_key = k.trim().to_string();
         }
-        if let Some(mk) = &req.management_key {
-            if !mk.trim().is_empty() {
-                guard.management_key = Some(mk.trim().to_string());
-            }
+        if let Some(mk) = &req.management_key
+            && !mk.trim().is_empty()
+        {
+            guard.management_key = Some(mk.trim().to_string());
         }
         guard.clone()
     }
@@ -133,12 +133,12 @@ impl CliProxyManager {
 
         let running = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(json) = resp.json::<Value>().await {
-                    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
-                        for item in arr {
-                            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                                available_models.push(id.to_string());
-                            }
+                if let Ok(json) = resp.json::<Value>().await
+                    && let Some(arr) = json.get("data").and_then(|d| d.as_array())
+                {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            available_models.push(id.to_string());
                         }
                     }
                 }
@@ -254,7 +254,7 @@ impl CliProxyManager {
             other => {
                 return Err(anyhow!(
                     "unsupported CLIProxyAPI provider '{other}' (expected claude, codex, gemini, antigravity)"
-                ))
+                ));
             }
         };
         let bin = resolve_binary("cliproxyapi")
@@ -276,40 +276,40 @@ fn discover_local_config() -> Option<CliProxyConfig> {
     candidates.push(PathBuf::from("/usr/local/etc/cliproxyapi.conf"));
 
     for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) {
-                let host = doc
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && *s != "0.0.0.0")
-                    .unwrap_or("127.0.0.1");
-                let port = doc
-                    .get("port")
-                    .and_then(|v| v.as_u64())
-                    .map(|p| p as u16)
-                    .unwrap_or(DEFAULT_CLIPROXY_PORT);
-                let api_key = doc
-                    .get("api-keys")
-                    .and_then(|v| v.as_sequence())
-                    .and_then(|seq| seq.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("clanman-local-key")
-                    .to_string();
-                let management_key = doc
-                    .get("remote-management")
-                    .or_else(|| doc.get("management"))
-                    .and_then(|m| m.get("secret-key"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !s.starts_with("$2"))
-                    .map(ToString::to_string);
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw)
+        {
+            let host = doc
+                .get("host")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                .unwrap_or("127.0.0.1");
+            let port = doc
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .unwrap_or(DEFAULT_CLIPROXY_PORT);
+            let api_key = doc
+                .get("api-keys")
+                .and_then(|v| v.as_sequence())
+                .and_then(|seq| seq.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("clanman-local-key")
+                .to_string();
+            let management_key = doc
+                .get("remote-management")
+                .or_else(|| doc.get("management"))
+                .and_then(|m| m.get("secret-key"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with("$2"))
+                .map(ToString::to_string);
 
-                return Some(CliProxyConfig {
-                    base_url: format!("http://{host}:{port}"),
-                    api_key,
-                    management_key,
-                    detected_config_path: Some(path),
-                });
-            }
+            return Some(CliProxyConfig {
+                base_url: format!("http://{host}:{port}"),
+                api_key,
+                management_key,
+                detected_config_path: Some(path),
+            });
         }
     }
     None

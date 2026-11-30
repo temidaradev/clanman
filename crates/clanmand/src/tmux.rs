@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clanman_protocol::TMUX_SOCKET_NAME;
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -77,13 +77,7 @@ impl TmuxManager {
         // Keep pane visible if the harness exits so users can inspect crash logs.
         let _ = self
             .cmd()
-            .args([
-                "set-option",
-                "-t",
-                session_name,
-                "remain-on-exit",
-                "on",
-            ])
+            .args(["set-option", "-t", session_name, "remain-on-exit", "on"])
             .output()
             .await;
 
@@ -103,6 +97,15 @@ impl TmuxManager {
             .args(["set-option", "-t", session_name, "history-limit", "50000"])
             .output()
             .await;
+
+        // Theme-neutral status line (default bg + ANSI colours) instead of tmux's green bar.
+        for (opt, val) in clanman_protocol::TMUX_STYLE_OPTIONS {
+            let _ = self
+                .cmd()
+                .args(["set-option", "-q", "-t", session_name, opt, val])
+                .output()
+                .await;
+        }
 
         Ok(())
     }

@@ -1,10 +1,10 @@
 use anyhow::Result;
 use axum::{
+    Json,
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use base64::Engine;
 use rand::RngCore;
@@ -52,23 +52,21 @@ pub async fn require_auth(
     let expected = st.auth_token.as_str();
 
     // 1. Check Authorization: Bearer <token>
-    if let Some(auth_val) = req.headers().get(header::AUTHORIZATION) {
-        if let Ok(s) = auth_val.to_str() {
-            if let Some(token) = s.strip_prefix("Bearer ") {
-                if token.trim() == expected {
-                    return next.run(req).await;
-                }
-            }
-        }
+    if let Some(auth_val) = req.headers().get(header::AUTHORIZATION)
+        && let Ok(s) = auth_val.to_str()
+        && let Some(token) = s.strip_prefix("Bearer ")
+        && token.trim() == expected
+    {
+        return next.run(req).await;
     }
 
     // 2. Check ?token=<token> (convenient for WebSocket upgrades)
     if let Some(query) = req.uri().query() {
         for pair in query.split('&') {
-            if let Some(val) = pair.strip_prefix("token=") {
-                if val == expected {
-                    return next.run(req).await;
-                }
+            if let Some(val) = pair.strip_prefix("token=")
+                && val == expected
+            {
+                return next.run(req).await;
             }
         }
     }

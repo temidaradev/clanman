@@ -1,18 +1,21 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CreateOrchestrationRequest, CreateSessionRequest,
-    HarnessKind, SendAgentMessageRequest, Session, SpawnAgentRequest, DEFAULT_DAEMON_PORT,
+    DEFAULT_DAEMON_PORT, HarnessKind, SendAgentMessageRequest, Session, SpawnAgentRequest,
     TMUX_SOCKET_NAME,
 };
 use clap::{Parser, Subcommand};
-use qrcode::render::unicode;
 use qrcode::QrCode;
+use qrcode::render::unicode;
 use std::process::Command;
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(name = "clanman", about = "Clanman CLI — AI harness & orchestration control plane")]
+#[command(
+    name = "clanman",
+    about = "Clanman CLI — AI harness & orchestration control plane"
+)]
 struct Cli {
     /// Daemon base URL (defaults to CLANMAN_API_URL or http://127.0.0.1:7420)
     #[arg(long, env = "CLANMAN_API_URL")]
@@ -174,8 +177,8 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<10} {:<20} {:<10} {:<18} {:<16} {}",
-                "ID", "NAME", "HARNESS", "PROFILE", "STATUS", "TMUX"
+                "{:<10} {:<20} {:<10} {:<18} {:<16} TMUX",
+                "ID", "NAME", "HARNESS", "PROFILE", "STATUS"
             );
             for s in sessions {
                 let short_id = &s.id.simple().to_string()[..8];

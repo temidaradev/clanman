@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use clanman_protocol::{
     AgentMessage, AgentRole, CreateOrchestrationRequest, CreateSessionRequest, DaemonEvent,
@@ -14,12 +14,12 @@ use crate::state::DaemonState;
 /// Resolve the `clanman` CLI binary next to `clanmand` (or in PATH) so orchestrated agents
 /// can autonomously spawn child agents & subagents without manual PATH configuration.
 fn resolve_clanman_cli_bin() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("clanman");
-            if sibling.is_file() {
-                return sibling.display().to_string();
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("clanman");
+        if sibling.is_file() {
+            return sibling.display().to_string();
         }
     }
     "clanman".to_string()
@@ -145,8 +145,8 @@ impl DaemonState {
             }
 
             // Spawn an initial Verifier Subagent under the Builder so the 3-tier hierarchy is live immediately
-            if let Some(builder_id) = builder_session_id {
-                if let Ok((sub_node, sub_sess)) = self
+            if let Some(builder_id) = builder_session_id
+                && let Ok((sub_node, sub_sess)) = self
                     .spawn_orchestration_agent(
                         orch_id,
                         SpawnAgentRequest {
@@ -171,7 +171,6 @@ impl DaemonState {
                     ));
                     nodes.push(sub_node);
                 }
-            }
         }
 
         // Kick off the Chief's autonomous orchestration turn immediately
@@ -204,7 +203,10 @@ impl DaemonState {
             .profile_id
             .as_deref()
             .and_then(|pid| self.store.get_profile(pid).ok().flatten());
-        if matches!(chief_session.harness, HarnessKind::Claude | HarnessKind::Codex) {
+        if matches!(
+            chief_session.harness,
+            HarnessKind::Claude | HarnessKind::Codex
+        ) {
             let _ = crate::chat_runner::spawn_structured_turn(
                 self.clone(),
                 chief_session.clone(),
@@ -331,21 +333,21 @@ impl DaemonState {
         req: SendAgentMessageRequest,
     ) -> Result<AgentMessage> {
         let mut delivered = false;
-        if req.inject_to_tmux {
-            if let Some(target_session) = self.store.get_session(req.to_session_id)? {
-                let sender = req
-                    .from_session_id
-                    .map(|u| u.simple().to_string()[..8].to_string())
-                    .unwrap_or_else(|| "operator".into());
-                let line = format!("[CLANMAN MSG from {sender}]: {}", req.content);
-                if self
-                    .tmux
-                    .send_keys(&target_session.tmux_session, &line, true)
-                    .await
-                    .is_ok()
-                {
-                    delivered = true;
-                }
+        if req.inject_to_tmux
+            && let Some(target_session) = self.store.get_session(req.to_session_id)?
+        {
+            let sender = req
+                .from_session_id
+                .map(|u| u.simple().to_string()[..8].to_string())
+                .unwrap_or_else(|| "operator".into());
+            let line = format!("[CLANMAN MSG from {sender}]: {}", req.content);
+            if self
+                .tmux
+                .send_keys(&target_session.tmux_session, &line, true)
+                .await
+                .is_ok()
+            {
+                delivered = true;
             }
         }
 

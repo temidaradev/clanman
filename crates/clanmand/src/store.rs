@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clanman_protocol::{
-    AgentMessage, AgentRole, HarnessKind, Orchestration, OrchestrationNode, OrchestrationStatus,
-    ProviderBackend, ProviderProfile, ProxyProtocol, Session, SessionStatus,
-    DEFAULT_CLIPROXY_PORT,
+    AgentMessage, AgentRole, DEFAULT_CLIPROXY_PORT, HarnessKind, Orchestration, OrchestrationNode,
+    OrchestrationStatus, ProviderBackend, ProviderProfile, ProxyProtocol, Session, SessionStatus,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -187,7 +186,9 @@ impl Store {
     pub fn get_or_create_host_id(&self) -> Result<String> {
         let conn = self.conn.lock().unwrap();
         let existing: Option<String> = conn
-            .query_row("SELECT value FROM kv WHERE key = 'host_id'", [], |r| r.get(0))
+            .query_row("SELECT value FROM kv WHERE key = 'host_id'", [], |r| {
+                r.get(0)
+            })
             .ok();
         if let Some(id) = existing {
             return Ok(id);
@@ -362,6 +363,16 @@ impl Store {
         Ok(())
     }
 
+    /// Forget the agent conversation id (next chat turn starts a new conversation).
+    pub fn clear_provider_session_id(&self, session_id: Uuid) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM session_provider_ids WHERE session_id = ?1",
+            params![session_id.to_string()],
+        )?;
+        Ok(())
+    }
+
     // ---- Usage Tracking ----
 
     pub fn record_usage(
@@ -403,7 +414,15 @@ impl Store {
             let inp: i64 = r.get(2)?;
             let out: i64 = r.get(3)?;
             let cost: f64 = r.get(4)?;
-            Ok((p, (turns.max(0) as u64, inp.max(0) as u64, out.max(0) as u64, cost)))
+            Ok((
+                p,
+                (
+                    turns.max(0) as u64,
+                    inp.max(0) as u64,
+                    out.max(0) as u64,
+                    cost,
+                ),
+            ))
         })?;
         for row in rows {
             let (k, v) = row?;

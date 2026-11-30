@@ -1,5 +1,7 @@
-use anyhow::{anyhow, Result};
-use clanman_protocol::{ChatRole, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session};
+use anyhow::{Result, anyhow};
+use clanman_protocol::{
+    ChatRole, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::process::Stdio;
@@ -41,7 +43,9 @@ pub fn spawn_structured_turn(
     prompt: String,
 ) -> Result<()> {
     if state.chat.is_working(session.id) {
-        return Err(anyhow!("Agent is already processing a turn for this session."));
+        return Err(anyhow!(
+            "Agent is already processing a turn for this session."
+        ));
     }
 
     // Record the user message immediately
@@ -126,17 +130,55 @@ async fn run_claude_stream(
     profile: Option<&ProviderProfile>,
     prompt: &str,
 ) -> Result<()> {
+    let cwd = canonical_dir(
+        session
+            .worktree_path
+            .as_deref()
+            .unwrap_or(&session.workspace_path),
+    );
+
+    // The provider id is pre-assigned at session creation (the tmux TUI runs with
+    // `--session-id <id>`), but Claude only writes the transcript after its first
+    // message. Resuming a transcript that doesn't exist fails with "No conversation
+    // found", so only resume when it's on disk; otherwise start a fresh structured
+    // conversation, whose id is captured from the stream's `system` init event.
+    let resume_id = state
+        .store
+        .get_provider_session_id(session.id)
+        .filter(|id| claude_transcript_path(&cwd, id).is_some());
+
+    match run_claude_turn(state, session, profile, prompt, &cwd, resume_id.as_deref()).await {
+        Err(e) if resume_id.is_some() && e.to_string().contains("No conversation found") => {
+            // The transcript exists but Claude refused to resume it (e.g. it lives
+            // under a different config dir). Continue in a fresh conversation.
+            let _ = state.store.append_chat_turn(
+                session.id,
+                ChatRole::Status,
+                None,
+                "Couldn’t resume the previous conversation; continuing in a new one.",
+            );
+            run_claude_turn(state, session, profile, prompt, &cwd, None).await
+        }
+        other => other,
+    }
+}
+
+async fn run_claude_turn(
+    state: &DaemonState,
+    session: &Session,
+    profile: Option<&ProviderProfile>,
+    prompt: &str,
+    cwd: &str,
+    resume_id: Option<&str>,
+) -> Result<()> {
     let bin = resolve_binary("claude")
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "claude".into());
 
-    let cwd = session
-        .worktree_path
-        .as_deref()
-        .unwrap_or(&session.workspace_path);
-
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
+        // Keep PWD consistent with the real cwd (it would otherwise be the daemon's).
+        .env("PWD", cwd)
         .arg("-p")
         .arg(prompt)
         .arg("--output-format")
@@ -145,8 +187,8 @@ async fn run_claude_stream(
         .arg("--permission-mode")
         .arg("acceptEdits");
 
-    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
-        cmd.arg("--resume").arg(prev_id);
+    if let Some(id) = resume_id {
+        cmd.arg("--resume").arg(id);
     }
 
     let mut effective_model = session.model_override.clone();
@@ -273,10 +315,7 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                             }
                         }
                         "tool_use" => {
-                            let name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Tool");
+                            let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
                             let summary = format_tool_input(block.get("input"));
                             let _ = state.store.append_chat_turn(
                                 session_id,
@@ -300,12 +339,10 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                     .get("result")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Turn failed");
-                let _ = state.store.append_chat_turn(
-                    session_id,
-                    ChatRole::Status,
-                    Some("Error"),
-                    msg,
-                );
+                let _ =
+                    state
+                        .store
+                        .append_chat_turn(session_id, ChatRole::Status, Some("Error"), msg);
             } else {
                 let dur_ms = val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                 let cost_usd = val
@@ -470,17 +507,17 @@ async fn run_agy_stream(state: &DaemonState, session: &Session, prompt: &str) ->
                     if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
                         let _ = state.store.set_provider_session_id(session.id, cid);
                     }
-                    if !emitted_assistant {
-                        if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
-                            let trimmed_resp = resp.trim();
-                            if !trimmed_resp.is_empty() {
-                                let _ = state.store.append_chat_turn(
-                                    session.id,
-                                    ChatRole::Assistant,
-                                    None,
-                                    trimmed_resp,
-                                );
-                            }
+                    if !emitted_assistant
+                        && let Some(resp) = res.get("response").and_then(|v| v.as_str())
+                    {
+                        let trimmed_resp = resp.trim();
+                        if !trimmed_resp.is_empty() {
+                            let _ = state.store.append_chat_turn(
+                                session.id,
+                                ChatRole::Assistant,
+                                None,
+                                trimmed_resp,
+                            );
                         }
                     }
                     let dur = res
@@ -734,24 +771,9 @@ pub fn load_claude_jsonl_history(
     workspace_path: &str,
     provider_session_id: Option<&str>,
 ) -> Option<Vec<clanman_protocol::ChatTurn>> {
-    let home = dirs::home_dir()?;
-    let encoded = workspace_path.replace(['/', '.'], "-");
-    let project_dir = home.join(".claude").join("projects").join(&encoded);
-    if !project_dir.is_dir() {
-        return None;
-    }
-
-    let jsonl_path = if let Some(sid) = provider_session_id {
-        let exact = project_dir.join(format!("{sid}.jsonl"));
-        if exact.is_file() {
-            exact
-        } else {
-            latest_jsonl_in_dir(&project_dir)?
-        }
-    } else {
-        latest_jsonl_in_dir(&project_dir)?
-    };
-
+    // Only ever read this session's own transcript. Falling back to "newest
+    // transcript in the project" would show another session's conversation.
+    let jsonl_path = claude_transcript_path(workspace_path, provider_session_id?)?;
     let raw = std::fs::read_to_string(&jsonl_path).ok()?;
     let mut turns = Vec::new();
     for line in raw.lines() {
@@ -825,10 +847,8 @@ pub fn load_claude_jsonl_history(
                                 }
                             }
                             "tool_use" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Tool");
+                                let name =
+                                    block.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
                                 let summary = format_tool_input(block.get("input"));
                                 turns.push(clanman_protocol::ChatTurn {
                                     role: ChatRole::Tool,
@@ -845,28 +865,59 @@ pub fn load_claude_jsonl_history(
         }
     }
 
-    if turns.is_empty() {
-        None
-    } else {
-        Some(turns)
-    }
+    if turns.is_empty() { None } else { Some(turns) }
 }
 
-fn latest_jsonl_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-            best = Some((mtime, p));
-        }
+/// Resolve a workspace to the real directory Claude Code sees as its cwd:
+/// symlinks resolved (`/tmp` → `/private/tmp`) and no trailing slash.
+pub fn canonical_dir(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/".into()
+            } else {
+                trimmed.to_string()
+            }
+        })
+}
+
+/// Claude Code's per-project transcript directory: `<config>/projects/<cwd>` where
+/// every non-alphanumeric character of the cwd is replaced by `-`.
+fn claude_project_dir(workspace_path: &str) -> Option<std::path::PathBuf> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
+    let encoded: String = canonical_dir(workspace_path)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    Some(config_dir.join("projects").join(encoded))
+}
+
+/// Path of a Claude conversation transcript, if it exists on disk.
+pub fn claude_transcript_path(
+    workspace_path: &str,
+    provider_session_id: &str,
+) -> Option<std::path::PathBuf> {
+    let path = claude_project_dir(workspace_path)?.join(format!("{provider_session_id}.jsonl"));
+    path.is_file().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_dir_strips_trailing_slash_for_missing_paths() {
+        assert_eq!(canonical_dir("/no/such/dir/"), "/no/such/dir");
+        assert_eq!(canonical_dir("/"), "/");
     }
-    best.map(|(_, p)| p)
+
+    #[test]
+    fn project_dir_encodes_like_claude_code() {
+        let dir = claude_project_dir("/no/such/my.repo_v2/").unwrap();
+        assert!(dir.ends_with("projects/-no-such-my-repo-v2"));
+    }
 }

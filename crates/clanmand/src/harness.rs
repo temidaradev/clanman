@@ -32,10 +32,10 @@ impl HarnessRegistry {
         let mut custom = Vec::new();
         if let Some(cfg_dir) = dirs::config_dir() {
             let path = cfg_dir.join("clanman").join("harnesses.toml");
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(parsed) = toml::from_str::<HarnessesFile>(&raw) {
-                    custom = parsed.harnesses;
-                }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(parsed) = toml::from_str::<HarnessesFile>(&raw)
+            {
+                custom = parsed.harnesses;
             }
         }
         Self { custom }
@@ -183,8 +183,7 @@ impl HarnessRegistry {
                             // use ANTHROPIC_AUTH_TOKEN only for CLIProxyAPI compatibility.
                             env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
                         }
-                        (ProxyProtocol::OpenAi, _)
-                        | (ProxyProtocol::Auto, HarnessKind::Codex) => {
+                        (ProxyProtocol::OpenAi, _) | (ProxyProtocol::Auto, HarnessKind::Codex) => {
                             env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
                             env.insert("OPENAI_API_KEY".into(), api_key.clone());
                         }
@@ -301,8 +300,13 @@ fn detect_existing_login(kind: &HarnessKind) -> (bool, Option<String>) {
         HarnessKind::Autolith => {
             let candidates = [
                 home.join(".config").join("autolith").join("auth.json"),
-                home.join(".config").join("autolith").join("credentials.json"),
-                home.join(".local").join("share").join("autolith").join("auth.json"),
+                home.join(".config")
+                    .join("autolith")
+                    .join("credentials.json"),
+                home.join(".local")
+                    .join("share")
+                    .join("autolith")
+                    .join("auth.json"),
                 home.join(".autolith").join("auth.json"),
             ];
             if candidates.iter().any(|p| p.is_file()) {

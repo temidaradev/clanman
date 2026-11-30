@@ -1,12 +1,12 @@
 use axum::{
+    Json, Router,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post},
-    Json, Router,
 };
 use clanman_protocol::{
     CliProxyConnectRequest, CliProxyLoginRequest, CreateOrchestrationRequest, CreateSessionRequest,
@@ -14,7 +14,7 @@ use clanman_protocol::{
     SendKeysRequest, SendPromptRequest, SpawnAgentRequest,
 };
 use futures_util::{SinkExt, StreamExt};
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -30,11 +30,14 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/usage", get(usage_overview))
         .route("/api/v1/harnesses", get(list_harnesses))
+        .route("/api/v1/models", get(list_models))
         .route("/api/v1/harnesses/{kind}/login", post(harness_login))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/v1/sessions/{id}",
-            get(get_session).delete(delete_session),
+            get(get_session)
+                .patch(update_session)
+                .delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
@@ -51,7 +54,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/cliproxy/start", post(cliproxy_start))
         .route("/api/v1/cliproxy/stop", post(cliproxy_stop))
         .route("/api/v1/cliproxy/login-cmd", post(cliproxy_login_cmd))
-        .route("/api/v1/cliproxy/login-session", post(cliproxy_login_session))
+        .route(
+            "/api/v1/cliproxy/login-session",
+            post(cliproxy_login_session),
+        )
         .route("/api/v1/remote/status", get(remote_status))
         .route("/api/v1/remote/pair", post(create_pairing))
         .route("/api/v1/remote/oauth/start", post(remote_oauth_start))
@@ -83,12 +89,26 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "service": "clanmand" }))
 }
 
-async fn usage_overview(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
-    Json(crate::usage::collect_usage_overview(&st).await)
+#[derive(Deserialize)]
+struct UsageQuery {
+    /// `?refresh=true` bypasses the server-side cache (manual "Refresh" button).
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn usage_overview(
+    State(st): State<Arc<DaemonState>>,
+    Query(q): Query<UsageQuery>,
+) -> impl IntoResponse {
+    Json(st.usage_cache.get(&st, q.refresh).await)
 }
 
 async fn list_harnesses(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(st.harnesses.list())
+}
+
+async fn list_models(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(crate::models::catalog(&st).await)
 }
 
 async fn harness_login(
@@ -126,6 +146,83 @@ async fn create_session(
             Json(serde_json::json!({ "error": e.to_string() })),
         ),
     }
+}
+
+/// Change model / profile / chat harness. Takes effect on the next turn: every
+/// prompt re-reads the session, and Claude/Codex resume accepts a new model.
+async fn update_session(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::UpdateSessionRequest>,
+) -> impl IntoResponse {
+    let err = |code: StatusCode, msg: String| (code, Json(serde_json::json!({ "error": msg })));
+    let mut session = match st.store.get_session(id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "session not found".into()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if st.chat.is_working(id) {
+        return err(
+            StatusCode::CONFLICT,
+            "the agent is mid-turn; change the model once it finishes".into(),
+        );
+    }
+
+    let mut changes: Vec<String> = Vec::new();
+    if let Some(harness) = req.harness.filter(|h| *h != session.harness) {
+        let info = st.harnesses.list().into_iter().find(|h| h.kind == harness);
+        if !info.as_ref().is_some_and(|h| h.available) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("{} is not installed", harness.display_name()),
+            );
+        }
+        // A different CLI can't resume the previous agent's conversation.
+        let _ = st.store.clear_provider_session_id(id);
+        changes.push(format!("agent → {}", harness.display_name()));
+        session.harness = harness;
+    }
+    if let Some(pid) = req
+        .profile_id
+        .filter(|p| session.profile_id.as_deref() != Some(p))
+    {
+        if !matches!(st.store.get_profile(&pid), Ok(Some(_))) {
+            return err(StatusCode::BAD_REQUEST, format!("unknown profile {pid}"));
+        }
+        changes.push(format!("profile → {pid}"));
+        session.profile_id = Some(pid);
+    }
+    if let Some(model) = req.model_override {
+        let model = model.trim().to_string();
+        let new = (!model.is_empty()).then_some(model);
+        if new != session.model_override {
+            changes.push(format!("model → {}", new.as_deref().unwrap_or("default")));
+            session.model_override = new;
+        }
+    }
+    if let Some(name) = req
+        .name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+    {
+        session.name = name;
+    }
+
+    if let Err(e) = st.store.upsert_session(&session) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if !changes.is_empty() {
+        let _ = st.store.append_chat_turn(
+            id,
+            clanman_protocol::ChatRole::Status,
+            Some("Settings"),
+            &format!("Switched {}", changes.join(" · ")),
+        );
+    }
+    st.emit(clanman_protocol::DaemonEvent::SessionUpdated {
+        session: session.clone(),
+    });
+    (StatusCode::OK, Json(serde_json::json!(session)))
 }
 
 async fn get_session(
@@ -228,17 +325,16 @@ async fn session_chat(
     let session = st.store.get_session(id).ok().flatten();
     let mut turns = st.store.list_chat_turns(id).unwrap_or_default();
 
-    if let Some(s) = &session {
-        if matches!(s.harness, clanman_protocol::HarnessKind::Claude) {
-            let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
-            let prov_id = st.store.get_provider_session_id(id);
-            if let Some(jsonl_turns) =
-                crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
-            {
-                if jsonl_turns.len() >= turns.len() {
-                    turns = jsonl_turns;
-                }
-            }
+    if let Some(s) = &session
+        && matches!(s.harness, clanman_protocol::HarnessKind::Claude)
+    {
+        let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
+        let prov_id = st.store.get_provider_session_id(id);
+        if let Some(jsonl_turns) =
+            crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
+            && jsonl_turns.len() >= turns.len()
+        {
+            turns = jsonl_turns;
         }
     }
 
@@ -261,7 +357,10 @@ async fn capture_pane(
         );
     };
     match st.tmux.capture_pane(&session.tmux_session, 200).await {
-        Ok(content) => (StatusCode::OK, Json(serde_json::json!({ "content": content }))),
+        Ok(content) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "content": content })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -439,10 +538,10 @@ async fn remote_oauth_start(
     State(st): State<Arc<DaemonState>>,
     Json(body): Json<OAuthStartBody>,
 ) -> impl IntoResponse {
-    if let Some(u) = &body.sync_url {
-        if !u.trim().is_empty() {
-            let _ = st.store.set_kv("sync_server_url", u.trim());
-        }
+    if let Some(u) = &body.sync_url
+        && !u.trim().is_empty()
+    {
+        let _ = st.store.set_kv("sync_server_url", u.trim());
     }
     match st.remote.oauth_start(body.sync_url).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
@@ -468,10 +567,10 @@ async fn remote_oauth_poll(
                 if let Some(tok) = &resp.access_token {
                     let _ = st.store.set_kv("sync_access_token", tok);
                 }
-                if let Some(acct) = &resp.account {
-                    if let Ok(json) = serde_json::to_string(acct) {
-                        let _ = st.store.set_kv("sync_account_json", &json);
-                    }
+                if let Some(acct) = &resp.account
+                    && let Ok(json) = serde_json::to_string(acct)
+                {
+                    let _ = st.store.set_kv("sync_account_json", &json);
                 }
             }
             (StatusCode::OK, Json(serde_json::json!(resp)))
@@ -568,20 +667,17 @@ async fn send_agent_message(
 
 // ---- WebSockets ----
 
-async fn events_ws(
-    State(st): State<Arc<DaemonState>>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+async fn events_ws(State(st): State<Arc<DaemonState>>, ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_events_ws(st, socket))
 }
 
 async fn handle_events_ws(st: Arc<DaemonState>, mut socket: WebSocket) {
     let mut rx = st.events_tx.subscribe();
     while let Ok(event) = rx.recv().await {
-        if let Ok(text) = serde_json::to_string(&event) {
-            if socket.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
+        if let Ok(text) = serde_json::to_string(&event)
+            && socket.send(Message::Text(text.into())).await.is_err()
+        {
+            break;
         }
     }
 }
@@ -663,15 +759,15 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
                 let _ = writer.flush();
             }
             Message::Text(txt) => {
-                if let Ok(ctrl) = serde_json::from_str::<PtyControlMessage>(&txt) {
-                    if let PtyControlMessage::Resize { cols, rows } = ctrl {
-                        let _ = master.resize(PtySize {
-                            rows,
-                            cols,
-                            pixel_width: 0,
-                            pixel_height: 0,
-                        });
-                    }
+                if let Ok(ctrl) = serde_json::from_str::<PtyControlMessage>(&txt)
+                    && let PtyControlMessage::Resize { cols, rows } = ctrl
+                {
+                    let _ = master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
                 }
             }
             Message::Close(_) => break,

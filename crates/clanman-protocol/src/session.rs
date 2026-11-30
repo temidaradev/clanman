@@ -23,7 +23,9 @@ pub enum SessionStatus {
         #[serde(default)]
         response_format: Option<ApprovalFormat>,
     },
-    Exited { code: i32 },
+    Exited {
+        code: i32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +55,23 @@ pub struct CreateSessionRequest {
     pub use_worktree: bool,
     pub worktree_branch: Option<String>,
     pub initial_prompt: Option<String>,
+}
+
+/// `PATCH /api/v1/sessions/{id}`: change how future turns run. Every field is optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSessionRequest {
+    /// New model id; an empty string clears the override (harness default).
+    #[serde(default)]
+    pub model_override: Option<String>,
+    /// Provider profile (e.g. `native`, `cliproxy-default`).
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Harness used for structured chat turns. Switching starts a new conversation
+    /// in that harness; the session's tmux TUI keeps running the original one.
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

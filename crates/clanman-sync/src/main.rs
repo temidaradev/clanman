@@ -1,10 +1,10 @@
 use anyhow::Result;
 use axum::{
+    Form, Json, Router,
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
-    Form, Json, Router,
 };
 use chrono::{Duration, Utc};
 use clanman_protocol::{OAuthPollResponse, OAuthStartResponse, SyncAccount, SyncDevice};

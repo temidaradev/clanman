@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use clanman_protocol::{
     ApprovalFormat, CliProxyAutoConfigResponse, CliProxyConnectRequest, CreateSessionRequest,
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::chat_runner::ChatTracker;
 use crate::cliproxy::CliProxyManager;
 use crate::git;
-use crate::harness::{resolve_binary, HarnessRegistry, OrchestrationLaunchCtx};
+use crate::harness::{HarnessRegistry, OrchestrationLaunchCtx, resolve_binary};
 use crate::remote::RemoteManager;
 use crate::store::Store;
 use crate::tmux::TmuxManager;
@@ -26,6 +26,7 @@ pub struct DaemonState {
     pub cliproxy: CliProxyManager,
     pub remote: RemoteManager,
     pub chat: ChatTracker,
+    pub usage_cache: crate::usage::UsageCache,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub api_base_url: String,
     pub auth_token: String,
@@ -67,6 +68,7 @@ impl DaemonState {
             cliproxy,
             remote,
             chat: ChatTracker::default(),
+            usage_cache: Default::default(),
             events_tx,
             api_base_url: format!("http://127.0.0.1:{port}"),
             auth_token,
@@ -96,6 +98,9 @@ impl DaemonState {
         if !Path::new(&workspace_path).exists() {
             return Err(anyhow!("workspace path does not exist: {workspace_path}"));
         }
+        // Store a canonical path (no trailing slash, symlinks resolved) so project
+        // grouping and agent transcript lookups agree with the agent's real cwd.
+        let workspace_path = crate::chat_runner::canonical_dir(&workspace_path);
 
         let (effective_cwd, worktree_path, branch) =
             if req.use_worktree && git::is_git_repo(&workspace_path).await {
@@ -172,10 +177,8 @@ impl DaemonState {
     pub async fn kill_session(&self, id: Uuid, remove_worktree: bool) -> Result<()> {
         if let Some(session) = self.store.get_session(id)? {
             self.tmux.kill_session(&session.tmux_session).await?;
-            if remove_worktree {
-                if let Some(wt) = &session.worktree_path {
-                    let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;
-                }
+            if remove_worktree && let Some(wt) = &session.worktree_path {
+                let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;
             }
             self.store.delete_session(id)?;
             self.emit(DaemonEvent::SessionRemoved { session_id: id });
@@ -276,9 +279,8 @@ impl DaemonState {
             HarnessKind::Custom(name) => (name.as_str(), "login"),
         };
 
-        let bin = resolve_binary(bin_name).ok_or_else(|| {
-            anyhow!("'{bin_name}' is not installed or not found in PATH.")
-        })?;
+        let bin = resolve_binary(bin_name)
+            .ok_or_else(|| anyhow!("'{bin_name}' is not installed or not found in PATH."))?;
         let bin_str = bin.display().to_string();
 
         let id = Uuid::new_v4();
@@ -349,7 +351,9 @@ impl DaemonState {
             let login_cmd = CliProxyManager::login_command(provider)?;
             (
                 format!("CLIProxy OAuth ({provider})"),
-                format!("sh -lc \"{login_cmd}; echo ''; echo 'OAuth finished. Press Enter to close.'; read\""),
+                format!(
+                    "sh -lc \"{login_cmd}; echo ''; echo 'OAuth finished. Press Enter to close.'; read\""
+                ),
             )
         };
 
@@ -404,8 +408,7 @@ impl DaemonState {
                     };
                 } else {
                     let tail = self.tmux.capture_pane(&session.tmux_session, 15).await?;
-                    if let Some((reason, snippet, response_format)) =
-                        detect_attention_prompt(&tail)
+                    if let Some((reason, snippet, response_format)) = detect_attention_prompt(&tail)
                     {
                         session.status = SessionStatus::NeedsAttention {
                             reason: reason.clone(),
@@ -459,15 +462,15 @@ fn sanitize_slug(s: &str) -> String {
 }
 
 fn expand_path(raw: &str) -> String {
-    if let Some(stripped) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped).display().to_string();
-        }
+    if let Some(stripped) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(stripped).display().to_string();
     }
-    if raw == "." {
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd.display().to_string();
-        }
+    if raw == "."
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.display().to_string();
     }
     raw.to_string()
 }
@@ -481,7 +484,15 @@ fn detect_attention_prompt(tail: &str) -> Option<(String, String, Option<Approva
     if non_empty.is_empty() {
         return None;
     }
-    let recent: Vec<&str> = non_empty.iter().rev().take(6).copied().collect::<Vec<_>>().into_iter().rev().collect();
+    let recent: Vec<&str> = non_empty
+        .iter()
+        .rev()
+        .take(6)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     let snippet = recent.join("\n");
     let lower = snippet.to_ascii_lowercase();
 
