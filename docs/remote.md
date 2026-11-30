@@ -64,6 +64,36 @@ device. The app picks the first address that answers, then shows that machine's
 sessions. Chat, diffs, usage and model switching go to its daemon, and the
 terminal streams its tmux session over WebSocket.
 
+## Sign in with Google / GitHub (Clerk OAuth)
+
+The sync server can use [Clerk](https://clerk.com) for sign-in, replacing the
+email + password form. Approving a device then shows Clerk's sign-in widget with
+whichever providers you enable. The server verifies Clerk's session token
+against your instance's public keys (JWKS) and issues its own long-lived device
+token, so daemons and apps never talk to Clerk.
+
+1. In the Clerk dashboard, create an application and enable providers
+   (**User & Authentication → Social connections**: Google, GitHub, …).
+2. Copy the keys from **API Keys** and start the sync server with them:
+
+   ```bash
+   CLERK_PUBLISHABLE_KEY=pk_live_... \
+   CLERK_SECRET_KEY=sk_live_... \
+   cargo run --release -p clanman-sync
+   ```
+
+   - `CLERK_PUBLISHABLE_KEY` (required) turns Clerk on. The Frontend API host
+     and JWKS URL are derived from it; override with `CLERK_FRONTEND_API` if
+     you use a custom domain.
+   - `CLERK_SECRET_KEY` (optional, recommended) lets the server read your email
+     and name for the account; without it, accounts are named by Clerk user ID.
+     Keep it in the environment or a secrets manager, never in the repo.
+3. **Production instances** (`pk_live_…`) only work on the domain you
+   configure in Clerk, so host the sync server on that domain, e.g.
+   `https://sync.example.com`. **Development instances** (`pk_test_…`) also work
+   on `localhost` and other development origins.
+4. Lock sign-ups after your account exists: `CLANMAN_SYNC_ALLOW_SIGNUP=false`.
+
 ## How access is checked
 
 - Local apps use the machine's own `auth.token`.

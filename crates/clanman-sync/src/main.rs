@@ -8,6 +8,8 @@
 //! State (accounts with argon2 password hashes, tokens, devices) is persisted to
 //! `<data dir>/clanman-sync/state.json`, so restarts keep everyone signed in.
 
+mod clerk;
+
 use anyhow::Result;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -61,6 +63,8 @@ struct SyncState {
     state_path: PathBuf,
     pending: RwLock<HashMap<String, PendingAuth>>,
     data: RwLock<Persisted>,
+    /// Clerk OAuth sign-in, when `CLERK_PUBLISHABLE_KEY` is configured.
+    clerk: Option<clerk::ClerkConfig>,
 }
 
 impl SyncState {
@@ -134,7 +138,12 @@ async fn main() -> Result<()> {
         state_path,
         pending: RwLock::new(HashMap::new()),
         data: RwLock::new(data),
+        clerk: clerk::ClerkConfig::from_env(),
     });
+    match &state.clerk {
+        Some(c) => info!("Clerk sign-in enabled ({})", c.frontend_api),
+        None => info!("Clerk not configured; using email + password sign-in"),
+    }
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
@@ -144,6 +153,7 @@ async fn main() -> Result<()> {
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/oauth/authorize", get(oauth_authorize_page))
         .route("/oauth/approve", post(oauth_approve))
+        .route("/oauth/approve-clerk", post(oauth_approve_clerk))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices", get(list_devices))
         .layer(CorsLayer::permissive())
@@ -269,6 +279,14 @@ async fn oauth_authorize_page(
             "<p>This sign-in code is invalid or has expired. Start again from Clanman.</p>",
         ));
     };
+    if let Some(clerk) = &st.clerk {
+        return Html(clerk_page(
+            &clerk.publishable_key,
+            &clerk.frontend_api,
+            &code,
+            &hostname,
+        ));
+    }
     let signup_hint = if st.allow_signup {
         "First time? Pick a password and an account is created for you."
     } else {
@@ -416,6 +434,114 @@ async fn oauth_approve(
     ))
 }
 
+#[derive(Deserialize)]
+struct ClerkApproveReq {
+    user_code: String,
+    token: String,
+}
+
+/// Approve a pending device with a verified Clerk session token.
+async fn oauth_approve_clerk(
+    State(st): State<Arc<SyncState>>,
+    Json(req): Json<ClerkApproveReq>,
+) -> impl IntoResponse {
+    let fail = |code: StatusCode, msg: &str| {
+        (code, Json(serde_json::json!({ "error": msg }))).into_response()
+    };
+    let Some(clerk) = &st.clerk else {
+        return fail(StatusCode::NOT_FOUND, "Clerk sign-in is not configured");
+    };
+    let user = match clerk.verify(&req.token).await {
+        Ok(u) => u,
+        Err(e) => {
+            warn!("Clerk verification failed: {e:#}");
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "Couldn't verify your Clerk session",
+            );
+        }
+    };
+    let account_id = format!("clerk-{}", user.id);
+    let account = {
+        let mut data = st.data.write().unwrap();
+        let existing = data.accounts.get(&account_id).map(|a| a.account.clone());
+        match existing {
+            Some(mut acct) => {
+                // Keep profile details fresh.
+                if let Some(e) = &user.email {
+                    acct.email = e.clone();
+                }
+                if let Some(n) = &user.name {
+                    acct.name = n.clone();
+                }
+                if let Some(stored) = data.accounts.get_mut(&account_id) {
+                    stored.account = acct.clone();
+                }
+                acct
+            }
+            None => {
+                if !st.allow_signup {
+                    return fail(
+                        StatusCode::FORBIDDEN,
+                        "This sync server doesn't accept new accounts",
+                    );
+                }
+                let acct = SyncAccount {
+                    id: account_id.clone(),
+                    email: user.email.clone().unwrap_or_default(),
+                    name: user
+                        .name
+                        .clone()
+                        .or_else(|| user.email.clone())
+                        .unwrap_or_else(|| "Clanman user".into()),
+                    provider: "clerk".into(),
+                };
+                data.accounts.insert(
+                    account_id.clone(),
+                    StoredAccount {
+                        account: acct.clone(),
+                        // OAuth accounts have no password; argon2 never matches "".
+                        password_hash: String::new(),
+                    },
+                );
+                info!("created Clerk account {account_id}");
+                acct
+            }
+        }
+    };
+
+    let token = format!(
+        "cmsync_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
+    let approved = {
+        let mut pending = st.pending.write().unwrap();
+        match pending.values_mut().find(|p| p.user_code == req.user_code) {
+            Some(p) if p.expires_at > Utc::now() => {
+                p.approved_token = Some(token.clone());
+                p.approved_account = Some(account.clone());
+                true
+            }
+            _ => false,
+        }
+    };
+    if !approved {
+        return fail(
+            StatusCode::GONE,
+            "This sign-in code expired. Start again from Clanman.",
+        );
+    }
+    st.data
+        .write()
+        .unwrap()
+        .tokens
+        .insert(token, account.id.clone());
+    st.save();
+    Json(serde_json::json!({ "ok": true, "email": account.email, "name": account.name }))
+        .into_response()
+}
+
 // ---- Device registry -----------------------------------------------------------------
 
 async fn register_device(
@@ -469,6 +595,56 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// Approval page backed by Clerk's hosted sign-in widget (OAuth providers).
+fn clerk_page(publishable_key: &str, frontend_api: &str, code: &str, hostname: &str) -> String {
+    let body = r#"<p>Allow <strong>__HOST__</strong> to join your Clanman account. Every device on the account can see and drive this machine's sessions.</p>
+<div class="code">__CODE__</div>
+<div id="clerk-signin"></div>
+<p id="who" class="faint"></p>
+<button id="connect" hidden>Connect device</button>
+<p id="status" class="faint"></p>
+<script async crossorigin="anonymous" data-clerk-publishable-key="__PK__"
+  src="https://__FAPI__/npm/@clerk/clerk-js@5/dist/clerk.browser.js" type="text/javascript"></script>
+<script>
+window.addEventListener("load", async () => {
+  const status = document.getElementById("status");
+  const who = document.getElementById("who");
+  const connect = document.getElementById("connect");
+  const mount = document.getElementById("clerk-signin");
+  try { await window.Clerk.load(); } catch (e) { status.textContent = "Couldn't load Clerk: " + e; return; }
+  const render = () => {
+    if (!window.Clerk.user) {
+      connect.hidden = true; who.textContent = "";
+      window.Clerk.mountSignIn(mount, { forceRedirectUrl: location.href, signUpForceRedirectUrl: location.href });
+      return;
+    }
+    try { window.Clerk.unmountSignIn(mount); } catch (_) {}
+    const u = window.Clerk.user;
+    who.textContent = "Signed in as " + ((u.primaryEmailAddress && u.primaryEmailAddress.emailAddress) || u.username || u.id);
+    connect.hidden = false;
+  };
+  render();
+  window.Clerk.addListener(render);
+  connect.onclick = async () => {
+    connect.disabled = true; status.textContent = "Connecting…";
+    const token = await window.Clerk.session.getToken();
+    const r = await fetch("/oauth/approve-clerk", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_code: "__CODE__", token }) });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      document.querySelector(".card").innerHTML = '<div class="brand"><div class="logo"></div>Clanman</div><h1>Device connected</h1><p>Signed in as <strong>' +
+        (j.email || j.name || "you") + "</strong>. You can close this tab and return to Clanman.</p>";
+    } else { status.textContent = j.error || "Sign-in failed"; connect.disabled = false; }
+  };
+});
+</script>"#
+        .replace("__HOST__", &html_escape(hostname))
+        .replace("__CODE__", &html_escape(code))
+        .replace("__PK__", &html_escape(publishable_key))
+        .replace("__FAPI__", &html_escape(frontend_api));
+    page("Connect a device", &body)
 }
 
 /// Minimal page in the Clanman design tokens (Midnight theme).
