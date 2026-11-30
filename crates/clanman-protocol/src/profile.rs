@@ -67,3 +67,20 @@ pub struct CliProxyLoginRequest {
     /// Provider name supported by CLIProxyAPI (e.g., "claude", "codex", "gemini", "antigravity").
     pub provider: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProxyConnectRequest {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub management_key: Option<String>,
+    #[serde(default)]
+    pub start_if_stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProxyAutoConfigResponse {
+    pub status: CliProxyStatus,
+    pub detected_config_path: Option<String>,
+    pub updated_profile_id: String,
+    pub message: String,
+}
