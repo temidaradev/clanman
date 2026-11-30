@@ -138,7 +138,11 @@ impl CliProxyManager {
                 true
             }
             Ok(resp) => {
-                if resp.status().as_u16() != 401 {
+                if resp.status().as_u16() == 401 {
+                    error = Some(
+                        "401 Unauthorized — enter your CLIProxyAPI client API key (from config.yaml) and click Connect & Sync to list models & route sessions.".into(),
+                    );
+                } else {
                     error = Some(format!("CLIProxyAPI returned HTTP {}", resp.status()));
                 }
                 true

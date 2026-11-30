@@ -238,13 +238,19 @@ impl DaemonState {
         let (title, cmd) = if provider.eq_ignore_ascii_case("install") {
             (
                 "Install CLIProxyAPI".to_string(),
-                "brew install cliproxyapi && echo '\\nInstalled! You can now start CLIProxyAPI from Clanman.'".to_string(),
+                "sh -lc \"brew install cliproxyapi; echo ''; echo 'Done! Press Enter to close.'; read\"".to_string(),
             )
         } else {
+            if resolve_binary("cliproxyapi").is_none() {
+                let url = self.cliproxy.current_config().base_url;
+                return Err(anyhow!(
+                    "cliproxyapi is not installed on this Mac. If you're using a remote CLIProxyAPI ({url}), click 'Open Web UI' to sign in via {url}/management.html, or click 'Install via Homebrew' to install locally."
+                ));
+            }
             let login_cmd = CliProxyManager::login_command(provider)?;
             (
                 format!("CLIProxy OAuth ({provider})"),
-                format!("{login_cmd}; echo '\\nOAuth step finished. Press Ctrl+C or close this session.'"),
+                format!("sh -lc \"{login_cmd}; echo ''; echo 'OAuth finished. Press Enter to close.'; read\""),
             )
         };
 

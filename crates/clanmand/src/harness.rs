@@ -154,8 +154,9 @@ impl HarnessRegistry {
                         (ProxyProtocol::Anthropic, _)
                         | (ProxyProtocol::Auto, HarnessKind::Claude) => {
                             env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
+                            // Claude Code warns if both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are set;
+                            // use ANTHROPIC_AUTH_TOKEN only for CLIProxyAPI compatibility.
                             env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
-                            env.insert("ANTHROPIC_API_KEY".into(), api_key.clone());
                         }
                         (ProxyProtocol::OpenAi, _)
                         | (ProxyProtocol::Auto, HarnessKind::Codex) => {
@@ -164,7 +165,7 @@ impl HarnessRegistry {
                         }
                         (ProxyProtocol::Auto, _) => {
                             env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
-                            env.insert("ANTHROPIC_API_KEY".into(), api_key.clone());
+                            env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
                             env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
                             env.insert("OPENAI_API_KEY".into(), api_key.clone());
                         }
@@ -175,7 +176,12 @@ impl HarnessRegistry {
 
         if let Some(model) = effective_model {
             match harness {
-                HarnessKind::Claude | HarnessKind::Codex => {
+                HarnessKind::Claude => {
+                    env.insert("ANTHROPIC_MODEL".into(), model.clone());
+                    args.push("--model".into());
+                    args.push(model);
+                }
+                HarnessKind::Codex => {
                     args.push("--model".into());
                     args.push(model);
                 }
@@ -195,7 +201,14 @@ impl HarnessRegistry {
             }
         }
 
-        let mut parts = vec![shell_escape(&binary)];
+        let mut parts = Vec::new();
+        // Ensure Claude Code doesn't inherit a conflicting ANTHROPIC_API_KEY when routing via ANTHROPIC_AUTH_TOKEN.
+        if matches!(harness, HarnessKind::Claude) && env.contains_key("ANTHROPIC_AUTH_TOKEN") {
+            parts.push("env".into());
+            parts.push("-u".into());
+            parts.push("ANTHROPIC_API_KEY".into());
+        }
+        parts.push(shell_escape(&binary));
         for a in args {
             parts.push(shell_escape(&a));
         }
