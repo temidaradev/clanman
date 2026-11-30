@@ -655,6 +655,22 @@ impl ClanmanApp {
                                             }),
                                         )),
                                 )
+                                .when(self.session_view_mode == SessionViewMode::Chat, |el| {
+                                    el.child(self.small_btn(
+                                        "btn-toggle-thinking",
+                                        if self.show_thinking {
+                                            "Thinking: ON"
+                                        } else {
+                                            "Thinking: OFF"
+                                        },
+                                        rgb(0x1f2433),
+                                        rgb(0xc4b5fd),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.show_thinking = !this.show_thinking;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
                                 .when(self.session_view_mode == SessionViewMode::Terminal, |el| {
                                     el.child(self.small_btn(
                                         "btn-open-prompt",
@@ -944,8 +960,43 @@ impl ClanmanApp {
                                         ),
                                 )
                             })
-                            .children(turns.into_iter().map(|turn| match turn.role {
-                                ChatRole::User => div()
+                            .children(
+                                turns
+                                    .into_iter()
+                                    .filter(|turn| {
+                                        self.show_thinking || turn.role != ChatRole::Thinking
+                                    })
+                                    .map(|turn| match turn.role {
+                                        ChatRole::Thinking => div()
+                                            .w_full()
+                                            .pl_3()
+                                            .pr_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(t.surface())
+                                            .border_l_2()
+                                            .border_color(t.purple())
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.purple())
+                                                    .child(
+                                                        turn.title
+                                                            .unwrap_or_else(|| "Thinking".into()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted())
+                                                    .child(turn.content),
+                                            )
+                                            .into_any_element(),
+                                        ChatRole::User => div()
                                     .w_full()
                                     .flex()
                                     .justify_end()
@@ -2044,13 +2095,27 @@ impl ClanmanApp {
                         "insp-diffs",
                         "Git Diffs",
                         if self.inspector_tab == InspectorTab::Diffs {
-                            rgb(0x252b3d)
+                            t.surface_alt()
                         } else {
-                            rgb(0x141722)
+                            t.surface()
                         },
-                        rgb(0xf4f4f5),
+                        t.text(),
                         cx.listener(|this, _, _, cx| {
                             this.inspector_tab = InspectorTab::Diffs;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.small_btn(
+                        "insp-usage",
+                        "Usage & Limits",
+                        if self.inspector_tab == InspectorTab::Usage {
+                            t.surface_alt()
+                        } else {
+                            t.surface()
+                        },
+                        t.text(),
+                        cx.listener(|this, _, _, cx| {
+                            this.inspector_tab = InspectorTab::Usage;
                             cx.notify();
                         }),
                     ))
@@ -2058,11 +2123,11 @@ impl ClanmanApp {
                         "insp-harnesses",
                         "Harnesses",
                         if self.inspector_tab == InspectorTab::Harnesses {
-                            rgb(0x252b3d)
+                            t.surface_alt()
                         } else {
-                            rgb(0x141722)
+                            t.surface()
                         },
-                        rgb(0xf4f4f5),
+                        t.text(),
                         cx.listener(|this, _, _, cx| {
                             this.inspector_tab = InspectorTab::Harnesses;
                             cx.notify();
@@ -2183,6 +2248,100 @@ impl ClanmanApp {
                             .text_xs()
                             .text_color(rgb(0x9ca3af))
                             .child("Select a git-backed session to inspect live diffs.")
+                            .into_any_element()
+                    }
+                }
+                InspectorTab::Usage => {
+                    if let Some(usage) = &self.usage {
+                        div()
+                            .id("usage-scroll")
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(t.surface())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text())
+                                            .child("Tracked Session Usage"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.accent_fg())
+                                            .child(format!(
+                                                "{} in / {} out tokens · ${:.4}",
+                                                usage.total_input_tokens,
+                                                usage.total_output_tokens,
+                                                usage.total_cost_usd
+                                            )),
+                                    ),
+                            )
+                            .children(usage.providers.iter().map(|p| {
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(t.surface())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text())
+                                                    .child(p.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(t.text_muted())
+                                                    .child(format!(
+                                                        "{} sess · {} turns",
+                                                        p.sessions_count, p.turns_count
+                                                    )),
+                                            ),
+                                    )
+                                    .when(p.input_tokens + p.output_tokens > 0 || p.cost_usd > 0.0, |el| {
+                                        el.child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_color(t.green())
+                                                .child(format!(
+                                                    "{} in / {} out tok · ${:.4}",
+                                                    p.input_tokens, p.output_tokens, p.cost_usd
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(t.text_muted())
+                                            .child(p.limit_note.clone()),
+                                    )
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted())
+                            .child("Loading usage & limits...")
                             .into_any_element()
                     }
                 }

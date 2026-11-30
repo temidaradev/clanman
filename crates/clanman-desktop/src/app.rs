@@ -3,8 +3,8 @@ use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
     CreateSessionRequest, GitDiffSummary, GitFilePatch, HarnessInfo, HarnessKind,
     OAuthStartResponse, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
-    RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest, DEFAULT_CLIPROXY_PORT,
-    DEFAULT_DAEMON_PORT,
+    RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest, UsageOverview,
+    DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -29,6 +29,7 @@ pub enum ActiveTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Diffs,
+    Usage,
     Harnesses,
 }
 
@@ -53,7 +54,9 @@ pub struct ClanmanApp {
     pub session_view_mode: SessionViewMode,
     pub inspector_tab: InspectorTab,
     pub inspector_open: bool,
+    pub show_thinking: bool,
     pub theme: ThemeKind,
+    pub usage: Option<UsageOverview>,
 
     // Live daemon state
     pub sessions: Vec<Session>,
@@ -193,7 +196,9 @@ impl ClanmanApp {
             session_view_mode: SessionViewMode::Chat,
             inspector_tab: InspectorTab::Diffs,
             inspector_open: true,
+            show_thinking: true,
             theme: load_saved_theme(),
+            usage: None,
             sessions: Vec::new(),
             selected_session_id: None,
             active_terminal: None,
@@ -350,6 +355,7 @@ impl ClanmanApp {
                             vec![],
                             None,
                             None,
+                            None,
                             vec![],
                             None,
                             None,
@@ -361,6 +367,7 @@ impl ClanmanApp {
                     let profiles = client.list_profiles().await.unwrap_or_default();
                     let cliproxy = client.cliproxy_status().await.ok();
                     let remote = client.remote_status().await.ok();
+                    let usage = client.usage_overview().await.ok();
                     let orchestrations = client.list_orchestrations().await.unwrap_or_default();
                     let diff = match requested_session_id {
                         Some(id) => client.session_diff(id).await.ok(),
@@ -383,6 +390,7 @@ impl ClanmanApp {
                         profiles,
                         cliproxy,
                         remote,
+                        usage,
                         orchestrations,
                         diff,
                         chat,
@@ -398,6 +406,7 @@ impl ClanmanApp {
                 profiles,
                 cliproxy,
                 remote,
+                usage,
                 orchestrations,
                 diff,
                 chat,
@@ -453,6 +462,7 @@ impl ClanmanApp {
 
                     app.cliproxy = cliproxy;
                     app.remote = remote;
+                    app.usage = usage;
                     app.orchestrations = orchestrations;
                     app.selected_orch = orch_detail;
 
@@ -481,6 +491,12 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            // Auto-select Terminal for interactive-only harnesses (agy, autolith, opencode)
+            // and Chat for structured streaming harnesses (claude, codex).
+            self.session_view_mode = match session.harness {
+                HarnessKind::Claude | HarnessKind::Codex => SessionViewMode::Chat,
+                _ => SessionViewMode::Terminal,
+            };
             // Clear stale diff, chat & patch immediately when switching sessions
             self.active_diff_session_id = None;
             self.active_diff = None;
