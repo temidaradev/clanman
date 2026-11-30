@@ -166,7 +166,7 @@ impl ClanmanApp {
         let input_orch_goal = cx.new(|cx| {
             TextInput::new(
                 "in-orch-goal",
-                "Describe the mission for the God Agent...",
+                "Describe the mission for the Chief Agent (auto-spawns Agents & Subagents)...",
                 "",
                 cx,
             )
@@ -1030,10 +1030,11 @@ impl ClanmanApp {
             god_harness: self.orch_god_harness.clone(),
             god_profile_id: Some(self.new_sess_profile_id.clone()),
             god_model_override: None,
+            auto_spawn_squad: true,
         };
         let rt = self.rt.clone();
         let client = self.client.clone();
-        self.set_banner("Launching God Agent orchestration...", false);
+        self.set_banner("Launching Chief + auto-spawning Agents & Subagents...", false);
         cx.notify();
 
         cx.spawn(async move |this, cx| {

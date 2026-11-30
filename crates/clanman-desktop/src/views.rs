@@ -1653,7 +1653,7 @@ impl ClanmanApp {
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xe9d5ff))
-                            .child("NEW GOD AGENT ORCHESTRATION"),
+                            .child("NEW CHIEF ORCHESTRATION (AUTO-SPAWNS AGENTS & SUBAGENTS)"),
                     )
                     .child(
                         div()
@@ -1663,7 +1663,7 @@ impl ClanmanApp {
                             .child(div().flex_1().child(self.input_orch_goal.clone()))
                             .child(self.small_btn(
                                 "orch-launch-god",
-                                "+ Launch God Agent",
+                                "+ Launch Chief Squad",
                                 rgb(0x7c3aed),
                                 rgb(0xffffff),
                                 cx.listener(|this, _, _, cx| {
@@ -1719,7 +1719,7 @@ impl ClanmanApp {
                     .children(detail.nodes.iter().map(|node| {
                         let pad = px((node.depth as f32) * 24.0);
                         let badge_bg = match node.role {
-                            AgentRole::God => rgb(0x6d28d9),
+                            AgentRole::Chief => rgb(0x6d28d9),
                             AgentRole::Agent => rgb(0x0284c7),
                             AgentRole::Subagent => rgb(0x059669),
                         };
@@ -1783,7 +1783,7 @@ impl ClanmanApp {
                 div()
                     .text_xs()
                     .text_color(rgb(0x9ca3af))
-                    .child("Enter a mission name & goal above and launch a God Agent.")
+                    .child("Enter a mission name & goal above to launch a Chief Agent that automatically spawns Agents & Subagents.")
                     .into_any_element()
             })
     }

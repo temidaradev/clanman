@@ -103,7 +103,7 @@ enum ProxyCommands {
 enum OrchCommands {
     /// List all orchestrations
     Ls,
-    /// Start a new orchestration with a God agent
+    /// Start a new orchestration with a Chief agent (auto-spawns Agents & Subagents)
     Start {
         #[arg(long)]
         name: String,
@@ -117,6 +117,8 @@ enum OrchCommands {
         profile: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long, default_value_t = true)]
+        auto_spawn: bool,
     },
     /// Spawn an agent or subagent inside an orchestration
     Spawn {
@@ -362,6 +364,7 @@ async fn main() -> Result<()> {
                 harness,
                 profile,
                 model,
+                auto_spawn,
             } => {
                 let detail = client
                     .create_orchestration(&CreateOrchestrationRequest {
@@ -371,11 +374,14 @@ async fn main() -> Result<()> {
                         god_harness: harness.parse::<HarnessKind>().unwrap(),
                         god_profile_id: profile,
                         god_model_override: model,
+                        auto_spawn_squad: auto_spawn,
                     })
                     .await?;
                 println!(
-                    "Started orchestration {} (God session: {})",
-                    detail.orchestration.id, detail.orchestration.god_session_id
+                    "Started orchestration {} (Chief session: {}, {} nodes spawned)",
+                    detail.orchestration.id,
+                    detail.orchestration.god_session_id,
+                    detail.nodes.len()
                 );
             }
             OrchCommands::Spawn {
@@ -390,7 +396,7 @@ async fn main() -> Result<()> {
                 worktree,
             } => {
                 let role_enum = match role.to_ascii_lowercase().as_str() {
-                    "god" => AgentRole::God,
+                    "chief" | "god" => AgentRole::Chief,
                     "subagent" => AgentRole::Subagent,
                     _ => AgentRole::Agent,
                 };

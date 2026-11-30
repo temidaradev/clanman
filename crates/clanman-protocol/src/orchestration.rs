@@ -8,9 +8,10 @@ use crate::HarnessKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
-    /// Top-level orchestrator that plans, delegates, reviews, and coordinates all agents.
-    God,
-    /// Primary worker agent under the God agent; may spawn its own subagents.
+    /// Top-level orchestrator (Clan Chief) that plans, delegates, spawns agents, and coordinates work.
+    #[serde(alias = "god")]
+    Chief,
+    /// Primary worker agent under the Chief; may autonomously spawn its own subagents.
     Agent,
     /// Specialized child agent spawned by an Agent (or deeper subagent).
     Subagent,
@@ -19,7 +20,7 @@ pub enum AgentRole {
 impl AgentRole {
     pub fn as_str(&self) -> &'static str {
         match self {
-            AgentRole::God => "god",
+            AgentRole::Chief => "chief",
             AgentRole::Agent => "agent",
             AgentRole::Subagent => "subagent",
         }
@@ -88,6 +89,10 @@ pub struct CreateOrchestrationRequest {
     pub god_harness: HarnessKind,
     pub god_profile_id: Option<String>,
     pub god_model_override: Option<String>,
+    /// When true, automatically spawns an initial squad (Research/Architect + Implementer agents)
+    /// under the Chief and kicks off the Chief's autonomous delegation loop immediately.
+    #[serde(default = "default_true")]
+    pub auto_spawn_squad: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
