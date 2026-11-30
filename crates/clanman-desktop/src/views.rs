@@ -740,6 +740,87 @@ impl ClanmanApp {
                         )),
                 )
             })
+            // Quick Model Picker (Live CLIProxyAPI models + Native provider presets; or type any model above)
+            .child({
+                let proxy_models: Vec<String> = self
+                    .cliproxy
+                    .as_ref()
+                    .map(|c| c.available_models.clone())
+                    .unwrap_or_default();
+                let native_presets: &[&str] = &[
+                    "claude-opus-4-6",
+                    "claude-sonnet-4-6",
+                    "claude-haiku-4-5",
+                    "gpt-5.2-codex",
+                    "o3",
+                    "gemini-2.5-pro",
+                ];
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(rgb(0x71717a)).child("Models:"))
+                    .child(
+                        div()
+                            .id("model-clear-chip")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x27272a))
+                            .hover(|s| s.bg(rgb(0x3f3f46)))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .cursor_pointer()
+                            .child("Default")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.input_model_override
+                                    .update(cx, |i, cx| i.set_value("", cx));
+                                cx.notify();
+                            })),
+                    )
+                    .children(proxy_models.into_iter().take(12).enumerate().map(
+                        |(idx, m)| {
+                            let m_clone = m.clone();
+                            div()
+                                .id(SharedString::from(format!("cp-mchip-{idx}")))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x1e3a5f))
+                                .hover(|s| s.bg(rgb(0x2563eb)))
+                                .text_xs()
+                                .text_color(rgb(0xbfdbfe))
+                                .cursor_pointer()
+                                .child(format!("CLIProxy: {m}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.new_sess_profile_id = "cliproxy-default".into();
+                                    this.input_model_override
+                                        .update(cx, |i, cx| i.set_value(m_clone.clone(), cx));
+                                    cx.notify();
+                                }))
+                        },
+                    ))
+                    .children(native_presets.iter().enumerate().map(|(idx, preset)| {
+                        let p_str = (*preset).to_string();
+                        div()
+                            .id(SharedString::from(format!("nat-mchip-{idx}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x1b2030))
+                            .hover(|s| s.bg(rgb(0x273046)))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .cursor_pointer()
+                            .child(*preset)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.input_model_override
+                                    .update(cx, |i, cx| i.set_value(p_str.clone(), cx));
+                                cx.notify();
+                            }))
+                    }))
+            })
             .child(
                 div()
                     .flex()
@@ -908,6 +989,31 @@ impl ClanmanApp {
                                     this.cliproxy_autoconfig(cx);
                                 }),
                             ))
+                            .child({
+                                let web_url = cp
+                                    .as_ref()
+                                    .map(|c| {
+                                        format!(
+                                            "{}/management.html",
+                                            c.base_url.trim_end_matches('/')
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        "http://127.0.0.1:8317/management.html".into()
+                                    });
+                                self.small_btn(
+                                    "cp-open-webui",
+                                    "Open Web UI",
+                                    rgb(0x1f2937),
+                                    rgb(0x93c5fd),
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ =
+                                            std::process::Command::new("open").arg(&web_url).spawn();
+                                        this.set_banner(format!("Opened {web_url}"), false);
+                                        cx.notify();
+                                    }),
+                                )
+                            })
                             .when(!installed, |el| {
                                 el.child(self.small_btn(
                                     "cp-install",
@@ -1002,7 +1108,20 @@ impl ClanmanApp {
                                     this.cliproxy_connect_form(cx);
                                 }),
                             )),
-                    ),
+                    )
+                    .when_some(cp.as_ref().and_then(|c| c.error.clone()), |el, err| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x451a03))
+                                .border_1()
+                                .border_color(rgb(0xb45309))
+                                .text_xs()
+                                .text_color(rgb(0xfde68a))
+                                .child(err),
+                        )
+                    }),
             )
             .child(
                 div()
