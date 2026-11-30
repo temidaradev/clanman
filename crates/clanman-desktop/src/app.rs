@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::terminal::TmuxTerminal;
 use crate::text_input::TextInput;
+use crate::theme::{load_saved_theme, save_theme, ThemeKind, ThemePalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -51,6 +52,7 @@ pub struct ClanmanApp {
     pub session_view_mode: SessionViewMode,
     pub inspector_tab: InspectorTab,
     pub inspector_open: bool,
+    pub theme: ThemeKind,
 
     // Live daemon state
     pub sessions: Vec<Session>,
@@ -190,6 +192,7 @@ impl ClanmanApp {
             session_view_mode: SessionViewMode::Chat,
             inspector_tab: InspectorTab::Diffs,
             inspector_open: true,
+            theme: load_saved_theme(),
             sessions: Vec::new(),
             selected_session_id: None,
             active_terminal: None,
@@ -281,6 +284,16 @@ impl ClanmanApp {
 
     pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+    }
+
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.theme.next();
+        save_theme(self.theme);
+        let palette = self.theme.palette();
+        if let Some(term) = &self.active_terminal {
+            term.update(cx, |t, cx| t.set_palette(palette, cx));
+        }
+        cx.notify();
     }
 
     pub fn pick_workspace_folder(&mut self, cx: &mut Context<Self>) {
@@ -498,7 +511,8 @@ impl ClanmanApp {
         cx: &mut Context<Self>,
     ) {
         self.attach_failure = None;
-        match try_create_terminal(tmux_session.clone(), 112, 36, cx) {
+        let palette = self.theme.palette();
+        match try_create_terminal(tmux_session.clone(), 112, 36, palette, cx) {
             Ok(term) => {
                 self.active_terminal = Some(term);
                 self.attach_failure = None;
@@ -1112,12 +1126,13 @@ impl Render for ClanmanApp {
             term.update(cx, |t, _| t.resize_for_pane(pane_w, pane_h));
         }
 
+        let t = self.theme.palette();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0b0d12))
-            .text_color(rgb(0xf4f4f5))
+            .bg(t.bg())
+            .text_color(t.text())
             .child(self.render_header(cx))
             .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
                 el.child(
@@ -1163,6 +1178,7 @@ fn try_create_terminal(
     tmux_session: String,
     cols: u16,
     rows: u16,
+    palette: ThemePalette,
     cx: &mut Context<ClanmanApp>,
 ) -> anyhow::Result<Entity<TmuxTerminal>> {
     // Validate tmux session exists before spawning PTY attach so errors are clean and never panic.
@@ -1188,7 +1204,7 @@ fn try_create_terminal(
     }
 
     let attached = TmuxTerminal::open_pty(tmux_session, cols, rows)?;
-    Ok(cx.new(|cx| TmuxTerminal::from_pty(attached, cx)))
+    Ok(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)))
 }
 
 fn recent_projects_path() -> PathBuf {

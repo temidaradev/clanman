@@ -1,6 +1,7 @@
 mod app;
 mod terminal;
 mod text_input;
+mod theme;
 mod views;
 
 use app::ClanmanApp;

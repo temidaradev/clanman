@@ -10,20 +10,17 @@ use crate::app::{ActiveTab, ClanmanApp, InspectorTab, SessionViewMode};
 
 impl ClanmanApp {
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dot_color = if self.daemon_online {
-            rgb(0x22c55e)
-        } else {
-            rgb(0xef4444)
-        };
+        let t = self.theme.palette();
+        let dot_color = if self.daemon_online { t.green() } else { t.red() };
         let proxy_running = self.cliproxy.as_ref().map(|c| c.running).unwrap_or(false);
         let sync_connected = self.remote.as_ref().map(|r| r.sync_connected).unwrap_or(false);
 
         div()
             .h(px(48.0))
             .w_full()
-            .bg(rgb(0x11131a))
+            .bg(t.sidebar())
             .border_b_1()
-            .border_color(rgb(0x232736))
+            .border_color(t.border())
             .px_4()
             .flex()
             .items_center()
@@ -43,7 +40,7 @@ impl ClanmanApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xf4f4f5))
+                                    .text_color(t.text())
                                     .child("CLANMAN"),
                             ),
                     )
@@ -52,21 +49,13 @@ impl ClanmanApp {
                     .child(self.nav_tab(
                         "CLIProxyAPI",
                         ActiveTab::CliProxy,
-                        Some(if proxy_running {
-                            rgb(0x22c55e)
-                        } else {
-                            rgb(0xf59e0b)
-                        }),
+                        Some(if proxy_running { t.green() } else { t.yellow() }),
                         cx,
                     ))
                     .child(self.nav_tab(
                         "Remote & Sync",
                         ActiveTab::Remote,
-                        Some(if sync_connected {
-                            rgb(0x22c55e)
-                        } else {
-                            rgb(0x6b7280)
-                        }),
+                        Some(if sync_connected { t.green() } else { t.text_muted() }),
                         cx,
                     )),
             )
@@ -75,6 +64,24 @@ impl ClanmanApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("theme-cycle-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(t.surface_alt())
+                            .border_1()
+                            .border_color(t.border())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_fg())
+                            .cursor_pointer()
+                            .child(format!("Theme: {}", self.theme.name()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_theme(cx);
+                            })),
+                    )
                     .child(self.small_btn(
                         "toggle-inspector",
                         if self.inspector_open {
@@ -82,8 +89,8 @@ impl ClanmanApp {
                         } else {
                             "Show Inspector"
                         },
-                        rgb(0x1b2030),
-                        rgb(0xd4d4d8),
+                        t.surface_alt(),
+                        t.text(),
                         cx.listener(|this, _, _, cx| {
                             this.inspector_open = !this.inspector_open;
                             cx.notify();
@@ -96,8 +103,8 @@ impl ClanmanApp {
                         } else {
                             "+ New Session"
                         },
-                        rgb(0x2563eb),
-                        rgb(0xffffff),
+                        t.accent(),
+                        t.bg(),
                         cx.listener(|this, _, _, cx| {
                             this.active_tab = ActiveTab::Sessions;
                             this.show_new_session_panel = !this.show_new_session_panel;
@@ -115,6 +122,7 @@ impl ClanmanApp {
         indicator: Option<Rgba>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let t = self.theme.palette();
         let active = self.active_tab == tab;
         div()
             .id(SharedString::from(format!("tab-{label}")))
@@ -131,9 +139,9 @@ impl ClanmanApp {
             } else {
                 FontWeight::NORMAL
             })
-            .bg(if active { rgb(0x252b3d) } else { rgb(0x11131a) })
-            .hover(|s| s.bg(rgb(0x1c2130)))
-            .text_color(if active { rgb(0xffffff) } else { rgb(0x9ca3af) })
+            .bg(if active { t.surface_alt() } else { t.sidebar() })
+            .hover(move |s| s.bg(t.surface()))
+            .text_color(if active { t.text() } else { t.text_muted() })
             .when_some(indicator, |el, col| {
                 el.child(div().size(px(6.0)).rounded_full().bg(col))
             })
@@ -186,13 +194,14 @@ impl ClanmanApp {
             })
             .collect();
 
+        let t = self.theme.palette();
         div()
             .id("sidebar-scroll")
             .w(px(276.0))
             .h_full()
-            .bg(rgb(0x0f1118))
+            .bg(t.sidebar())
             .border_r_1()
-            .border_color(rgb(0x232736))
+            .border_color(t.border())
             .flex()
             .flex_col()
             .p_3()
@@ -247,12 +256,13 @@ impl ClanmanApp {
         is_attention: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let t = self.theme.palette();
         let is_selected = self.selected_session_id == Some(session.id);
         let status_dot = match &session.status {
-            SessionStatus::Running => rgb(0x22c55e),
-            SessionStatus::NeedsAttention { .. } => rgb(0xf59e0b),
-            SessionStatus::Exited { .. } => rgb(0x6b7280),
-            _ => rgb(0x3b82f6),
+            SessionStatus::Running => t.green(),
+            SessionStatus::NeedsAttention { .. } => t.yellow(),
+            SessionStatus::Exited { .. } => t.text_muted(),
+            _ => t.accent(),
         };
         let prompt_snippet = match &session.status {
             SessionStatus::NeedsAttention {
@@ -277,20 +287,20 @@ impl ClanmanApp {
             .rounded_md()
             .cursor_pointer()
             .bg(if is_selected {
-                rgb(0x1f2537)
+                t.surface_alt()
             } else if is_attention {
-                rgb(0x261c0d)
+                t.accent_soft()
             } else {
-                rgb(0x141722)
+                t.surface()
             })
-            .hover(|s| s.bg(rgb(0x1b2030)))
+            .hover(move |s| s.bg(t.surface_alt()))
             .border_1()
             .border_color(if is_selected {
-                rgb(0x3b82f6)
+                t.accent()
             } else if is_attention {
-                rgb(0xb45309)
+                t.yellow()
             } else {
-                rgb(0x202434)
+                t.border()
             })
             .flex()
             .flex_col()
@@ -698,13 +708,14 @@ impl ClanmanApp {
             .map(|s| s.harness.display_name().to_string())
             .unwrap_or_else(|| "Agent".into());
 
+        let t = self.theme.palette();
         div()
             .flex_1()
             .w_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(0x0b0d12))
+            .bg(t.bg())
             // Centered T3 Code-style scrollable conversation column
             .child(
                 div()
@@ -1222,6 +1233,7 @@ impl ClanmanApp {
         let installed = cp.as_ref().map(|c| c.installed).unwrap_or(false);
         let running = cp.as_ref().map(|c| c.running).unwrap_or(false);
 
+        let t = self.theme.palette();
         div()
             .id("cliproxy-scroll")
             .flex_1()
@@ -1231,8 +1243,8 @@ impl ClanmanApp {
             .flex_col()
             .gap_4()
             .overflow_y_scroll()
-            .bg(rgb(0x0b0d12))
-            .text_color(rgb(0xe4e4e7))
+            .bg(t.bg())
+            .text_color(t.text())
             .child(
                 div()
                     .flex()
@@ -1514,6 +1526,7 @@ impl ClanmanApp {
     }
 
     fn render_orchestration_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
         div()
             .id("orch-scroll")
             .flex_1()
@@ -1523,7 +1536,7 @@ impl ClanmanApp {
             .flex_col()
             .gap_4()
             .overflow_y_scroll()
-            .bg(rgb(0x0b0d12))
+            .bg(t.bg())
             .child(
                 div()
                     .p_4()
@@ -1682,6 +1695,7 @@ impl ClanmanApp {
             .map(|r| r.synced_devices.clone())
             .unwrap_or_default();
 
+        let t = self.theme.palette();
         div()
             .id("remote-scroll")
             .flex_1()
@@ -1691,8 +1705,8 @@ impl ClanmanApp {
             .flex_col()
             .gap_4()
             .overflow_y_scroll()
-            .bg(rgb(0x0b0d12))
-            .text_color(rgb(0xe4e4e7))
+            .bg(t.bg())
+            .text_color(t.text())
             .child(
                 div()
                     .text_base()
@@ -1886,12 +1900,13 @@ impl ClanmanApp {
     }
 
     pub fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
         div()
             .w(px(380.0))
             .h_full()
-            .bg(rgb(0x0f1118))
+            .bg(t.sidebar())
             .border_l_1()
-            .border_color(rgb(0x232736))
+            .border_color(t.border())
             .flex()
             .flex_col()
             .p_3()

@@ -11,8 +11,8 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-const TERM_BG: u32 = 0x0b0d12;
-const TERM_FG: u32 = 0xe4e4e7;
+use crate::theme::ThemePalette;
+
 const CHAR_WIDTH_PX: f32 = 7.4;
 const LINE_HEIGHT_PX: f32 = 17.0;
 
@@ -60,6 +60,7 @@ pub struct TmuxTerminal {
     selection_start_row: Option<usize>,
     selection_end_row: Option<usize>,
     selecting: bool,
+    palette: ThemePalette,
 }
 
 pub struct AttachedPty {
@@ -114,7 +115,11 @@ impl TmuxTerminal {
         })
     }
 
-    pub fn from_pty(mut attached: AttachedPty, cx: &mut Context<Self>) -> Self {
+    pub fn from_pty(
+        mut attached: AttachedPty,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let size = SimpleSize {
             cols: attached.cols as usize,
             rows: attached.rows as usize,
@@ -163,7 +168,13 @@ impl TmuxTerminal {
             selection_start_row: None,
             selection_end_row: None,
             selecting: false,
+            palette,
         }
+    }
+
+    pub fn set_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
     }
 
     pub fn tmux_session(&self) -> &str {
@@ -349,14 +360,17 @@ impl TmuxTerminal {
                 let inverse = cell.flags.contains(Flags::INVERSE);
 
                 let (fg, bg) = if is_cursor {
-                    (rgb(TERM_BG), Some(rgb(0x60a5fa)))
+                    (self.palette.bg(), Some(self.palette.accent()))
                 } else if inverse {
                     (
-                        map_ansi_bg(cell.bg).unwrap_or(rgb(TERM_BG)),
-                        Some(map_ansi_fg(cell.fg)),
+                        map_ansi_bg(cell.bg, &self.palette).unwrap_or_else(|| self.palette.bg()),
+                        Some(map_ansi_fg(cell.fg, &self.palette)),
                     )
                 } else {
-                    (map_ansi_fg(cell.fg), map_ansi_bg(cell.bg))
+                    (
+                        map_ansi_fg(cell.fg, &self.palette),
+                        map_ansi_bg(cell.bg, &self.palette),
+                    )
                 };
 
                 let style = SpanStyle {
@@ -424,7 +438,7 @@ impl Render for TmuxTerminal {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(TERM_BG))
+            .bg(self.palette.bg())
             .px_3()
             .py_2()
             .font_family("Menlo")
@@ -438,9 +452,9 @@ impl Render for TmuxTerminal {
                         .px_2p5()
                         .py_0p5()
                         .rounded_md()
-                        .bg(rgb(0x1e3a8a))
+                        .bg(self.palette.accent_soft())
                         .text_xs()
-                        .text_color(rgb(0xbfdbfe))
+                        .text_color(self.palette.accent_fg())
                         .cursor_pointer()
                         .child(format!(
                             "Scrollback (+{display_offset} lines) — Click to jump to bottom"
@@ -463,7 +477,7 @@ impl Render for TmuxTerminal {
                     .flex_row()
                     .items_center()
                     .whitespace_nowrap()
-                    .when(is_selected, |el| el.bg(rgb(0x1d3557)))
+                    .when(is_selected, |el| el.bg(self.palette.selection()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -500,66 +514,51 @@ impl Render for TmuxTerminal {
     }
 }
 
-fn map_ansi_fg(color: Color) -> Rgba {
+fn map_ansi_fg(color: Color, p: &ThemePalette) -> Rgba {
     match color {
         Color::Spec(c) => rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)),
-        Color::Named(named) => map_named(named, true),
-        Color::Indexed(idx) => map_indexed(idx),
+        Color::Named(named) => map_named(named, true, p),
+        Color::Indexed(idx) => map_indexed(idx, p),
     }
 }
 
-fn map_ansi_bg(color: Color) -> Option<Rgba> {
+fn map_ansi_bg(color: Color, p: &ThemePalette) -> Option<Rgba> {
     match color {
         Color::Named(NamedColor::Background) => None,
         Color::Spec(c) => Some(rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))),
-        Color::Named(named) => Some(map_named(named, false)),
-        Color::Indexed(idx) => Some(map_indexed(idx)),
+        Color::Named(named) => Some(map_named(named, false, p)),
+        Color::Indexed(idx) => Some(map_indexed(idx, p)),
     }
 }
 
-fn map_named(named: NamedColor, is_fg: bool) -> Rgba {
+fn map_named(named: NamedColor, is_fg: bool, p: &ThemePalette) -> Rgba {
     match named {
-        NamedColor::Black => rgb(0x18181b),
-        NamedColor::Red => rgb(0xef4444),
-        NamedColor::Green => rgb(0x22c55e),
-        NamedColor::Yellow => rgb(0xeab308),
-        NamedColor::Blue => rgb(0x3b82f6),
-        NamedColor::Magenta => rgb(0xa855f7),
-        NamedColor::Cyan => rgb(0x06b6d4),
-        NamedColor::White => rgb(0xe4e4e7),
-        NamedColor::BrightBlack => rgb(0x71717a),
-        NamedColor::BrightRed => rgb(0xf87171),
-        NamedColor::BrightGreen => rgb(0x4ade80),
-        NamedColor::BrightYellow => rgb(0xfacc15),
-        NamedColor::BrightBlue => rgb(0x60a5fa),
-        NamedColor::BrightMagenta => rgb(0xc084fc),
-        NamedColor::BrightCyan => rgb(0x22d3ee),
-        NamedColor::BrightWhite => rgb(0xffffff),
-        NamedColor::Foreground | NamedColor::BrightForeground => rgb(TERM_FG),
-        NamedColor::DimForeground => rgb(0xa1a1aa),
-        NamedColor::Background => rgb(if is_fg { TERM_FG } else { TERM_BG }),
-        _ => rgb(TERM_FG),
+        NamedColor::Black => p.surface(),
+        NamedColor::Red | NamedColor::BrightRed => p.red(),
+        NamedColor::Green | NamedColor::BrightGreen => p.green(),
+        NamedColor::Yellow | NamedColor::BrightYellow => p.yellow(),
+        NamedColor::Blue | NamedColor::BrightBlue => p.accent(),
+        NamedColor::Magenta | NamedColor::BrightMagenta => p.purple(),
+        NamedColor::Cyan | NamedColor::BrightCyan => rgb(p.cyan),
+        NamedColor::White | NamedColor::BrightWhite => p.text(),
+        NamedColor::BrightBlack | NamedColor::DimForeground => p.text_muted(),
+        NamedColor::Foreground | NamedColor::BrightForeground => p.text(),
+        NamedColor::Background => if is_fg { p.text() } else { p.bg() },
+        _ => p.text(),
     }
 }
 
-fn map_indexed(idx: u8) -> Rgba {
+fn map_indexed(idx: u8, p: &ThemePalette) -> Rgba {
     match idx {
-        0 => rgb(0x18181b),
-        1 => rgb(0xef4444),
-        2 => rgb(0x22c55e),
-        3 => rgb(0xeab308),
-        4 => rgb(0x3b82f6),
-        5 => rgb(0xa855f7),
-        6 => rgb(0x06b6d4),
-        7 => rgb(0xe4e4e7),
-        8 => rgb(0x71717a),
-        9 => rgb(0xf87171),
-        10 => rgb(0x4ade80),
-        11 => rgb(0xfacc15),
-        12 => rgb(0x60a5fa),
-        13 => rgb(0xc084fc),
-        14 => rgb(0x22d3ee),
-        15 => rgb(0xffffff),
+        0 => p.surface(),
+        1 | 9 => p.red(),
+        2 | 10 => p.green(),
+        3 | 11 => p.yellow(),
+        4 | 12 => p.accent(),
+        5 | 13 => p.purple(),
+        6 | 14 => rgb(p.cyan),
+        7 | 15 => p.text(),
+        8 => p.text_muted(),
         16..=231 => {
             let n = idx - 16;
             let r = (n / 36) % 6;
