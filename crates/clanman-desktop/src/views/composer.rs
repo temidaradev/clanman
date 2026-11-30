@@ -21,8 +21,26 @@ impl ClanmanApp {
     pub fn render_new_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.palette();
 
-        let agent_cards: Vec<AnyElement> = self
-            .harnesses
+        // Show the target machine's own setup when starting a session elsewhere.
+        let target = self
+            .new_sess_target_setup
+            .clone()
+            .filter(|s| Some(&s.host_id) == self.new_sess_target.as_ref());
+        let harnesses = target
+            .as_ref()
+            .map(|s| s.harnesses.clone())
+            .unwrap_or_else(|| self.harnesses.clone());
+        let profiles = target
+            .as_ref()
+            .map(|s| s.profiles.clone())
+            .unwrap_or_else(|| self.profiles.clone());
+        let recent_projects = target
+            .as_ref()
+            .map(|s| s.workspaces.clone())
+            .unwrap_or_else(|| self.recent_projects.clone());
+        let target_loading = target.as_ref().is_some_and(|s| s.loading);
+
+        let agent_cards: Vec<AnyElement> = harnesses
             .iter()
             .enumerate()
             .map(|(idx, h)| {
@@ -79,8 +97,7 @@ impl ClanmanApp {
             })
             .collect();
 
-        let profile_chips: Vec<AnyElement> = self
-            .profiles
+        let profile_chips: Vec<AnyElement> = profiles
             .iter()
             .map(|p| {
                 let pid = p.id.clone();
@@ -99,11 +116,14 @@ impl ClanmanApp {
             .collect();
 
         let current_model = self.input_model_override.read(cx).value().to_string();
-        let proxy_models: Vec<String> = self
-            .cliproxy
-            .as_ref()
-            .map(|c| c.available_models.clone())
-            .unwrap_or_default();
+        let proxy_models: Vec<String> = match &target {
+            Some(s) => s.models.clone(),
+            None => self
+                .cliproxy
+                .as_ref()
+                .map(|c| c.available_models.clone())
+                .unwrap_or_default(),
+        };
         let mut model_chips: Vec<AnyElement> = vec![
             ui::chip("model-clear-chip", "Default", current_model.is_empty(), &t)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -158,8 +178,7 @@ impl ClanmanApp {
                 }),
         );
 
-        let recent_chips: Vec<AnyElement> = self
-            .recent_projects
+        let recent_chips: Vec<AnyElement> = recent_projects
             .iter()
             .take(6)
             .enumerate()
@@ -340,8 +359,7 @@ impl ClanmanApp {
                                                     &t,
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.new_sess_target = Some(id.clone());
-                                                    cx.notify();
+                                                    this.select_new_session_target(id.clone(), cx);
                                                 }))
                                             }),
                                         ),
@@ -352,7 +370,23 @@ impl ClanmanApp {
                             // Agent
                             .child(ui::field(
                                 "Agent",
-                                div().flex().flex_wrap().gap_2().children(agent_cards),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when(target_loading, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(t.text_muted())
+                                                .child(ui::icon(IconName::LoaderCircle, 13.0, t.accent()))
+                                                .child("Loading that machine's agents, models and folders…"),
+                                        )
+                                    })
+                                    .when(!target_loading, |el| el.children(agent_cards)),
                                 &t,
                             ))
                             // Profile

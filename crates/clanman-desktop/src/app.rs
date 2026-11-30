@@ -80,6 +80,17 @@ pub enum AttachmentStatus {
     Failed(String),
 }
 
+/// Another machine's setup, shown in New Session when it's the target.
+#[derive(Clone, Default)]
+pub struct TargetSetup {
+    pub host_id: String,
+    pub loading: bool,
+    pub harnesses: Vec<HarnessInfo>,
+    pub profiles: Vec<ProviderProfile>,
+    pub models: Vec<String>,
+    pub workspaces: Vec<String>,
+}
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -141,6 +152,7 @@ pub struct ClanmanApp {
     pub show_archived: bool,
     /// New Session target machine (host id); `None` = the machine being driven.
     pub new_sess_target: Option<String>,
+    pub new_sess_target_setup: Option<TargetSetup>,
     /// "Continue on…" menu open for this session.
     pub handoff_menu_for: Option<Uuid>,
     pub handoff_end_source: bool,
@@ -321,6 +333,7 @@ impl ClanmanApp {
             show_host_menu: false,
             show_archived: false,
             new_sess_target: None,
+            new_sess_target_setup: None,
             handoff_menu_for: None,
             handoff_end_source: true,
             handing_off: None,
@@ -1330,6 +1343,96 @@ impl ClanmanApp {
                     Err(e) => {
                         // Keep form open with exact daemon error message for retry
                         app.launch_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pick the machine for New Session and load its agents, profiles, models
+    /// and recent folders (the form shows that machine's setup, not this one's).
+    pub fn select_new_session_target(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.new_sess_target = Some(host_id.clone());
+        if Some(&host_id) == self.current_host_id().as_ref() {
+            self.new_sess_target_setup = None;
+            cx.notify();
+            return;
+        }
+        let Some(host) = self.host_by_id(&host_id) else {
+            return;
+        };
+        self.new_sess_target_setup = Some(TargetSetup {
+            host_id: host_id.clone(),
+            loading: true,
+            ..Default::default()
+        });
+        cx.notify();
+        let token = self.host_token(&host);
+        let local_base = self.base_url.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let client = client_for_host(&host, token, &local_base).await?;
+                    let harnesses = client.list_harnesses().await.unwrap_or_default();
+                    let profiles = client.list_profiles().await.unwrap_or_default();
+                    let mut models: Vec<String> = Vec::new();
+                    if let Ok(cat) = client.list_models().await {
+                        for g in cat.groups.into_iter().filter(|g| g.available) {
+                            for m in g.models {
+                                if !models.contains(&m) {
+                                    models.push(m);
+                                }
+                            }
+                        }
+                    }
+                    let mut sessions = client.list_sessions().await.unwrap_or_default();
+                    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
+                    let mut workspaces: Vec<String> = Vec::new();
+                    for s in sessions {
+                        if !workspaces.contains(&s.workspace_path) {
+                            workspaces.push(s.workspace_path);
+                        }
+                    }
+                    Some((harnesses, profiles, models, workspaces))
+                })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |app, cx| {
+                // Ignore if the user picked a different machine meanwhile.
+                if app.new_sess_target.as_deref() != Some(host_id.as_str()) {
+                    return;
+                }
+                match res {
+                    Some((harnesses, profiles, models, workspaces)) => {
+                        if let Some(first) = workspaces.first() {
+                            let first = first.clone();
+                            app.input_workspace
+                                .update(cx, |i, cx| i.set_value(first, cx));
+                        }
+                        if !harnesses
+                            .iter()
+                            .any(|h| h.kind == app.new_sess_harness && h.available)
+                            && let Some(h) = harnesses.iter().find(|h| h.available)
+                        {
+                            app.new_sess_harness = h.kind.clone();
+                        }
+                        app.new_sess_target_setup = Some(TargetSetup {
+                            host_id: host_id.clone(),
+                            loading: false,
+                            harnesses,
+                            profiles,
+                            models,
+                            workspaces,
+                        });
+                    }
+                    None => {
+                        app.new_sess_target_setup = None;
+                        app.new_sess_target = None;
+                        app.set_banner("Couldn't reach that machine.", true);
                     }
                 }
                 cx.notify();

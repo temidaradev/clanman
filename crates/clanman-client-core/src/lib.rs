@@ -272,6 +272,16 @@ impl ClanmanClient {
         Self::check_ok(resp).await
     }
 
+    /// Models available on this machine, grouped by agent / CLIProxyAPI.
+    pub async fn list_models(&self) -> Result<clanman_protocol::ModelCatalog> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/models", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     /// Snapshot a session so another machine can continue it.
     pub async fn export_session(&self, id: Uuid) -> Result<clanman_protocol::SessionExport> {
         let resp = self
