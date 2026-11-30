@@ -98,9 +98,11 @@ jobs:
         with:
           distribution: zulu
           java-version: 17
-      - uses: android-actions/setup-android@v3
-      - name: Accept SDK licenses (AGP installs the missing platform itself)
-        run: yes | sdkmanager --licenses > /dev/null || true
+      # Use the runner's preinstalled Android SDK (setup-android@v3 tries to
+      # install the removed legacy `tools` package and fails). Accepting the
+      # licenses lets AGP download the compile SDK it needs.
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
       - name: Build, lint, unit tests
         run: ./gradlew assembleDebug lint testDebugUnitTest
