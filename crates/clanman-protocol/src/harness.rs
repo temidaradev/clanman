@@ -65,6 +65,10 @@ pub struct HarnessInfo {
     pub binary: String,
     pub resolved_path: Option<String>,
     pub available: bool,
+    #[serde(default)]
+    pub logged_in: bool,
+    #[serde(default)]
+    pub auth_summary: Option<String>,
     pub default_args: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
 }

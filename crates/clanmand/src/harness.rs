@@ -57,6 +57,8 @@ impl HarnessRegistry {
                 display_name: c.display_name.clone().unwrap_or_else(|| c.name.clone()),
                 binary: c.binary.clone(),
                 available: resolved.is_some(),
+                logged_in: false,
+                auth_summary: None,
                 resolved_path: resolved.map(|p| p.display().to_string()),
                 default_args: c.default_args.clone(),
                 extra_env: c.extra_env.clone(),
@@ -67,11 +69,19 @@ impl HarnessRegistry {
 
     fn builtin_info(&self, kind: HarnessKind, binary: &str) -> HarnessInfo {
         let resolved = resolve_binary(binary);
+        let available = resolved.is_some();
+        let (logged_in, auth_summary) = if available {
+            detect_existing_login(&kind)
+        } else {
+            (false, None)
+        };
         HarnessInfo {
             display_name: kind.display_name().to_string(),
             kind,
             binary: binary.to_string(),
-            available: resolved.is_some(),
+            available,
+            logged_in,
+            auth_summary,
             resolved_path: resolved.map(|p| p.display().to_string()),
             default_args: Vec::new(),
             extra_env: BTreeMap::new(),
@@ -237,6 +247,71 @@ pub struct OrchestrationLaunchCtx {
     pub parent_session_id: Option<Uuid>,
     pub role: AgentRole,
     pub api_url: String,
+}
+
+/// Fast, non-intrusive detection of existing native CLI logins so Clanman reuses them automatically.
+fn detect_existing_login(kind: &HarnessKind) -> (bool, Option<String>) {
+    let Some(home) = dirs::home_dir() else {
+        return (false, None);
+    };
+    match kind {
+        HarnessKind::Claude => {
+            if home.join(".claude.json").is_file()
+                || home.join(".claude").join("credentials.json").is_file()
+                || home.join(".claude").join("history.jsonl").is_file()
+            {
+                return (true, Some("claude.ai".into()));
+            }
+            (false, None)
+        }
+        HarnessKind::Codex => {
+            if home.join(".codex").join("auth.json").is_file() {
+                return (true, Some("ChatGPT / Codex".into()));
+            }
+            (false, None)
+        }
+        HarnessKind::Agy => {
+            if home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("installation_id")
+                .is_file()
+                || home
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("conversations")
+                    .is_dir()
+            {
+                return (true, Some("Antigravity".into()));
+            }
+            (false, None)
+        }
+        HarnessKind::OpenCode => {
+            if home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("auth.json")
+                .is_file()
+            {
+                return (true, Some("OpenCode".into()));
+            }
+            (false, None)
+        }
+        HarnessKind::Autolith => {
+            let candidates = [
+                home.join(".config").join("autolith").join("auth.json"),
+                home.join(".config").join("autolith").join("credentials.json"),
+                home.join(".local").join("share").join("autolith").join("auth.json"),
+                home.join(".autolith").join("auth.json"),
+            ];
+            if candidates.iter().any(|p| p.is_file()) {
+                return (true, Some("Autolith".into()));
+            }
+            (false, None)
+        }
+        HarnessKind::Custom(_) => (false, None),
+    }
 }
 
 pub fn resolve_binary(bin: &str) -> Option<PathBuf> {

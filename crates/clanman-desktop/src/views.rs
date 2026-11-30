@@ -419,10 +419,29 @@ impl ClanmanApp {
                                             .px_2()
                                             .py_0p5()
                                             .rounded_full()
-                                            .bg(if available { t.accent_soft() } else { t.surface_alt() })
+                                            .bg(if h.logged_in {
+                                                t.accent_soft()
+                                            } else {
+                                                t.surface_alt()
+                                            })
                                             .text_xs()
-                                            .text_color(if available { t.green() } else { t.text_muted() })
-                                            .child(if available { "Installed" } else { "Not Installed" }),
+                                            .text_color(if h.logged_in {
+                                                t.green()
+                                            } else if available {
+                                                t.yellow()
+                                            } else {
+                                                t.text_muted()
+                                            })
+                                            .child(if h.logged_in {
+                                                match &h.auth_summary {
+                                                    Some(s) => format!("Signed in · {s}"),
+                                                    None => "Signed in".into(),
+                                                }
+                                            } else if available {
+                                                "Installed · Not signed in".into()
+                                            } else {
+                                                "Not Installed".into()
+                                            }),
                                     ),
                             )
                             .child(
@@ -444,34 +463,19 @@ impl ClanmanApp {
                             .gap_2()
                             .when(available, |el| {
                                 let login_id = kind_id.clone();
+                                let logged_in = h.logged_in;
                                 el.child(
-                                    div()
-                                        .id(SharedString::from(format!("agent-signin-{idx}")))
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(t.accent())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.bg())
-                                        .cursor_pointer()
-                                        .child("Sign in")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.launch_native_harness_login(login_id.clone(), cx);
-                                        })),
-                                )
-                                .child(
                                     div()
                                         .id(SharedString::from(format!("agent-new-{idx}")))
                                         .px_3()
                                         .py_1p5()
                                         .rounded_md()
-                                        .bg(t.surface_alt())
+                                        .bg(if logged_in { t.accent() } else { t.surface_alt() })
                                         .border_1()
-                                        .border_color(t.border())
+                                        .border_color(if logged_in { t.accent() } else { t.border() })
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text())
+                                        .text_color(if logged_in { t.bg() } else { t.text() })
                                         .cursor_pointer()
                                         .child("Start Session")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -480,6 +484,24 @@ impl ClanmanApp {
                                             this.active_tab = ActiveTab::Sessions;
                                             this.show_new_session_panel = true;
                                             cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("agent-signin-{idx}")))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(if logged_in { t.surface_alt() } else { t.accent() })
+                                        .border_1()
+                                        .border_color(if logged_in { t.border() } else { t.accent() })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if logged_in { t.text_muted() } else { t.bg() })
+                                        .cursor_pointer()
+                                        .child(if logged_in { "Re-auth" } else { "Sign in" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.launch_native_harness_login(login_id.clone(), cx);
                                         })),
                                 )
                             }),
