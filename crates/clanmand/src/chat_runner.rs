@@ -365,7 +365,7 @@ async fn run_agy_stream(state: &DaemonState, session: &Session, prompt: &str) ->
         .arg("--output-format")
         .arg("stream-json")
         .arg("--mode")
-        .arg("auto");
+        .arg("accept-edits");
 
     if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
         cmd.arg("--resume").arg(prev_id);
@@ -383,92 +383,132 @@ async fn run_agy_stream(state: &DaemonState, session: &Session, prompt: &str) ->
     let stderr = child.stderr.take();
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut got_json_turns = false;
-    let mut plain_fallback = Vec::new();
+    let mut response_buf = String::new();
+    let mut thinking_buf = String::new();
+    let mut emitted_assistant = false;
 
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            got_json_turns = true;
-            // Save conversation_id / session_id for multi-turn --resume
-            if let Some(cid) = val
-                .get("conversation_id")
-                .or_else(|| val.get("session_id"))
-                .and_then(|v| v.as_str())
-            {
-                let _ = state.store.set_provider_session_id(session.id, cid);
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        match event {
+            "init" => {
+                if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
+                    let _ = state.store.set_provider_session_id(session.id, cid);
+                }
             }
-            // Reuse Claude-compatible stream-json handler, plus handle direct agy delta/text events
-            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match ev_type {
-                "thinking" | "thought" => {
-                    if let Some(t) = val
-                        .get("thinking")
-                        .or_else(|| val.get("text"))
-                        .or_else(|| val.get("content"))
+            "step_update" => {
+                if let Some(su) = val.get("step_update") {
+                    if let Some(cid) = su.get("conversation_id").and_then(|v| v.as_str()) {
+                        let _ = state.store.set_provider_session_id(session.id, cid);
+                    }
+                    let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                    let state_str = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+
+                    if let Some(td) = su
+                        .get("thinking_delta")
+                        .or_else(|| su.get("thought_delta"))
                         .and_then(|v| v.as_str())
                     {
-                        let s = t.trim();
-                        if !s.is_empty() {
+                        thinking_buf.push_str(td);
+                    }
+                    if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                        response_buf.push_str(delta);
+                    }
+
+                    // Emit tool calls when a non-response tool step completes
+                    if state_str == "DONE"
+                        && !matches!(step_type, "user_input" | "agent_response" | "")
+                    {
+                        let summary = su
+                            .get("summary")
+                            .or_else(|| su.get("command"))
+                            .or_else(|| su.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(step_type);
+                        let _ = state.store.append_chat_turn(
+                            session.id,
+                            ChatRole::Tool,
+                            Some(step_type),
+                            summary,
+                        );
+                    }
+
+                    if state_str == "DONE" && step_type == "agent_response" {
+                        let th = thinking_buf.trim().to_string();
+                        if !th.is_empty() {
                             let _ = state.store.append_chat_turn(
                                 session.id,
                                 ChatRole::Thinking,
                                 Some("Thinking"),
-                                s,
+                                &th,
                             );
+                            thinking_buf.clear();
                         }
-                    }
-                }
-                "text" | "message" => {
-                    if let Some(t) = val
-                        .get("text")
-                        .or_else(|| val.get("content"))
-                        .and_then(|v| v.as_str())
-                    {
-                        let s = t.trim();
-                        if !s.is_empty() {
+                        let resp = response_buf.trim().to_string();
+                        if !resp.is_empty() {
                             let _ = state.store.append_chat_turn(
                                 session.id,
                                 ChatRole::Assistant,
                                 None,
-                                s,
+                                &resp,
                             );
+                            emitted_assistant = true;
+                            response_buf.clear();
                         }
                     }
                 }
-                "tool_use" | "tool_call" => {
-                    let name = val
-                        .get("name")
-                        .or_else(|| val.get("tool"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Tool");
-                    let summary = format_tool_input(val.get("input").or_else(|| val.get("args")));
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
+                        let _ = state.store.set_provider_session_id(session.id, cid);
+                    }
+                    if !emitted_assistant {
+                        if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                            let trimmed_resp = resp.trim();
+                            if !trimmed_resp.is_empty() {
+                                let _ = state.store.append_chat_turn(
+                                    session.id,
+                                    ChatRole::Assistant,
+                                    None,
+                                    trimmed_resp,
+                                );
+                            }
+                        }
+                    }
+                    let dur = res
+                        .get("duration_seconds")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let usage = res.get("usage");
+                    let in_tok = usage
+                        .and_then(|u| u.get("input_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let out_tok = usage
+                        .and_then(|u| u.get("output_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let _ = state
+                        .store
+                        .record_usage("agy", session.id, in_tok, out_tok, 0.0);
                     let _ = state.store.append_chat_turn(
                         session.id,
-                        ChatRole::Tool,
-                        Some(name),
-                        &summary,
+                        ChatRole::Status,
+                        None,
+                        &format!("Completed in {dur:.1}s · {in_tok} in / {out_tok} out tok"),
                     );
                 }
-                _ => {
-                    handle_claude_event(state, session.id, &val);
-                }
             }
-        } else {
-            plain_fallback.push(trimmed.to_string());
+            _ => {}
         }
-    }
-
-    if !got_json_turns && !plain_fallback.is_empty() {
-        let _ = state.store.append_chat_turn(
-            session.id,
-            ChatRole::Assistant,
-            None,
-            &plain_fallback.join("\n"),
-        );
     }
 
     let status = child.wait().await?;
