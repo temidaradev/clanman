@@ -194,11 +194,6 @@ impl TmuxTerminal {
 
         let cols = initial_cols.clamp(40, 260);
         let rows = initial_rows.clamp(12, 120);
-        if url.starts_with("wss://") {
-            anyhow::bail!(
-                "TLS endpoints aren't supported for remote terminals yet; use the Tailscale or LAN address"
-            );
-        }
         let (ws, _) = rt
             .block_on(async {
                 tokio::time::timeout(

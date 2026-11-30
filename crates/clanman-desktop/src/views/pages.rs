@@ -663,9 +663,9 @@ impl ClanmanApp {
                     .justify_between()
                     .child(ui::card_header(
                         Some((IconName::Cloud, t.accent())),
-                        "Advanced: self-hosted sync server",
+                        "Clanman Connect (self-hosted)",
                         Some(
-                            "Only for machines that can't use Tailscale. Run clanman-sync somewhere every machine can reach.".into(),
+                            "Reach your machines from anywhere without Tailscale: run clanman-sync on your own server; machines tunnel out to it, no port forwarding.".into(),
                         ),
                         &t,
                     ))

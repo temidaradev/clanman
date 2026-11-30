@@ -12,7 +12,8 @@ chrono.workspace = true
 clanman-protocol.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
-tokio-tungstenite.workspace = true
+# System TLS for wss:// tunnels to a relay behind HTTPS (e.g. Cloudflare Tunnel).
+tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 portable-pty.workspace = true
 rand.workspace = true
 reqwest.workspace = true

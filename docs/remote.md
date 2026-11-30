@@ -16,7 +16,27 @@ is logged in as the **same Tailscale user**. Machines shared with you or owned
 by other users are refused. Pick a machine from the switcher under **Clanman**
 in the sidebar.
 
-## Advanced: self-hosted sync server (machines without Tailscale)
+## Clanman Connect: your own relay (no Tailscale needed)
+
+This works like T3 Connect, but you host it. Run `clanman-sync` on a server you
+control, such as a home server. Each signed-in machine's `clanmand` keeps an
+**outbound** tunnel to it, so devices anywhere (your phone on mobile data, a
+laptop at a café) can reach every machine's sessions with **no port forwarding
+on the machines and no Tailscale**.
+
+- Apps use direct routes (LAN, Tailscale) first and fall back to the relay at
+  `<sync-url>/relay/<machine>/…`. Chat, diffs and the terminal all work through it.
+- The relay forwards each device's own account token, and the machine's daemon
+  authorizes it again. The relay never gets more access than you do, and a
+  machine's local token can't be used through it.
+- For access from outside your home network, the server itself must be
+  reachable. The easiest way is a free
+  [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
+  pointing at `localhost:7430` (needs a domain on Cloudflare), or one router
+  port forward. Behind HTTPS it's `https://sync.yourdomain.com`; set
+  `CLANMAN_SYNC_PUBLIC_URL` to that.
+
+### Setting it up
 
 If some machine can't use Tailscale, run Clanman's small sync server somewhere
 every machine can reach. It keeps accounts and the list of machines.
@@ -129,8 +149,6 @@ token, so daemons and apps never talk to Clerk.
   and `clanmand` must listen on `0.0.0.0` (the default; see `CLANMAN_BIND`).
 - **401 from a remote daemon:** that daemon isn't signed in to the same account,
   or it can't reach the sync server to verify your token.
-- **Remote terminal over `https://`:** TLS endpoints aren't supported for
-  terminals yet. Use the Tailscale or LAN address.
 - **A `10.x` address that never connects:** with a VPN up, the advertised "LAN"
   address can be the VPN tunnel's. Clients try endpoints in order (Tailscale
   first), so this only costs a short timeout.

@@ -480,8 +480,8 @@ private struct ConnectionsSettingsTab: View {
             }
             #endif
 
-            SettingsGroup(title: "Self-hosted sync server",
-                          footer: "Optional — only for machines that can't use Tailscale. Sign in from Account & Devices.") {
+            SettingsGroup(title: "Clanman Connect (self-hosted)",
+                          footer: "Optional relay on your own server for devices without Tailscale. Sign in from Account & Devices.") {
                 SettingsRow(title: "Sync server URL", showDivider: false) {
                     SettingsField(placeholder: SettingsDefault.syncServerPlaceholder, text: $vm.syncServerURL, width: 260)
                 }

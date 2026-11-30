@@ -260,7 +260,7 @@ struct AccountView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .bold))
                     .rotationEffect(.degrees(showAdvanced || vm.isSignedIn ? 90 : 0))
-                Text("Advanced: self-hosted sync server")
+                Text("Clanman Connect (self-hosted)")
                     .font(.system(size: 11, weight: .medium))
                 if vm.isSignedIn {
                     Circle().fill(t.green).frame(width: 6, height: 6)
@@ -273,7 +273,7 @@ struct AccountView: View {
         .buttonStyle(.plain)
         .padding(.top, 4)
         if showAdvanced || vm.isSignedIn {
-            Text("For machines that can't use Tailscale: run clanman-sync somewhere all your computers can reach, then sign in on each one.")
+            Text("Reach your machines from anywhere, even without Tailscale: run clanman-sync on your own server (e.g. a home server behind a Cloudflare Tunnel), then sign in on each device. Machines keep a tunnel open to it, so no port forwarding is needed.")
                 .font(ClanFont.meta)
                 .foregroundStyle(t.textFaint)
                 .fixedSize(horizontal: false, vertical: true)

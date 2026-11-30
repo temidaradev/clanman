@@ -16,7 +16,8 @@ portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
-tokio-tungstenite.workspace = true
+# System TLS (Security.framework / OpenSSL) for wss:// relay URLs.
+tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
