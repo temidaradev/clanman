@@ -272,6 +272,30 @@ impl ClanmanClient {
         Self::check_ok(resp).await
     }
 
+    /// Snapshot a session so another machine can continue it.
+    pub async fn export_session(&self, id: Uuid) -> Result<clanman_protocol::SessionExport> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sessions/{id}/export", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Continue an exported session on this machine.
+    pub async fn import_session(
+        &self,
+        req: &clanman_protocol::ImportSessionRequest,
+    ) -> Result<clanman_protocol::ImportSessionResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/import", self.base_url))
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     /// Upload a file (image, log, …) so it can be attached to a message.
     pub async fn upload_attachment(
         &self,

@@ -312,6 +312,43 @@ impl ClanmanApp {
                                         )
                                     }),
                             )
+                            // Machine (start it on any of your computers)
+                            .when(
+                                self.hosts.as_ref().is_some_and(|h| h.hosts.len() > 1),
+                                |el| {
+                                    let current = self.current_host_id();
+                                    let selected = self.new_sess_target.clone().or(current.clone());
+                                    let hosts = self
+                                        .hosts
+                                        .as_ref()
+                                        .map(|h| h.hosts.clone())
+                                        .unwrap_or_default();
+                                    el.child(ui::field(
+                                        "Machine",
+                                        div().flex().flex_wrap().gap_1p5().children(
+                                            hosts.into_iter().filter(|h| h.online).map(|h| {
+                                                let id = h.host_id.clone();
+                                                let label = if h.is_self {
+                                                    format!("{} (this)", h.hostname)
+                                                } else {
+                                                    h.hostname.clone()
+                                                };
+                                                ui::chip(
+                                                    SharedString::from(format!("new-host-{id}")),
+                                                    label,
+                                                    selected.as_deref() == Some(id.as_str()),
+                                                    &t,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.new_sess_target = Some(id.clone());
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ),
+                                        &t,
+                                    ))
+                                },
+                            )
                             // Agent
                             .child(ui::field(
                                 "Agent",

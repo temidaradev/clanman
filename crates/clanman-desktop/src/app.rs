@@ -139,6 +139,14 @@ pub struct ClanmanApp {
     pub connecting_host: Option<String>,
     pub show_host_menu: bool,
     pub show_archived: bool,
+    /// New Session target machine (host id); `None` = the machine being driven.
+    pub new_sess_target: Option<String>,
+    /// "Continue on…" menu open for this session.
+    pub handoff_menu_for: Option<Uuid>,
+    pub handoff_end_source: bool,
+    pub handing_off: Option<String>,
+    /// Select this session once it shows up (after switching machines).
+    pub pending_select: Option<Uuid>,
     /// Subagents of the selected session, and the one opened in the main column.
     pub subagents: Vec<clanman_protocol::SubagentInfo>,
     pub pending_attachments: Vec<PendingAttachment>,
@@ -312,6 +320,11 @@ impl ClanmanApp {
             connecting_host: None,
             show_host_menu: false,
             show_archived: false,
+            new_sess_target: None,
+            handoff_menu_for: None,
+            handoff_end_source: true,
+            handing_off: None,
+            pending_select: None,
             subagents: Vec::new(),
             pending_attachments: Vec::new(),
             chat_scroll: ScrollHandle::new(),
@@ -582,6 +595,12 @@ impl ClanmanApp {
                     }
 
                     app.sessions = sessions;
+                    if let Some(want) = app.pending_select
+                        && let Some(s) = app.sessions.iter().find(|s| s.id == want).cloned()
+                    {
+                        app.pending_select = None;
+                        app.select_session(&s, cx);
+                    }
                     app.harnesses = harnesses;
                     app.profiles = profiles;
 
@@ -1269,29 +1288,151 @@ impl ClanmanApp {
         cx.notify();
 
         let rt = self.rt.clone();
-        let client = self.client.clone();
+        // Start it on the chosen machine (may differ from the one being driven).
+        let target = self
+            .new_sess_target
+            .clone()
+            .filter(|id| Some(id.as_str()) != self.current_host_id().as_deref())
+            .and_then(|id| self.host_by_id(&id));
+        let target_token = target.as_ref().and_then(|h| self.host_token(h));
+        let local_base = self.base_url.clone();
+        let current = self.client.clone();
         cx.spawn(async move |this, cx| {
+            let target_for_task = target.clone();
             let res = rt
-                .spawn(async move { client.create_session(&req).await })
+                .spawn(async move {
+                    let client = match &target_for_task {
+                        Some(h) => client_for_host(h, target_token, &local_base)
+                            .await
+                            .ok_or_else(|| anyhow::anyhow!("couldn't reach {}", h.hostname))?,
+                        None => current,
+                    };
+                    let session = client.create_session(&req).await?;
+                    Ok::<_, anyhow::Error>((session, client.base_url().to_string()))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.launching_session = false;
-                match res {
-                    Ok(Ok(session)) => {
+                match res.map_err(anyhow::Error::from).and_then(|r| r) {
+                    Ok((session, base)) => {
                         app.show_new_session_panel = false;
                         app.launch_error = None;
                         app.record_recent_project(&session.workspace_path);
                         app.set_banner(format!("Started {}", session.name), false);
-                        app.select_session(&session, cx);
-                        app.refresh_all(cx);
+                        if let Some(h) = target {
+                            app.drive_host(&h, base, cx);
+                            app.pending_select = Some(session.id);
+                        } else {
+                            app.select_session(&session, cx);
+                            app.refresh_all(cx);
+                        }
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         // Keep form open with exact daemon error message for retry
                         app.launch_error = Some(e.to_string());
                     }
-                    Err(e) => {
-                        app.launch_error = Some(format!("Task error: {e}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Host id of the machine this window currently drives.
+    pub fn current_host_id(&self) -> Option<String> {
+        match &self.active_host {
+            Some(h) => Some(h.host_id.clone()),
+            None => self
+                .hosts
+                .as_ref()
+                .and_then(|h| h.hosts.iter().find(|x| x.is_self))
+                .map(|h| h.host_id.clone()),
+        }
+    }
+
+    pub fn host_by_id(&self, id: &str) -> Option<RemoteHost> {
+        self.hosts
+            .as_ref()?
+            .hosts
+            .iter()
+            .find(|h| h.host_id == id)
+            .cloned()
+    }
+
+    /// Token for reaching a machine: none over Tailscale (identity-based), the
+    /// account token for sync/relay machines.
+    pub fn host_token(&self, h: &RemoteHost) -> Option<String> {
+        if h.via == "tailscale" || h.is_self {
+            None
+        } else {
+            self.hosts.as_ref().and_then(|x| x.access_token.clone())
+        }
+    }
+
+    /// Switch this window to drive `h` at an already-resolved base URL.
+    pub fn drive_host(&mut self, h: &RemoteHost, base_url: String, cx: &mut Context<Self>) {
+        self.active_host = if h.is_self {
+            None
+        } else {
+            Some(ActiveHost {
+                host_id: h.host_id.clone(),
+                hostname: h.hostname.clone(),
+                base_url,
+                token: self.host_token(h),
+            })
+        };
+        self.reset_for_host_change(cx);
+    }
+
+    /// "Continue on…": move a session to another machine and keep working there.
+    pub fn continue_on(&mut self, session_id: Uuid, target: RemoteHost, cx: &mut Context<Self>) {
+        self.handoff_menu_for = None;
+        self.handing_off = Some(target.hostname.clone());
+        cx.notify();
+        let rt = self.rt.clone();
+        let source = self.client.clone();
+        let token = self.host_token(&target);
+        let local_base = self.base_url.clone();
+        let end_source = self.handoff_end_source;
+        let target_for_task = target.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let dest = client_for_host(&target_for_task, token, &local_base)
+                        .await
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("couldn't reach {}", target_for_task.hostname)
+                        })?;
+                    let export = source.export_session(session_id).await?;
+                    let imported = dest
+                        .import_session(&clanman_protocol::ImportSessionRequest {
+                            export,
+                            target_workspace: None,
+                        })
+                        .await?;
+                    if end_source {
+                        let _ = source.kill_session(session_id, false).await;
                     }
+                    Ok::<_, anyhow::Error>((imported, dest.base_url().to_string()))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.handing_off = None;
+                match res.map_err(anyhow::Error::from).and_then(|r| r) {
+                    Ok((imported, base)) => {
+                        let note = if imported.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", imported.warnings.join(" "))
+                        };
+                        app.set_banner(
+                            format!("Continuing on {}{note}", target.hostname),
+                            !imported.warnings.is_empty(),
+                        );
+                        app.drive_host(&target, base, cx);
+                        app.pending_select = Some(imported.session.id);
+                    }
+                    Err(e) => app.set_banner(format!("Couldn't move the session: {e}"), true),
                 }
                 cx.notify();
             });
@@ -2007,6 +2148,26 @@ fn mime_for(name: &str) -> Option<String> {
         }
         .to_string(),
     )
+}
+
+/// A client for any account machine: first reachable endpoint (loopback only for
+/// this machine), with the given token.
+pub async fn client_for_host(
+    h: &RemoteHost,
+    token: Option<String>,
+    local_base: &str,
+) -> Option<ClanmanClient> {
+    if h.is_self {
+        return Some(ClanmanClient::new(local_base.to_string()));
+    }
+    let endpoints: Vec<String> = h
+        .endpoints
+        .iter()
+        .filter(|e| !e.contains("127.0.0.1") && !e.contains("localhost"))
+        .cloned()
+        .collect();
+    let base = ClanmanClient::pick_reachable_endpoint(&endpoints).await?;
+    Some(ClanmanClient::with_token(base, token))
 }
 
 fn recent_projects_path() -> PathBuf {

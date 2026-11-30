@@ -292,6 +292,25 @@ impl ClanmanApp {
                         )
                     })
                     .child(
+                        ui::icon_button(
+                            "btn-continue-on",
+                            IconName::ArrowRightLeft,
+                            self.handoff_menu_for == Some(sid),
+                            &t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handoff_menu_for = if this.handoff_menu_for == Some(sid) {
+                                None
+                            } else {
+                                Some(sid)
+                            };
+                            if this.handoff_menu_for.is_some() {
+                                this.refresh_hosts(cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         ui::icon_button("btn-end-session", IconName::Power, confirming, &t)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.confirming_end_session =
@@ -482,13 +501,125 @@ impl ClanmanApp {
                 .into_any_element()
         };
 
+        let handoff_menu =
+            (self.handoff_menu_for == Some(sid)).then(|| self.render_handoff_menu(sid, cx));
+        let moving = self.handing_off.clone();
+
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .child(toolbar)
             .children(confirm_bar)
+            .when_some(moving, |el, host| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .h(px(32.0))
+                        .px_4()
+                        .bg(t.accent_soft())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(t.text())
+                        .child(ui::icon(IconName::LoaderCircle, 13.0, t.accent()))
+                        .child(format!("Moving this session to {host}…")),
+                )
+            })
             .child(body)
+            .children(handoff_menu)
             .into_any_element()
+    }
+
+    /// "Continue on…": pick another machine to move this session to.
+    fn render_handoff_menu(&self, sid: uuid::Uuid, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let current = self.current_host_id();
+        let targets: Vec<clanman_protocol::RemoteHost> = self
+            .hosts
+            .as_ref()
+            .map(|h| {
+                h.hosts
+                    .iter()
+                    .filter(|x| x.online && Some(&x.host_id) != current.as_ref())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        div()
+            .id("handoff-menu")
+            .occlude()
+            .absolute()
+            .top(px(ui::TOOLBAR_H + 4.0))
+            .right(px(12.0))
+            .w(px(300.0))
+            .p_2()
+            .rounded(px(10.0))
+            .bg(t.surface())
+            .border_1()
+            .border_color(t.border_strong())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().px_1().pb_1().child(ui::section_label("Continue on…", &t)))
+            .child(
+                div()
+                    .px_1()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(t.text_faint())
+                    .child("Moves the conversation, branch and uncommitted changes; it keeps running there."),
+            )
+            .when(targets.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_1()
+                        .py_2()
+                        .text_xs()
+                        .text_color(t.text_muted())
+                        .child("No other machine is online. Sign in on it (Remote & Sync) and keep clanmand running."),
+                )
+            })
+            .children(targets.into_iter().map(|h| {
+                let target = h.clone();
+                div()
+                    .id(SharedString::from(format!("handoff-{}", h.host_id)))
+                    .h(px(34.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.elevated()))
+                    .child(ui::icon(IconName::Monitor, 14.0, t.text_muted()))
+                    .child(div().flex_1().text_sm().text_color(t.text()).child(h.hostname.clone()))
+                    .child(ui::badge(
+                        if h.via == "tailscale" { "Tailscale" } else { "Connect" },
+                        t.text_muted(),
+                        &t,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.continue_on(sid, target.clone(), cx);
+                    }))
+            }))
+            .child(div().my_1().h_px().bg(t.border()))
+            .child(
+                div().px_1().py_1().child(
+                    ui::switch(
+                        "handoff-end-source",
+                        self.handoff_end_source,
+                        "End it on this computer",
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.handoff_end_source = !this.handoff_end_source;
+                        cx.notify();
+                    })),
+                ),
+            )
     }
 }
