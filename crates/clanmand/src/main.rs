@@ -58,6 +58,16 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Keep this host's registration (endpoints + last_seen) fresh for other devices.
+    let hb_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(120));
+        loop {
+            interval.tick().await;
+            hb_state.remote.heartbeat().await;
+        }
+    });
+
     let app = build_router(state);
     let bind_host = std::env::var("CLANMAN_BIND").unwrap_or_else(|_| "0.0.0.0".into());
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;

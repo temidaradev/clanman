@@ -38,36 +38,54 @@ pub fn load_or_create_token(data_dir: &Path) -> Result<String> {
     Ok(token)
 }
 
+/// How a request authenticated; inserted as a request extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    /// This machine's own `auth.token` (local apps / CLI).
+    Local,
+    /// An account token from another machine signed in to the same Clanman account.
+    Account,
+}
+
 /// Bearer token auth middleware for `clanmand`.
+/// Accepts the local token, or (for remote control) an account token that the
+/// sync server confirms belongs to the same account this daemon is signed in to.
 /// Allows `/api/v1/health` without auth so clients can probe daemon liveness.
 pub async fn require_auth(
     State(st): State<Arc<DaemonState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if req.uri().path() == "/api/v1/health" {
         return next.run(req).await;
     }
 
-    let expected = st.auth_token.as_str();
+    // Authorization: Bearer <token>, or ?token=<token> (for WebSocket upgrades).
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string())
+        .or_else(|| {
+            req.uri().query().and_then(|q| {
+                q.split('&')
+                    .find_map(|pair| pair.strip_prefix("token="))
+                    .map(str::to_string)
+            })
+        });
 
-    // 1. Check Authorization: Bearer <token>
-    if let Some(auth_val) = req.headers().get(header::AUTHORIZATION)
-        && let Ok(s) = auth_val.to_str()
-        && let Some(token) = s.strip_prefix("Bearer ")
-        && token.trim() == expected
-    {
-        return next.run(req).await;
-    }
-
-    // 2. Check ?token=<token> (convenient for WebSocket upgrades)
-    if let Some(query) = req.uri().query() {
-        for pair in query.split('&') {
-            if let Some(val) = pair.strip_prefix("token=")
-                && val == expected
-            {
-                return next.run(req).await;
-            }
+    if let Some(token) = presented {
+        let kind = if token == st.auth_token {
+            Some(AuthKind::Local)
+        } else if token.starts_with("cmsync_") && st.remote.verify_account_token(&token).await {
+            Some(AuthKind::Account)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            req.extensions_mut().insert(kind);
+            return next.run(req).await;
         }
     }
 

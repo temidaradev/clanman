@@ -59,6 +59,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             post(cliproxy_login_session),
         )
         .route("/api/v1/remote/status", get(remote_status))
+        .route("/api/v1/remote/hosts", get(remote_hosts))
         .route("/api/v1/remote/pair", post(create_pairing))
         .route("/api/v1/remote/oauth/start", post(remote_oauth_start))
         .route("/api/v1/remote/oauth/poll", post(remote_oauth_poll))
@@ -545,6 +546,22 @@ struct OAuthStartBody {
     sync_url: Option<String>,
 }
 
+/// Hosts on the account plus the account token. Local callers only: a remote
+/// machine must never be able to read this daemon's credentials.
+async fn remote_hosts(
+    State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
+) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        )
+            .into_response();
+    }
+    Json(st.remote.hosts().await).into_response()
+}
+
 async fn remote_oauth_start(
     State(st): State<Arc<DaemonState>>,
     Json(body): Json<OAuthStartBody>,
@@ -719,8 +736,23 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
     };
 
     let mut cmd = CommandBuilder::new("tmux");
-    cmd.args(["-L", &tmux_socket, "attach-session", "-t", &tmux_session]);
+    if tmux_socket == clanman_protocol::TMUX_SOCKET_NAME {
+        // Same UTF-8 + themed status line as the desktop clients' local attach.
+        cmd.args(clanman_protocol::tmux_styled_attach_args(&tmux_session));
+    } else {
+        cmd.args([
+            "-u",
+            "-L",
+            &tmux_socket,
+            "attach-session",
+            "-t",
+            &tmux_session,
+        ]);
+    }
     cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("LANG", "en_US.UTF-8");
+    cmd.env("LC_CTYPE", "en_US.UTF-8");
 
     let Ok(mut child) = pair.slave.spawn_command(cmd) else {
         return;

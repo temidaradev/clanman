@@ -72,3 +72,30 @@ pub struct PairingPayload {
     pub pairing_token: String,
     pub expires_at: DateTime<Utc>,
 }
+
+/// A machine on the signed-in account, as seen by `GET /api/v1/remote/hosts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteHost {
+    pub host_id: String,
+    pub hostname: String,
+    pub platform: String,
+    /// Daemon base URLs to try in order (tunnel, Tailscale, LAN, loopback).
+    pub endpoints: Vec<String>,
+    pub last_seen: DateTime<Utc>,
+    /// Heartbeat seen within the last few minutes.
+    pub online: bool,
+    /// This daemon's own machine.
+    pub is_self: bool,
+}
+
+/// Everything a local app needs to reach the other machines on the account.
+/// Only returned to callers holding this daemon's local token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteHostsResponse {
+    pub account: Option<SyncAccount>,
+    /// Account token to send as `Authorization: Bearer …` (or `?token=` for
+    /// WebSockets) to any other daemon on the same account.
+    pub access_token: Option<String>,
+    pub sync_server_url: Option<String>,
+    pub hosts: Vec<RemoteHost>,
+}

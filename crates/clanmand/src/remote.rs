@@ -2,13 +2,15 @@ use anyhow::{Result, anyhow};
 use base64::Engine;
 use chrono::{Duration, Utc};
 use clanman_protocol::{
-    CloudflareStatus, OAuthPollResponse, OAuthStartResponse, PairingPayload, RemoteStatus,
-    SyncAccount, SyncDevice, TailscaleStatus,
+    CloudflareStatus, OAuthPollResponse, OAuthStartResponse, PairingPayload, RemoteHost,
+    RemoteHostsResponse, RemoteStatus, SyncAccount, SyncDevice, TailscaleStatus,
 };
 use rand::RngCore;
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 use tokio::process::Command;
 
 use crate::harness::resolve_binary;
@@ -29,7 +31,14 @@ pub struct RemoteManager {
     http: Client,
     active_pairing_tokens: Mutex<Vec<(String, chrono::DateTime<Utc>)>>,
     sync: RwLock<SyncSession>,
+    /// Account tokens presented by other machines → (accepted?, checked at).
+    token_cache: Mutex<HashMap<String, (bool, Instant)>>,
 }
+
+/// How long a verified (or rejected) account token is trusted before re-checking.
+const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// A host counts as online if it heartbeated within this window.
+const ONLINE_WINDOW_SECS: i64 = 6 * 60;
 
 impl RemoteManager {
     pub fn new(
@@ -64,6 +73,100 @@ impl RemoteManager {
                 access_token: saved_token,
                 account: saved_account,
             }),
+            token_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Accept a bearer token from another machine if the sync server says it
+    /// belongs to the same account this daemon is signed in to.
+    pub async fn verify_account_token(&self, token: &str) -> bool {
+        let (server_url, own_account) = {
+            let s = self.sync.read().unwrap();
+            (
+                s.server_url.clone(),
+                s.account.as_ref().map(|a| a.id.clone()),
+            )
+        };
+        let Some(own_account) = own_account else {
+            return false;
+        };
+        if let Some((ok, at)) = self.token_cache.lock().unwrap().get(token)
+            && at.elapsed() < TOKEN_CACHE_TTL
+        {
+            return *ok;
+        }
+        let ok = match self
+            .http
+            .get(format!("{server_url}/api/v1/auth/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<SyncAccount>()
+                .await
+                .map(|a| a.id == own_account)
+                .unwrap_or(false),
+            // Rejected by the server: cache the refusal.
+            Ok(_) => false,
+            // Server unreachable: don't cache, so access resumes once it's back.
+            Err(_) => return false,
+        };
+        let mut cache = self.token_cache.lock().unwrap();
+        cache.retain(|_, (_, at)| at.elapsed() < TOKEN_CACHE_TTL);
+        cache.insert(token.to_string(), (ok, Instant::now()));
+        ok
+    }
+
+    /// Re-register this host (fresh endpoints + last_seen) if signed in.
+    pub async fn heartbeat(&self) {
+        let (url, token) = {
+            let s = self.sync.read().unwrap();
+            (s.server_url.clone(), s.access_token.clone())
+        };
+        if let Some(token) = token
+            && let Err(e) = self.register_self_device(&url, &token).await
+        {
+            tracing::debug!("sync heartbeat failed: {e}");
+        }
+    }
+
+    /// Hosts on the signed-in account, plus the token to reach them.
+    pub async fn hosts(&self) -> RemoteHostsResponse {
+        let snap = self.sync.read().unwrap().clone();
+        let devices = match &snap.access_token {
+            Some(token) => self
+                .fetch_synced_devices(&snap.server_url, token)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let now = Utc::now();
+        let mut hosts: Vec<RemoteHost> = devices
+            .into_iter()
+            .map(|d| RemoteHost {
+                is_self: d.host_id == self.host_id,
+                online: d.host_id == self.host_id
+                    || (now - d.last_seen).num_seconds() < ONLINE_WINDOW_SECS,
+                host_id: d.host_id,
+                hostname: d.hostname,
+                platform: d.platform,
+                endpoints: d.endpoints,
+                last_seen: d.last_seen,
+            })
+            .collect();
+        // This machine first, then online hosts, then by name.
+        hosts.sort_by(|a, b| {
+            b.is_self
+                .cmp(&a.is_self)
+                .then(b.online.cmp(&a.online))
+                .then(a.hostname.cmp(&b.hostname))
+        });
+        RemoteHostsResponse {
+            account: snap.account,
+            access_token: snap.access_token,
+            sync_server_url: Some(snap.server_url),
+            hosts,
         }
     }
 
@@ -159,6 +262,7 @@ impl RemoteManager {
         let mut guard = self.sync.write().unwrap();
         guard.access_token = None;
         guard.account = None;
+        self.token_cache.lock().unwrap().clear();
     }
 
     async fn register_self_device(&self, sync_url: &str, token: &str) -> Result<()> {
@@ -207,6 +311,14 @@ impl RemoteManager {
         if let Some(cf_url) = cf.public_url {
             endpoints.insert(0, cf_url);
         }
+        // Primary LAN address, so machines on the same network connect without Tailscale.
+        if let Some(ip) = primary_lan_ip() {
+            let lan = format!("http://{ip}:{}", self.port);
+            if !endpoints.contains(&lan) {
+                let loopback = endpoints.len() - 1;
+                endpoints.insert(loopback, lan);
+            }
+        }
         endpoints
     }
 
@@ -232,6 +344,15 @@ impl RemoteManager {
             expires_at,
         }
     }
+}
+
+/// The local address the OS would use for outbound traffic. Connecting a UDP
+/// socket only selects a route; no packet is sent.
+fn primary_lan_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
 async fn detect_tailscale() -> TailscaleStatus {
