@@ -61,6 +61,7 @@ pub struct ClanmanApp {
 
     pub harnesses: Vec<HarnessInfo>,
     pub harness_defaulted: bool,
+    pub settings_hydrated: bool,
     pub profiles: Vec<ProviderProfile>,
     pub cliproxy: Option<CliProxyStatus>,
     pub remote: Option<RemoteStatus>,
@@ -183,6 +184,7 @@ impl ClanmanApp {
             loading_file_patch: false,
             harnesses: Vec::new(),
             harness_defaulted: false,
+            settings_hydrated: false,
             profiles: Vec::new(),
             cliproxy: None,
             remote: None,
@@ -389,6 +391,24 @@ impl ClanmanApp {
                     app.sessions = sessions;
                     app.harnesses = harnesses;
                     app.profiles = profiles;
+
+                    // Hydrate saved CLIProxy & Sync URLs from daemon on first load
+                    if !app.settings_hydrated {
+                        if let Some(cp) = &cliproxy {
+                            let url = cp.base_url.clone();
+                            app.input_proxy_url
+                                .update(cx, |i, cx| i.set_value(url, cx));
+                            app.settings_hydrated = true;
+                        }
+                        if let Some(rm) = &remote {
+                            if let Some(su) = &rm.sync_server_url {
+                                let url = su.clone();
+                                app.input_sync_url
+                                    .update(cx, |i, cx| i.set_value(url, cx));
+                            }
+                        }
+                    }
+
                     app.cliproxy = cliproxy;
                     app.remote = remote;
                     app.orchestrations = orchestrations;

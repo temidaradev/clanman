@@ -1,5 +1,5 @@
 use clanman_protocol::{
-    AgentRole, ApprovalFormat, HarnessKind, Session, SessionStatus, TMUX_SOCKET_NAME,
+    AgentRole, ApprovalFormat, Session, SessionStatus, TMUX_SOCKET_NAME,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -623,6 +623,12 @@ impl ClanmanApp {
     }
 
     fn render_new_session_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let harness_pills: Vec<AnyElement> = self
+            .harnesses
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| self.dynamic_harness_pill(idx, h, cx).into_any_element())
+            .collect();
         div()
             .w_full()
             .p_4()
@@ -832,10 +838,8 @@ impl ClanmanApp {
                             .items_center()
                             .flex_wrap()
                             .gap_2()
-                            .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Harness:"))
-                            .child(self.harness_pill("Claude", HarnessKind::Claude, cx))
-                            .child(self.harness_pill("Codex", HarnessKind::Codex, cx))
-                            .child(self.harness_pill("Agy", HarnessKind::Agy, cx))
+                            .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Agents:"))
+                            .children(harness_pills)
                             .child(div().ml_2().text_xs().text_color(rgb(0x9ca3af)).child("Profile:"))
                             .children(self.profiles.iter().map(|p| {
                                 let pid = p.id.clone();
@@ -890,27 +894,22 @@ impl ClanmanApp {
             )
     }
 
-    fn harness_pill(
+    fn dynamic_harness_pill(
         &self,
-        label: &'static str,
-        kind: HarnessKind,
+        idx: usize,
+        info: &clanman_protocol::HarnessInfo,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.new_sess_harness == kind;
-        let available = self
-            .harnesses
-            .iter()
-            .find(|h| h.kind == kind)
-            .map(|h| h.available)
-            .unwrap_or(true);
-        let text = if available {
-            label.to_string()
+        let active = self.new_sess_harness == info.kind;
+        let kind = info.kind.clone();
+        let text = if info.available {
+            info.display_name.clone()
         } else {
-            format!("{label} (missing)")
+            format!("{} (missing)", info.display_name)
         };
 
         div()
-            .id(SharedString::from(format!("h-pill-{label}")))
+            .id(SharedString::from(format!("h-pill-{idx}")))
             .px_2p5()
             .py_1()
             .rounded_md()
@@ -922,9 +921,10 @@ impl ClanmanApp {
                 FontWeight::NORMAL
             })
             .bg(if active { rgb(0x3b82f6) } else { rgb(0x1b2030) })
+            .hover(|s| s.bg(if active { rgb(0x2563eb) } else { rgb(0x273046) }))
             .text_color(if active {
                 rgb(0xffffff)
-            } else if available {
+            } else if info.available {
                 rgb(0xd4d4d8)
             } else {
                 rgb(0x71717a)
