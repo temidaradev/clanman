@@ -22,7 +22,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux system dependencies (GPUI, tmux)
         if: runner.os == 'Linux'
@@ -64,11 +64,11 @@ jobs:
       run:
         working-directory: apps/apple
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: apps/apple/.build
           key: spm-${{ runner.os }}-${{ hashFiles('apps/apple/Package.resolved') }}
