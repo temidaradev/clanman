@@ -61,3 +61,40 @@ stop:
     -pkill -f "target/debug/clanmand" 2>/dev/null || true
     -pkill -f "target/debug/clanman-sync" 2>/dev/null || true
     @echo "Stopped clanmand and clanman-sync."
+
+# ---- CI / release -------------------------------------------------------------------
+
+# Run the same checks as GitHub CI (fmt, clippy -D warnings, tests, Swift build)
+ci:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+    cd apps/apple && swift build --product ClanmanMac
+
+# Format all Rust code
+fmt:
+    cargo fmt --all
+
+# Build a universal Clanman.app (+ .zip/.dmg) into ./dist
+package-mac version="0.0.0-dev":
+    ./scripts/package-macos-app.sh {{version}} dist
+
+# Preview release notes for unreleased commits (needs git-cliff)
+changelog:
+    git cliff --unreleased --strip header
+
+# Bump the workspace version, commit and tag; then `git push origin master v<version>`
+release version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    v="{{version}}"; v="${v#v}"
+    [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "invalid semver: $v"; exit 1; }
+    [ -z "$(git status --porcelain)" ] || { echo "working tree not clean"; exit 1; }
+    [ "$(git branch --show-current)" = "master" ] || { echo "release from master"; exit 1; }
+    git rev-parse -q --verify "refs/tags/v$v" >/dev/null && { echo "tag v$v exists"; exit 1; }
+    perl -0pi -e 's/(\[workspace\.package\]\nversion = ")[^"]+"/${1}'"$v"'"/' Cargo.toml
+    cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace
+    git add Cargo.toml Cargo.lock
+    git commit -m "chore(release): v$v"
+    git tag -a "v$v" -m "Clanman v$v"
+    echo "Tagged v$v. Publish with: git push origin master v$v"

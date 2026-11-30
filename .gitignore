@@ -1,6 +1,8 @@
-# Rust
+# Rust (Cargo.lock is committed: reproducible CI & release builds)
 /target
-Cargo.lock
+
+# Release packaging output
+/dist
 
 # macOS
 .DS_Store

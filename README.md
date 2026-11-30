@@ -1,5 +1,8 @@
 # Clanman
 
+[![CI](https://github.com/temidaradev/clanman/actions/workflows/ci.yml/badge.svg)](https://github.com/temidaradev/clanman/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/temidaradev/clanman?include_prereleases&sort=semver)](https://github.com/temidaradev/clanman/releases)
+
 **Clanman** is a local-first, T3 Code-inspired control plane for running and orchestrating your existing AI coding agent harnesses (`agy`, `claude`, `codex`, and custom CLIs) inside persistent `tmux` sessions — with first-class **CLIProxyAPI** subscription routing, a native **GPUI** desktop app, remote control (**Tailscale**, **Cloudflare Tunnel**, and **Account Sync**), and native **iOS (SwiftUI)** & **Android (Kotlin/Compose)** companion apps.
 
 ## Workspace Layout
@@ -26,3 +29,33 @@ cargo run -p clanman-cli -- new --harness claude --cwd .
 # 3. Launch the native GPUI desktop app
 cargo run -p clanman-desktop
 ```
+
+## Install
+
+Grab the latest build from [Releases](https://github.com/temidaradev/clanman/releases):
+
+- **macOS app**: `Clanman-<version>-macos-universal.dmg` (Apple Silicon + Intel). Unless the release is Developer ID-signed, right-click → **Open** the first time.
+- **Daemon, CLI, sync server, GPUI app**: `clanman-<version>-<target>.tar.gz` for `x86_64`/`aarch64` Linux and macOS. Each archive has a `.sha256` next to it.
+
+`clanmand` must be running for the apps to connect (`just ensure-daemon`, or run `clanmand` directly). Sessions run in `tmux`, so install it too.
+
+## Development
+
+```bash
+just            # daemon + SwiftUI macOS app
+just gpui       # daemon + GPUI desktop app
+just ci         # fmt, clippy -D warnings, tests, Swift build — same as GitHub CI
+```
+
+Linux build dependencies (GPUI + tmux): `./scripts/install-linux-deps.sh`. UI tokens and components: [`docs/design-system.md`](docs/design-system.md).
+
+## Releasing
+
+Releases come from tags and use [Conventional Commits](https://www.conventionalcommits.org/) for the notes ([git-cliff](https://git-cliff.org), config in `cliff.toml`).
+
+```bash
+just release 0.2.0             # bumps the workspace version, commits, tags v0.2.0
+git push origin master v0.2.0  # triggers .github/workflows/release.yml
+```
+
+The release workflow builds Linux and macOS binaries plus the universal macOS app, then publishes a GitHub Release with generated notes. To ship a signed and notarized macOS app, add these repository secrets: `MACOS_CERTIFICATE_P12` (base64 Developer ID `.p12`), `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`.
