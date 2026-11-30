@@ -1,12 +1,12 @@
 use clanman_protocol::{
-    AgentRole, ApprovalFormat, Session, SessionStatus, TMUX_SOCKET_NAME,
+    AgentRole, ApprovalFormat, ChatRole, Session, SessionStatus, TMUX_SOCKET_NAME,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::app::{ActiveTab, ClanmanApp, InspectorTab};
+use crate::app::{ActiveTab, ClanmanApp, InspectorTab, SessionViewMode};
 
 impl ClanmanApp {
     pub fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -409,18 +409,74 @@ impl ClanmanApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(self.small_btn(
-                                    "btn-open-prompt",
-                                    "Open prompt",
-                                    rgb(0x1e3a8a),
-                                    rgb(0xbfdbfe),
-                                    cx.listener(|this, _, window, cx| {
-                                        if let Some(term) = &this.active_terminal {
-                                            let fh = term.read(cx).focus_handle();
-                                            window.focus(&fh, cx);
-                                        }
-                                    }),
-                                ))
+                                // Segmented Chat | Terminal (tmux) view toggle
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .p_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(0x0b0d12))
+                                        .border_1()
+                                        .border_color(rgb(0x232736))
+                                        .child(self.small_btn(
+                                            "mode-chat",
+                                            "Chat",
+                                            if self.session_view_mode == SessionViewMode::Chat {
+                                                rgb(0x2563eb)
+                                            } else {
+                                                rgb(0x0b0d12)
+                                            },
+                                            if self.session_view_mode == SessionViewMode::Chat {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x9ca3af)
+                                            },
+                                            cx.listener(|this, _, _, cx| {
+                                                this.session_view_mode = SessionViewMode::Chat;
+                                                if let Some(id) = this.selected_session_id {
+                                                    this.fetch_chat_for_session(id, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(self.small_btn(
+                                            "mode-terminal",
+                                            "Terminal (tmux)",
+                                            if self.session_view_mode == SessionViewMode::Terminal {
+                                                rgb(0x2563eb)
+                                            } else {
+                                                rgb(0x0b0d12)
+                                            },
+                                            if self.session_view_mode == SessionViewMode::Terminal {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x9ca3af)
+                                            },
+                                            cx.listener(|this, _, window, cx| {
+                                                this.session_view_mode = SessionViewMode::Terminal;
+                                                if let Some(term) = &this.active_terminal {
+                                                    let fh = term.read(cx).focus_handle();
+                                                    window.focus(&fh, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .when(self.session_view_mode == SessionViewMode::Terminal, |el| {
+                                    el.child(self.small_btn(
+                                        "btn-open-prompt",
+                                        "Open prompt",
+                                        rgb(0x1e3a8a),
+                                        rgb(0xbfdbfe),
+                                        cx.listener(|this, _, window, cx| {
+                                            if let Some(term) = &this.active_terminal {
+                                                let fh = term.read(cx).focus_handle();
+                                                window.focus(&fh, cx);
+                                            }
+                                        }),
+                                    ))
+                                })
                                 .when(yes_no_prompt.is_some(), |el| {
                                     el.child(self.small_btn(
                                         "btn-approve",
@@ -519,7 +575,9 @@ impl ClanmanApp {
                     )
                 })
             })
-            .child(if let Some(fail) = &self.attach_failure {
+            .child(if selected.is_some() && self.session_view_mode == SessionViewMode::Chat {
+                self.render_chat_view(cx).into_any_element()
+            } else if let Some(fail) = &self.attach_failure {
                 let retry_sid = fail.session_id;
                 let retry_tmux = fail.tmux_session.clone();
                 let copy_cmd = format!("clanman attach {}", &fail.session_id.simple().to_string()[..8]);
@@ -620,6 +678,178 @@ impl ClanmanApp {
                     })
                     .into_any_element()
             })
+    }
+
+    fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let turns = self
+            .active_chat
+            .as_ref()
+            .map(|c| c.turns.clone())
+            .unwrap_or_default();
+        let is_working = self
+            .active_chat
+            .as_ref()
+            .map(|c| c.is_working)
+            .unwrap_or(false);
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(0x0b0d12))
+            // Scrollable T3 Code-style conversation timeline
+            .child(
+                div()
+                    .id("chat-timeline-scroll")
+                    .flex_1()
+                    .w_full()
+                    .px_6()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .when(turns.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_4()
+                                .rounded_md()
+                                .bg(rgb(0x141722))
+                                .border_1()
+                                .border_color(rgb(0x232736))
+                                .text_xs()
+                                .text_color(rgb(0x9ca3af))
+                                .child("Session is live inside tmux. Send a message below or switch to 'Terminal (tmux)' anytime for the raw TUI."),
+                        )
+                    })
+                    .children(turns.into_iter().map(|turn| match turn.role {
+                        ChatRole::User => div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .max_w(px(640.0))
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_lg()
+                                    .bg(rgb(0x1e3a8a))
+                                    .border_1()
+                                    .border_color(rgb(0x3b82f6))
+                                    .text_xs()
+                                    .text_color(rgb(0xf4f4f5))
+                                    .child(turn.content),
+                            )
+                            .into_any_element(),
+                        ChatRole::Tool => div()
+                            .max_w(px(760.0))
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(rgb(0x111520))
+                            .border_1()
+                            .border_color(rgb(0x23293a))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0x1e293b))
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0x60a5fa))
+                                            .child(turn.title.unwrap_or_else(|| "Tool".into())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child(turn.content),
+                            )
+                            .into_any_element(),
+                        ChatRole::Status => div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgb(0x161925))
+                            .text_xs()
+                            .text_color(rgb(0x9ca3af))
+                            .child(turn.content)
+                            .into_any_element(),
+                        ChatRole::Assistant => div()
+                            .max_w(px(780.0))
+                            .p_3p5()
+                            .rounded_lg()
+                            .bg(rgb(0x141722))
+                            .border_1()
+                            .border_color(rgb(0x232736))
+                            .text_xs()
+                            .text_color(rgb(0xe4e4e7))
+                            .child(turn.content)
+                            .into_any_element(),
+                    }))
+                    .when(is_working, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x172554))
+                                .text_xs()
+                                .text_color(rgb(0x93c5fd))
+                                .child("Agent is working in tmux…"),
+                        )
+                    }),
+            )
+            // Bottom T3 Code-style Chat Composer
+            .child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .bg(rgb(0x11131a))
+                    .border_t_1()
+                    .border_color(rgb(0x232736))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "enter" {
+                            this.send_chat_prompt(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(div().flex_1().child(self.input_chat_prompt.clone()))
+                    .child(self.small_btn(
+                        "chat-send-btn",
+                        "Send",
+                        rgb(0x2563eb),
+                        rgb(0xffffff),
+                        cx.listener(|this, _, _, cx| {
+                            this.send_chat_prompt(cx);
+                        }),
+                    ))
+                    .child(self.small_btn(
+                        "chat-stop-btn",
+                        "Interrupt",
+                        rgb(0x27272a),
+                        rgb(0xfca5a5),
+                        cx.listener(|this, _, _, cx| {
+                            // Send Escape to interrupt active generation
+                            this.send_quick_keys("\x1b", false, cx);
+                        }),
+                    )),
+            )
     }
 
     fn render_new_session_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

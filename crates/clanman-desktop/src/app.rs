@@ -3,7 +3,8 @@ use clanman_protocol::{
     AgentRole, CliProxyConnectRequest, CliProxyStatus, CreateOrchestrationRequest,
     CreateSessionRequest, GitDiffSummary, GitFilePatch, HarnessInfo, HarnessKind,
     OAuthStartResponse, Orchestration, OrchestrationDetail, PairingPayload, ProviderProfile,
-    RemoteStatus, Session, SpawnAgentRequest, DEFAULT_CLIPROXY_PORT, DEFAULT_DAEMON_PORT,
+    RemoteStatus, Session, SessionChatSnapshot, SpawnAgentRequest, DEFAULT_CLIPROXY_PORT,
+    DEFAULT_DAEMON_PORT,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -29,6 +30,12 @@ pub enum InspectorTab {
     Harnesses,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionViewMode {
+    Chat,
+    Terminal,
+}
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -41,6 +48,7 @@ pub struct ClanmanApp {
     pub client: ClanmanClient,
     pub daemon_online: bool,
     pub active_tab: ActiveTab,
+    pub session_view_mode: SessionViewMode,
     pub inspector_tab: InspectorTab,
     pub inspector_open: bool,
 
@@ -48,6 +56,8 @@ pub struct ClanmanApp {
     pub sessions: Vec<Session>,
     pub selected_session_id: Option<Uuid>,
     pub active_terminal: Option<Entity<TmuxTerminal>>,
+    pub active_chat: Option<SessionChatSnapshot>,
+    pub input_chat_prompt: Entity<TextInput>,
     pub attach_failure: Option<AttachFailure>,
     pub confirming_end_session: Option<Uuid>,
     pub end_remove_worktree: bool,
@@ -162,6 +172,14 @@ impl ClanmanApp {
             cx.new(|cx| TextInput::new("in-spawn-title", "Agent title (e.g. Backend API)", "", cx));
         let input_spawn_task =
             cx.new(|cx| TextInput::new("in-spawn-task", "Task prompt for child agent...", "", cx));
+        let input_chat_prompt = cx.new(|cx| {
+            TextInput::new(
+                "in-chat-prompt",
+                "Ask your agent anything… (runs live inside tmux)",
+                "",
+                cx,
+            )
+        });
 
         let mut app = Self {
             rt,
@@ -169,11 +187,14 @@ impl ClanmanApp {
             base_url,
             daemon_online: false,
             active_tab: ActiveTab::Sessions,
+            session_view_mode: SessionViewMode::Chat,
             inspector_tab: InspectorTab::Diffs,
             inspector_open: true,
             sessions: Vec::new(),
             selected_session_id: None,
             active_terminal: None,
+            active_chat: None,
+            input_chat_prompt,
             attach_failure: None,
             confirming_end_session: None,
             end_remove_worktree: false,
@@ -318,6 +339,7 @@ impl ClanmanApp {
                             vec![],
                             None,
                             None,
+                            None,
                         );
                     }
                     let sessions = client.list_sessions().await.unwrap_or_default();
@@ -328,6 +350,10 @@ impl ClanmanApp {
                     let orchestrations = client.list_orchestrations().await.unwrap_or_default();
                     let diff = match requested_session_id {
                         Some(id) => client.session_diff(id).await.ok(),
+                        None => None,
+                    };
+                    let chat = match requested_session_id {
+                        Some(id) => client.session_chat(id).await.ok(),
                         None => None,
                     };
                     let orch_detail = match selected_orch_id
@@ -345,6 +371,7 @@ impl ClanmanApp {
                         remote,
                         orchestrations,
                         diff,
+                        chat,
                         orch_detail,
                     )
                 })
@@ -359,6 +386,7 @@ impl ClanmanApp {
                 remote,
                 orchestrations,
                 diff,
+                chat,
                 orch_detail,
             )) = snapshot
             {
@@ -414,10 +442,11 @@ impl ClanmanApp {
                     app.orchestrations = orchestrations;
                     app.selected_orch = orch_detail;
 
-                    // Apply diff ONLY if the user is still viewing the session that requested it!
+                    // Apply diff & chat ONLY if the user is still viewing the session that requested it!
                     if app.selected_session_id == requested_session_id {
                         app.active_diff_session_id = requested_session_id;
                         app.active_diff = diff;
+                        app.active_chat = chat;
                     }
 
                     if app.selected_session_id.is_none() {
@@ -438,13 +467,15 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
-            // Clear stale diff & patch immediately when switching sessions
+            // Clear stale diff, chat & patch immediately when switching sessions
             self.active_diff_session_id = None;
             self.active_diff = None;
+            self.active_chat = None;
             self.selected_diff_file = None;
             self.active_file_patch = None;
             self.loading_file_patch = false;
             self.fetch_diff_for_session(session.id, cx);
+            self.fetch_chat_for_session(session.id, cx);
         }
 
         let needs_reattach = self
@@ -482,6 +513,54 @@ impl ClanmanApp {
             }
         }
         cx.notify();
+    }
+
+    pub fn fetch_chat_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.session_chat(session_id).await })
+                .await;
+            if let Ok(Ok(chat)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if app.selected_session_id == Some(session_id) {
+                        app.active_chat = Some(chat);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn send_chat_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id else {
+            return;
+        };
+        let prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.input_chat_prompt
+            .update(cx, |i, cx| i.set_value("", cx));
+
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.send_prompt(session_id, &prompt).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(())) => app.fetch_chat_for_session(session_id, cx),
+                    Ok(Err(e)) => app.set_banner(format!("Send prompt failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn fetch_diff_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
