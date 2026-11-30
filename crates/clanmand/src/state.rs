@@ -265,6 +265,71 @@ impl DaemonState {
         })
     }
 
+    /// Launch an interactive tmux session running a harness's real native login/auth command.
+    pub async fn launch_harness_login_session(&self, kind: &HarnessKind) -> Result<Session> {
+        let (bin_name, login_args) = match kind {
+            HarnessKind::Claude => ("claude", "auth login"),
+            HarnessKind::Codex => ("codex", "login"),
+            HarnessKind::Autolith => ("autolith", "auth"),
+            HarnessKind::OpenCode => ("opencode", "auth login"),
+            HarnessKind::Agy => ("agy", ""),
+            HarnessKind::Custom(name) => (name.as_str(), "login"),
+        };
+
+        let bin = resolve_binary(bin_name).ok_or_else(|| {
+            anyhow!("'{bin_name}' is not installed or not found in PATH.")
+        })?;
+        let bin_str = bin.display().to_string();
+
+        let id = Uuid::new_v4();
+        let short = &id.simple().to_string()[..8];
+        let tmux_session = format!("cm-auth-{}-{short}", sanitize_slug(kind.as_str()));
+        let cwd = dirs::home_dir()
+            .unwrap_or_else(|| Path::new("/tmp").to_path_buf())
+            .display()
+            .to_string();
+
+        let cmd = if login_args.is_empty() {
+            format!("sh -lc \"{bin_str}\"")
+        } else if matches!(kind, HarnessKind::Claude) {
+            // Unset proxy vars so native Claude OAuth login works cleanly
+            format!(
+                "sh -lc \"env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL {bin_str} {login_args}; echo ''; echo 'Authentication finished. Press Enter to close.'; read\""
+            )
+        } else {
+            format!(
+                "sh -lc \"{bin_str} {login_args}; echo ''; echo 'Authentication finished. Press Enter to close.'; read\""
+            )
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert("TERM".into(), "xterm-256color".into());
+        self.tmux
+            .create_session(&tmux_session, &cwd, &env, &cmd)
+            .await?;
+
+        let now = Utc::now();
+        let session = Session {
+            id,
+            name: format!("Sign in: {}", kind.display_name()),
+            tmux_session,
+            workspace_path: cwd,
+            worktree_path: None,
+            branch: None,
+            harness: kind.clone(),
+            profile_id: Some("native".into()),
+            model_override: None,
+            status: SessionStatus::Running,
+            created_at: now,
+            last_activity_at: now,
+        };
+        self.store.upsert_session(&session)?;
+        self.emit(DaemonEvent::SessionCreated {
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
     /// Launch an interactive tmux session to run CLIProxyAPI OAuth login (or Homebrew install).
     pub async fn launch_cliproxy_helper_session(&self, provider: &str) -> Result<Session> {
         let id = Uuid::new_v4();

@@ -29,6 +29,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/harnesses", get(list_harnesses))
+        .route("/api/v1/harnesses/{kind}/login", post(harness_login))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/v1/sessions/{id}",
@@ -83,6 +84,20 @@ async fn health() -> impl IntoResponse {
 
 async fn list_harnesses(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(st.harnesses.list())
+}
+
+async fn harness_login(
+    State(st): State<Arc<DaemonState>>,
+    Path(kind_str): Path<String>,
+) -> impl IntoResponse {
+    let kind: clanman_protocol::HarnessKind = kind_str.parse().unwrap();
+    match st.launch_harness_login_session(&kind).await {
+        Ok(session) => (StatusCode::CREATED, Json(serde_json::json!(session))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn list_sessions(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {

@@ -96,6 +96,18 @@ impl ClanmanClient {
         Self::decode_json(resp).await
     }
 
+    pub async fn harness_login_session(&self, harness_kind: &str) -> Result<Session> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/harnesses/{harness_kind}/login",
+                self.base_url
+            ))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<Session>> {
         let resp = self
             .http
