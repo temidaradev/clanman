@@ -979,6 +979,37 @@ fn parse_claude_transcript(raw: &str) -> Vec<clanman_protocol::ChatTurn> {
                     }
                 }
             }
+            // Messages typed while the agent was mid-turn are recorded as queued
+            // commands, not user turns; show them where they were delivered.
+            "attachment" => {
+                let att = val.get("attachment");
+                let is_human_prompt = att.and_then(|a| a.get("type")).and_then(|t| t.as_str())
+                    == Some("queued_command")
+                    && att
+                        .and_then(|a| a.pointer("/origin/kind"))
+                        .and_then(|k| k.as_str())
+                        .is_none_or(|k| k == "human");
+                if is_human_prompt {
+                    let text = match att.and_then(|a| a.get("prompt")) {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Array(blocks)) => blocks
+                            .iter()
+                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .trim()
+                            .to_string(),
+                        _ => String::new(),
+                    };
+                    if !text.is_empty() {
+                        turns.push(clanman_protocol::ChatTurn {
+                            role: ChatRole::User,
+                            title: None,
+                            content: text,
+                        });
+                    }
+                }
+            }
             "assistant" => {
                 if let Some(arr) = val
                     .get("message")
@@ -1139,6 +1170,27 @@ mod tests {
             Some("Synthesizing\u{2026} (32m 36s \u{b7} \u{2193} 105.9k tokens)")
         );
         assert_eq!(a.tip.as_deref(), Some("Use /btw to ask a side question"));
+    }
+
+    #[test]
+    fn mid_turn_messages_become_user_turns() {
+        let raw = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"first"}}"#,
+            "\n",
+            r#"{"type":"queue-operation","operation":"enqueue","content":"second"}"#,
+            "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"second","origin":{"kind":"human"}}}"#,
+            "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"bg","origin":{"kind":"task-notification"}}}"#,
+            "\n",
+        );
+        let turns = parse_claude_transcript(raw);
+        let users: Vec<&str> = turns
+            .iter()
+            .filter(|t| t.role == ChatRole::User)
+            .map(|t| t.content.as_str())
+            .collect();
+        assert_eq!(users, vec!["first", "second"]);
     }
 
     #[test]
