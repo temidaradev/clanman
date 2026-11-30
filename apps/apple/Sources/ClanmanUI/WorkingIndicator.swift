@@ -268,6 +268,7 @@ struct SpinnerGlyph: View {
     let style: SpinnerStyle
     let elapsed: TimeInterval
     let color: Color
+    var size: CGFloat = 14
 
     var body: some View {
         Group {
@@ -284,12 +285,13 @@ struct SpinnerGlyph: View {
                             .scaleEffect(0.6 + 0.6 * phase)
                     )
                     .frame(width: 16, height: 14)
+                    .scaleEffect(size / 14)
             } else {
                 let frames = style.frames
                 Text(frames[Int(elapsed / 0.12) % frames.count])
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .font(.system(size: size, weight: .semibold, design: .monospaced))
                     .foregroundStyle(color)
-                    .frame(minWidth: 16, alignment: .center)
+                    .frame(minWidth: size + 2, alignment: .center)
                     .fixedSize()
             }
         }

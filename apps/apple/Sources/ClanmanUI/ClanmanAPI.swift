@@ -230,6 +230,44 @@ public struct SessionChatSnapshot: Codable, Equatable {
     }
 }
 
+/// A Claude Code subagent (Task / Agent tool) spawned by a session.
+/// `GET /api/v1/sessions/{id}/subagents` lists them newest first.
+public struct SubagentInfo: Codable, Equatable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let agent_type: String
+    public let description: String
+    public let model: String?
+    /// `"running"` (transcript written in the last ~75s) or `"done"`.
+    public let status: String
+    public let started_at: String?
+    public let updated_at: String?
+    public let turns_count: Int
+    public let tool_calls: Int
+    public let last_text: String?
+
+    public var isRunning: Bool { status == "running" }
+    public var startedDate: Date? { parseRFC3339(started_at) }
+    public var updatedDate: Date? { parseRFC3339(updated_at) }
+
+    /// Non-empty model, else nil.
+    public var modelLabel: String? {
+        guard let m = model?.trimmingCharacters(in: .whitespaces), !m.isEmpty else { return nil }
+        return m
+    }
+
+    /// Non-empty `last_text` preview, else nil.
+    public var preview: String? {
+        guard let s = last_text?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// Description, or the agent type when the description is empty.
+    public var title: String {
+        let d = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return d.isEmpty ? agent_type : d
+    }
+}
+
 public struct GitFileChange: Codable, Equatable, Identifiable {
     public var id: String { path }
     public let path: String
@@ -467,6 +505,16 @@ public final class ClanmanAPI: @unchecked Sendable {
 
     public func sessionChat(id: String) async throws -> SessionChatSnapshot {
         try await request("/api/v1/sessions/\(id)/chat")
+    }
+
+    /// Claude Code subagents of a session, newest first (empty for other agents).
+    public func listSubagents(sessionID: String) async throws -> [SubagentInfo] {
+        try await request("/api/v1/sessions/\(sessionID)/subagents", timeout: 8)
+    }
+
+    /// One subagent's transcript, in the same shape as the session chat snapshot.
+    public func subagentChat(sessionID: String, agentID: String) async throws -> SessionChatSnapshot {
+        try await request("/api/v1/sessions/\(sessionID)/subagents/\(agentID)")
     }
 
     public func sendPrompt(id: String, prompt: String) async throws {

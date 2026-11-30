@@ -292,6 +292,7 @@ struct SidebarView: View {
             showSnippet: showSnippet,
             isUnread: vm.isUnread(session),
             diff: vm.diffStats[session.id],
+            runningSubagents: vm.runningSubagentCount(session.id),
             renameText: renamingID == session.id ? $renameText : nil,
             onCommitRename: {
                 vm.renameSession(session, to: renameText)
@@ -560,6 +561,8 @@ struct SessionRow: View {
     let showSnippet: Bool
     var isUnread = false
     var diff: DiffStat?
+    /// Claude subagents currently running in this session ("⑂ 2").
+    var runningSubagents = 0
     /// Non-nil while the row is being renamed inline.
     var renameText: Binding<String>?
     var onCommitRename: () -> Void = {}
@@ -614,6 +617,16 @@ struct SessionRow: View {
                     if isUnread {
                         Circle().fill(t.accent).frame(width: 6, height: 6)
                             .help("New activity since you last looked")
+                    }
+                    if runningSubagents > 0 {
+                        Text("⑂ \(runningSubagents)")
+                            .font(ClanFont.mono(10, weight: .medium))
+                            .foregroundStyle(t.accent)
+                            .padding(.horizontal, 4)
+                            .frame(height: 15)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(t.accentSoft))
+                            .fixedSize()
+                            .help("\(runningSubagents) subagent\(runningSubagents == 1 ? "" : "s") running")
                     }
                     Spacer(minLength: 4)
                     Group {

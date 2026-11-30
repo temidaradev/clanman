@@ -35,12 +35,14 @@ public enum SessionDisplayMode: String, CaseIterable, Identifiable {
 public enum InspectorSection: String, CaseIterable, Identifiable {
     case diffs = "Changes"
     case usage = "Usage"
+    case agents = "Agents"
     public var id: String { rawValue }
 
     public var icon: String {
         switch self {
         case .diffs: return "plusminus"
         case .usage: return "gauge.with.dots.needle.33percent"
+        case .agents: return "person.2"
         }
     }
 }
@@ -214,6 +216,24 @@ public final class ClanmanViewModel: ObservableObject {
     @Published public var settingsRequest = 0
     /// iOS: Settings sheet.
     @Published public var showSettingsSheet = false
+    // MARK: Subagents
+    /// Claude Code subagents per session id, newest first (selected session polled every
+    /// ~4s / ~15s; the rest on the ~30s diff-badge loop).
+    @Published public var subagents: [String: [SubagentInfo]] = [:]
+    /// Client-side time the selected session's list was last fetched.
+    @Published public var subagentsFetchedAt: Date?
+    @Published public var subagentsLoading = false
+    /// The subagent whose transcript replaces the selected session's chat (nil = the chat).
+    @Published public var openSubagentID: String?
+    @Published public var activeSubagentChat: SessionChatSnapshot?
+    /// When the open subagent transcript was opened (working-indicator fallback clock).
+    @Published public var subagentOpenedAt = Date()
+    var lastSubagentFetch: (sessionID: String, at: Date)?
+    /// Number of Task / Agent tool turns in the selected chat at the last poll.
+    var lastSubagentToolTurns = 0
+    var subagentTask: Task<Void, Never>?
+    var subagentChatTask: Task<Void, Never>?
+
     /// Statuses from the previous poll (for attention / finished notifications).
     var previousStatuses: [String: SessionStatusInfo] = [:]
     var notifiedBaseline = false
@@ -295,6 +315,16 @@ public final class ClanmanViewModel: ObservableObject {
                 while !Task.isCancelled {
                     await self?.refreshAccount()
                     try? await Task.sleep(nanoseconds: 30_000_000_000)
+                }
+            }
+        }
+        if subagentTask == nil {
+            // Ticks every second; fetches the selected session's subagents every ~4s while
+            // the Agents tab is visible and every ~15s otherwise.
+            subagentTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.subagentTick()
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
         }
@@ -487,6 +517,7 @@ public final class ClanmanViewModel: ObservableObject {
                 if chat != activeChat { activeChat = chat }
                 reconcilePending(with: chat)
                 updateWorkingClock()
+                noteSubagentToolTurns(in: chat)
             }
             if let diff = try? await api.sessionDiff(id: captured), selectedSessionID == captured {
                 if diff != activeDiff { activeDiff = diff }
@@ -514,8 +545,9 @@ public final class ClanmanViewModel: ObservableObject {
                 if let stat { out[id] = stat }
             }
         }
-        guard boundAPI === api, out != diffStats else { return }
-        diffStats = out
+        guard boundAPI === api else { return }
+        if out != diffStats { diffStats = out }
+        await refreshSidebarSubagents()
     }
 
     public func selectSession(_ session: ClanmanSession) {
@@ -536,6 +568,8 @@ public final class ClanmanViewModel: ObservableObject {
             activeFilePatch = nil
             workingStartedAt = nil
             updateWorkingClock()
+            closeSubagent()
+            lastSubagentToolTurns = 0
             if ["claude", "codex", "agy"].contains(session.harness) {
                 displayMode = .chat
             } else {
@@ -834,6 +868,7 @@ public final class ClanmanViewModel: ObservableObject {
             selectedSessionID = nil
             activeChat = nil
             activeDiff = nil
+            closeSubagent()
         }
         await refreshAll()
     }

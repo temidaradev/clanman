@@ -1,14 +1,17 @@
 import SwiftUI
 
-/// One rendered row of the transcript: a single turn, or a run of consecutive tool turns.
+/// One rendered row of the transcript: a single turn, a run of consecutive tool turns, or a
+/// Claude `Task` / `Agent` call shown as a subagent card. Ids are transcript indices.
 enum ChatItem: Identifiable {
     case turn(index: Int, turn: ChatTurn)
     case toolRun(start: Int, tools: [(index: Int, turn: ChatTurn)])
+    case subagent(index: Int, turn: ChatTurn)
 
     var id: Int {
         switch self {
         case let .turn(index, _): return index
         case let .toolRun(start, _): return start
+        case let .subagent(index, _): return index
         }
     }
 
@@ -16,14 +19,16 @@ enum ChatItem: Identifiable {
         switch self {
         case let .turn(_, turn): return turn.role
         case .toolRun: return "tool"
+        case .subagent: return "subagent"
         }
     }
 
     /// Tool / thinking rows sit tight together (4pt) instead of the 20pt turn gap.
     var isActivity: Bool { role == "tool" || role == "thinking" }
 
-    /// Groups consecutive tool turns (2+) into a single collapsible run.
-    static func build(_ turns: [ChatTurn], showThinking: Bool) -> [ChatItem] {
+    /// Groups consecutive tool turns (2+) into a single collapsible run. With
+    /// `subagentCards`, Task / Agent calls break runs and become their own card.
+    static func build(_ turns: [ChatTurn], showThinking: Bool, subagentCards: Bool = false) -> [ChatItem] {
         var out: [ChatItem] = []
         var run: [(index: Int, turn: ChatTurn)] = []
 
@@ -38,7 +43,10 @@ enum ChatItem: Identifiable {
 
         for (index, turn) in turns.enumerated() {
             if turn.role == "thinking" && !showThinking { continue }
-            if turn.role == "tool" {
+            if subagentCards && SubagentCall.isCall(turn) {
+                flush()
+                out.append(.subagent(index: index, turn: turn))
+            } else if turn.role == "tool" {
                 run.append((index, turn))
             } else {
                 flush()
@@ -73,100 +81,106 @@ private struct ChatContentFrameKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
-struct ChatView: View {
-    @ObservedObject var vm: ClanmanViewModel
-    let session: ClanmanSession
+/// Options for the shared transcript renderer.
+struct ChatTranscriptOptions {
+    /// No composer floats over the transcript (e.g. subagent transcripts).
+    var readOnly = false
+    /// Space reserved at the bottom for the floating composer stack (ignored when read-only).
+    var bottomInset: CGFloat = 0
+    var showThinking = true
+    var fontSize: CGFloat = SettingsDefault.chatFontSize
+    /// Agent kind, for the run glyph in the left margin.
+    var harness: String
+    var harnessName: String
+}
+
+/// The chat transcript renderer shared by the session chat and subagent transcripts:
+/// turns, tool runs, thinking, status captions and (optionally) subagent cards, with
+/// bottom-pinned auto-scroll. Callers add the intro, pending bubbles and working indicator.
+struct ChatTranscript<Intro: View, Footer: View>: View {
+    let turns: [ChatTurn]
+    let options: ChatTranscriptOptions
+    /// Changes keep the view pinned to the bottom (when it already was).
+    var isWorking = false
+    /// Show `intro` when there are no turns.
+    var showsIntro = false
+    /// Bumped to force a jump to the bottom (e.g. the user just sent something).
+    var scrollRequest = 0
+    /// Subagents for inline Task / Agent cards; nil renders those calls as plain tool rows.
+    var subagents: [SubagentInfo]?
+    var onOpenSubagent: ((SubagentInfo) -> Void)?
+    @ViewBuilder let intro: () -> Intro
+    @ViewBuilder let footer: () -> Footer
+
     @Environment(\.clanTheme) private var t
     @State private var expandedThinking: Set<Int> = []
     @State private var expandedTools: Set<Int> = []
     @State private var expandedRuns: Set<Int> = []
-    @FocusState private var composerFocused: Bool
-    @AppStorage(SettingsKey.chatFontSize) private var chatFontSize = SettingsDefault.chatFontSize
-    @AppStorage(SettingsKey.sendKey) private var sendKeyRaw = SendKeyMode.enter.rawValue
-
-    private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
 
     // Auto-scroll bookkeeping.
     @State private var isAtBottom = true
     @State private var lastContentTop: CGFloat?
     @State private var viewportHeight: CGFloat = 0
-    @State private var composerHeight: CGFloat = 150
 
     /// Column gutter; wide enough for the run glyph that hangs in the left margin.
-    private static let gutter: CGFloat = 36
+    static var gutter: CGFloat { 36 }
 
-    private var shortName: String { HarnessStyle.shortName(session.harness) }
-    private var pending: [PendingPrompt] { vm.visiblePendingPrompts }
-    private var chat: SessionChatSnapshot? { vm.activeChat?.session_id == session.id ? vm.activeChat : nil }
-    /// True for chat-runner turns *and* work driven from the tmux TUI.
-    private var isWorking: Bool { chat?.is_working == true || !pending.isEmpty }
+    private var bottomSpace: CGFloat { options.readOnly ? 28 : options.bottomInset + 8 }
 
     var body: some View {
-        let all = chat?.turns ?? []
-        let items = ChatItem.build(all, showThinking: vm.showThinking)
+        let items = ChatItem.build(turns, showThinking: options.showThinking, subagentCards: subagents != nil)
         let starts = ChatItem.runStarts(items)
+        let cards = subagents.map { SubagentCall.match(turns, to: $0) } ?? [:]
 
-        ZStack(alignment: .bottom) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
-                        if items.isEmpty && pending.isEmpty && !isWorking {
-                            intro
-                        }
-                        ForEach(Array(items.enumerated()), id: \.element.id) { position, item in
-                            let previous = position > 0 ? items[position - 1] : nil
-                            itemView(item)
-                                .overlay(alignment: .topLeading) {
-                                    if starts.contains(position) { runGlyph }
-                                }
-                                // 20pt stack spacing − 16 = 4pt between consecutive tool / thinking lines.
-                                .padding(.top, item.isActivity && previous?.isActivity == true ? -16 : 0)
-                        }
-                        ForEach(pending) { p in
-                            UserBubble(text: p.text, isPending: true, fontSize: chatFontSize)
-                        }
-                        if isWorking {
-                            workingIndicator
-                        }
-                        // Space for the floating composer stack.
-                        Color.clear.frame(height: composerHeight + 8).id("chat-bottom")
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if items.isEmpty && showsIntro {
+                        intro()
                     }
-                    .frame(maxWidth: 760)
-                    .padding(.horizontal, Self.gutter)
-                    .padding(.top, 28)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        GeometryReader { g in
-                            Color.clear.preference(key: ChatContentFrameKey.self, value: g.frame(in: .named("chat-scroll")))
-                        }
-                    )
+                    ForEach(Array(items.enumerated()), id: \.element.id) { position, item in
+                        let previous = position > 0 ? items[position - 1] : nil
+                        itemView(item, cards: cards)
+                            .overlay(alignment: .topLeading) {
+                                if starts.contains(position) { runGlyph }
+                            }
+                            // 20pt stack spacing − 16 = 4pt between consecutive tool / thinking lines.
+                            .padding(.top, item.isActivity && previous?.isActivity == true ? -16 : 0)
+                    }
+                    footer()
+                    Color.clear.frame(height: bottomSpace).id("chat-bottom")
                 }
-                .coordinateSpace(name: "chat-scroll")
-                .scrollContentBackground(.hidden)
+                .frame(maxWidth: 760)
+                .padding(.horizontal, Self.gutter)
+                .padding(.top, 28)
+                .frame(maxWidth: .infinity)
                 .background(
                     GeometryReader { g in
-                        Color.clear
-                            .onAppear { viewportHeight = g.size.height }
-                            .onChange(of: g.size.height) { _, h in viewportHeight = h }
+                        Color.clear.preference(key: ChatContentFrameKey.self, value: g.frame(in: .named("chat-scroll")))
                     }
                 )
-                .onPreferenceChange(ChatContentFrameKey.self) { frame in
-                    trackScroll(frame)
-                }
-                .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
-                .onChange(of: all.count) { followIfAtBottom(proxy, animated: true) }
-                .onChange(of: all.last?.content.count) { followIfAtBottom(proxy, animated: false) }
-                .onChange(of: isWorking) { followIfAtBottom(proxy, animated: true) }
-                .onChange(of: vm.chatScrollRequest) {
-                    // The user just sent something: always jump to the bottom.
-                    isAtBottom = true
-                    withAnimation(.snappy) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
-                }
             }
-
-            composerStack
+            .coordinateSpace(name: "chat-scroll")
+            .scrollContentBackground(.hidden)
+            .background(
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear { viewportHeight = g.size.height }
+                        .onChange(of: g.size.height) { _, h in viewportHeight = h }
+                }
+            )
+            .onPreferenceChange(ChatContentFrameKey.self) { frame in
+                trackScroll(frame)
+            }
+            .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: turns.count) { followIfAtBottom(proxy, animated: true) }
+            .onChange(of: turns.last?.content.count) { followIfAtBottom(proxy, animated: false) }
+            .onChange(of: isWorking) { followIfAtBottom(proxy, animated: true) }
+            .onChange(of: scrollRequest) {
+                isAtBottom = true
+                withAnimation(.snappy) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            }
         }
-        .background(t.canvas)
     }
 
     /// Only a change of the content's *top* edge means the user scrolled; growth at the
@@ -185,6 +199,126 @@ struct ChatView: View {
         } else {
             proxy.scrollTo("chat-bottom", anchor: .bottom)
         }
+    }
+
+    /// Small harness glyph hanging in the left margin at the start of an agent run.
+    private var runGlyph: some View {
+        Image(systemName: HarnessStyle.icon(options.harness))
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(t.textFaint)
+            .frame(width: 18, height: 18)
+            .background(Circle().fill(t.surface))
+            .offset(x: -28, y: 0)
+            .help(options.harnessName)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func itemView(_ item: ChatItem, cards: [Int: SubagentInfo]) -> some View {
+        switch item {
+        case let .turn(index, turn):
+            turnView(turn, index: index)
+        case let .toolRun(start, tools):
+            ToolRunView(
+                tools: tools,
+                isExpanded: expandedRuns.contains(start),
+                expandedTools: expandedTools,
+                onToggle: { toggle(start, in: &expandedRuns) },
+                onToggleTool: { toggle($0, in: &expandedTools) }
+            )
+        case let .subagent(index, turn):
+            let agent = cards[index]
+            SubagentCard(call: SubagentCall.parse(turn), agent: agent) {
+                if let agent { onOpenSubagent?(agent) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func turnView(_ turn: ChatTurn, index: Int) -> some View {
+        switch turn.role {
+        case "user":
+            UserBubble(text: turn.content, fontSize: options.fontSize)
+        case "thinking":
+            ThinkingBlock(
+                content: turn.content,
+                isExpanded: expandedThinking.contains(index)
+            ) {
+                toggle(index, in: &expandedThinking)
+            }
+        case "tool":
+            ToolRow(
+                name: turn.title ?? "Tool",
+                summary: turn.content,
+                isExpanded: expandedTools.contains(index)
+            ) {
+                toggle(index, in: &expandedTools)
+            }
+        case "status":
+            StatusCaption(turn: turn)
+        default:
+            MarkdownText(content: turn.content, theme: t, fontSize: options.fontSize)
+                .equatable()
+        }
+    }
+
+    private func toggle(_ index: Int, in set: inout Set<Int>) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if set.contains(index) { set.remove(index) } else { set.insert(index) }
+        }
+    }
+}
+
+struct ChatView: View {
+    @ObservedObject var vm: ClanmanViewModel
+    let session: ClanmanSession
+    @Environment(\.clanTheme) private var t
+    @FocusState private var composerFocused: Bool
+    @AppStorage(SettingsKey.chatFontSize) private var chatFontSize = SettingsDefault.chatFontSize
+    @AppStorage(SettingsKey.sendKey) private var sendKeyRaw = SendKeyMode.enter.rawValue
+
+    private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
+
+    @State private var composerHeight: CGFloat = 150
+
+    private static var gutter: CGFloat { 36 }
+
+    private var shortName: String { HarnessStyle.shortName(session.harness) }
+    private var pending: [PendingPrompt] { vm.visiblePendingPrompts }
+    private var chat: SessionChatSnapshot? { vm.activeChat?.session_id == session.id ? vm.activeChat : nil }
+    /// True for chat-runner turns *and* work driven from the tmux TUI.
+    private var isWorking: Bool { chat?.is_working == true || !pending.isEmpty }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            ChatTranscript(
+                turns: chat?.turns ?? [],
+                options: ChatTranscriptOptions(
+                    bottomInset: composerHeight,
+                    showThinking: vm.showThinking,
+                    fontSize: chatFontSize,
+                    harness: session.harness,
+                    harnessName: vm.harnessDisplayName(session.harness)
+                ),
+                isWorking: isWorking,
+                showsIntro: pending.isEmpty && !isWorking,
+                scrollRequest: vm.chatScrollRequest,
+                subagents: ClanmanViewModel.supportsSubagents(session) ? (vm.subagents[session.id] ?? []) : nil,
+                onOpenSubagent: { vm.openSubagent($0.id) }
+            ) {
+                intro
+            } footer: {
+                ForEach(pending) { p in
+                    UserBubble(text: p.text, isPending: true, fontSize: chatFontSize)
+                }
+                if isWorking {
+                    workingIndicator
+                }
+            }
+
+            composerStack
+        }
+        .background(t.canvas)
     }
 
     // MARK: Pieces
@@ -210,18 +344,6 @@ struct ChatView: View {
         .padding(.top, 110)
     }
 
-    /// Small harness glyph hanging in the left margin at the start of an agent run.
-    private var runGlyph: some View {
-        Image(systemName: HarnessStyle.icon(session.harness))
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(t.textFaint)
-            .frame(width: 18, height: 18)
-            .background(Circle().fill(t.surface))
-            .offset(x: -28, y: 0)
-            .help(vm.harnessDisplayName(session.harness))
-            .accessibilityHidden(true)
-    }
-
     private var workingIndicator: some View {
         WorkingIndicator(
             startedAt: vm.workingStartedAt ?? .now,
@@ -231,56 +353,6 @@ struct ChatView: View {
         )
         .padding(.vertical, 2)
         .help("\(shortName) is working")
-    }
-
-    @ViewBuilder
-    private func itemView(_ item: ChatItem) -> some View {
-        switch item {
-        case let .turn(index, turn):
-            turnView(turn, index: index)
-        case let .toolRun(start, tools):
-            ToolRunView(
-                tools: tools,
-                isExpanded: expandedRuns.contains(start),
-                expandedTools: expandedTools,
-                onToggle: { toggle(start, in: &expandedRuns) },
-                onToggleTool: { toggle($0, in: &expandedTools) }
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func turnView(_ turn: ChatTurn, index: Int) -> some View {
-        switch turn.role {
-        case "user":
-            UserBubble(text: turn.content, fontSize: chatFontSize)
-        case "thinking":
-            ThinkingBlock(
-                content: turn.content,
-                isExpanded: expandedThinking.contains(index)
-            ) {
-                toggle(index, in: &expandedThinking)
-            }
-        case "tool":
-            ToolRow(
-                name: turn.title ?? "Tool",
-                summary: turn.content,
-                isExpanded: expandedTools.contains(index)
-            ) {
-                toggle(index, in: &expandedTools)
-            }
-        case "status":
-            StatusCaption(turn: turn)
-        default:
-            MarkdownText(content: turn.content, theme: t, fontSize: chatFontSize)
-                .equatable()
-        }
-    }
-
-    private func toggle(_ index: Int, in set: inout Set<Int>) {
-        withAnimation(.snappy(duration: 0.2)) {
-            if set.contains(index) { set.remove(index) } else { set.insert(index) }
-        }
     }
 
     // MARK: Composer

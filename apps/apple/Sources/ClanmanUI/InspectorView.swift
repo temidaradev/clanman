@@ -9,7 +9,11 @@ struct InspectorView: View {
             HStack {
                 SegmentedControl(
                     selection: $vm.inspectorSection,
-                    options: InspectorSection.allCases.map { .init($0, title: $0.rawValue, icon: $0.icon) },
+                    options: InspectorSection.allCases.map { section in
+                        let running = section == .agents ? vm.selectedSubagents.filter(\.isRunning).count : 0
+                        return .init(section, title: section.rawValue, icon: section.icon,
+                                     badge: running > 0 ? "\(running)" : nil)
+                    },
                     stretch: true
                 )
             }
@@ -21,6 +25,7 @@ struct InspectorView: View {
                 switch vm.inspectorSection {
                 case .diffs: ChangesPanel(vm: vm)
                 case .usage: UsagePanel(vm: vm)
+                case .agents: AgentsPanel(vm: vm)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -39,7 +39,7 @@ struct PaletteItem: Identifiable {
 
 /// ⌘K: centred overlay with fuzzy search over sessions and actions.
 struct CommandPalette: View {
-    enum Mode: Equatable { case root, themes, hosts }
+    enum Mode: Equatable { case root, themes, hosts, subagents }
 
     @ObservedObject var vm: ClanmanViewModel
     @Environment(\.clanTheme) private var t
@@ -73,6 +73,13 @@ struct CommandPalette: View {
             PaletteItem(id: "model", title: "Switch model…", icon: "cpu", shortcut: "⌘⇧M", section: "Actions") { vm.openModelPicker() },
             PaletteItem(id: "theme", title: "Switch theme…", subtitle: vm.theme.rawValue, icon: "paintpalette", section: "Actions", opensMode: .themes),
         ]
+        if let current, ClanmanViewModel.supportsSubagents(current) {
+            let list = vm.subagents[current.id] ?? []
+            let running = list.filter(\.isRunning).count
+            let summary = list.isEmpty ? nil : (running > 0 ? "\(list.count) · \(running) running" : "\(list.count)")
+            items.append(PaletteItem(id: "subagents", title: "Subagents of \(current.name)…", subtitle: summary,
+                                     icon: "person.2", section: "Actions", opensMode: .subagents))
+        }
         if let current {
             items.append(PaletteItem(id: "pin", title: current.isPinned ? "Unpin current session" : "Pin current session",
                                      subtitle: current.name, icon: current.isPinned ? "pin.slash" : "pin", section: "Actions") {
@@ -123,6 +130,20 @@ struct CommandPalette: View {
         }]
     }
 
+    private var subagentItems: [PaletteItem] {
+        let list = vm.selectedSubagents
+        let running = list.filter(\.isRunning)
+        let done = list.filter { !$0.isRunning }
+        return (running + done).map { agent in
+            PaletteItem(id: "subagent:\(agent.id)", title: agent.title,
+                        subtitle: [agent.agent_type, SubagentMetaText.text(agent)].joined(separator: " · "),
+                        icon: agent.isRunning ? "circle.dotted" : "checkmark.circle",
+                        section: agent.isRunning ? "Running" : "Done") {
+                vm.openSubagent(agent.id)
+            }
+        }
+    }
+
     /// Filtered + ranked list for the current mode and query.
     private var results: [PaletteItem] {
         let base: [PaletteItem]
@@ -130,6 +151,7 @@ struct CommandPalette: View {
         case .root: base = rootItems
         case .themes: base = themeItems
         case .hosts: base = hostItems
+        case .subagents: base = subagentItems
         }
         let recentIDs = recents
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -162,7 +184,7 @@ struct CommandPalette: View {
             HStack(spacing: 10) {
                 if mode != .root {
                     Button { setMode(.root) } label: {
-                        Text(mode == .themes ? "Theme" : "Host")
+                        Text(modeLabel)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(t.textMuted)
                             .padding(.horizontal, 7)
@@ -250,6 +272,16 @@ struct CommandPalette: View {
         case .root: return "Search sessions and actions…"
         case .themes: return "Pick a theme…"
         case .hosts: return "Pick a host…"
+        case .subagents: return "Pick a subagent…"
+        }
+    }
+
+    private var modeLabel: String {
+        switch mode {
+        case .root: return ""
+        case .themes: return "Theme"
+        case .hosts: return "Host"
+        case .subagents: return "Subagents"
         }
     }
 
@@ -304,6 +336,9 @@ struct CommandPalette: View {
 
     private func setMode(_ new: Mode) {
         mode = new
+        if new == .subagents, let sid = vm.selectedSessionID {
+            Task { await vm.refreshSubagents(for: sid) }
+        }
         query = ""
         highlighted = results.first?.id
         focused = true

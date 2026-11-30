@@ -106,8 +106,13 @@ struct SessionWorkspaceView: View {
     @ViewBuilder
     private func content(for sess: ClanmanSession) -> some View {
         if vm.displayMode == .chat {
-            ChatView(vm: vm, session: sess)
-                .id(sess.id)
+            if let agentID = vm.openSubagentID {
+                SubagentTranscriptView(vm: vm, session: sess, agentID: agentID)
+                    .id("\(sess.id)/\(agentID)")
+            } else {
+                ChatView(vm: vm, session: sess)
+                    .id(sess.id)
+            }
         } else {
             VStack(spacing: 0) {
                 if sess.pendingApproval != nil {

@@ -161,6 +161,10 @@ extension ClanmanViewModel {
         modelCatalog = []
         modelCatalogFetchedAt = nil
         diffStats = [:]
+        subagents = [:]
+        subagentsFetchedAt = nil
+        lastSubagentFetch = nil
+        closeSubagent()
         previousStatuses = [:]
         notifiedBaseline = false
         daemonOnline = false

@@ -309,6 +309,7 @@ public struct KeyboardShortcutsList: View {
         ("⌘⇧M", "Change agent / model"),
         ("⌘⇧D", "Open Changes"),
         ("⌥⌘I", "Toggle inspector"),
+        ("esc / ⌘[", "Back from a subagent transcript"),
         ("⌘R", "Refresh"),
         ("⏎", "Send prompt (⇧⏎ / ⌥⏎ for a newline)"),
         ("⌘⏎", "Approve pending prompt / launch session"),
@@ -657,10 +658,13 @@ public struct SegmentedControl<Value: Hashable>: View {
         public let value: Value
         public let title: String?
         public let icon: String?
-        public init(_ value: Value, title: String? = nil, icon: String? = nil) {
+        /// Small count pill after the title (e.g. running subagents).
+        public let badge: String?
+        public init(_ value: Value, title: String? = nil, icon: String? = nil, badge: String? = nil) {
             self.value = value
             self.title = title
             self.icon = icon
+            self.badge = badge
         }
     }
 
@@ -689,6 +693,14 @@ public struct SegmentedControl<Value: Hashable>: View {
                         }
                         if let title = option.title {
                             Text(title).font(.system(size: 12, weight: .medium))
+                        }
+                        if let badge = option.badge {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(t.accent)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 16, minHeight: 15)
+                                .background(Capsule().fill(t.accentSoft))
                         }
                     }
                     .padding(.horizontal, 10)
