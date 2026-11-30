@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::chat_runner::ChatTracker;
 use crate::cliproxy::CliProxyManager;
 use crate::git;
 use crate::harness::{resolve_binary, HarnessRegistry, OrchestrationLaunchCtx};
@@ -24,6 +25,7 @@ pub struct DaemonState {
     pub harnesses: HarnessRegistry,
     pub cliproxy: CliProxyManager,
     pub remote: RemoteManager,
+    pub chat: ChatTracker,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub api_base_url: String,
     pub auth_token: String,
@@ -64,6 +66,7 @@ impl DaemonState {
             harnesses: HarnessRegistry::load(),
             cliproxy,
             remote,
+            chat: ChatTracker::default(),
             events_tx,
             api_base_url: format!("http://127.0.0.1:{port}"),
             auth_token,

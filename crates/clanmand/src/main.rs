@@ -1,5 +1,5 @@
 mod auth;
-mod chat_parser;
+mod chat_runner;
 mod cliproxy;
 mod git;
 mod harness;

@@ -1,0 +1,469 @@
+use anyhow::{anyhow, Result};
+use clanman_protocol::{ChatRole, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::harness::resolve_binary;
+use crate::state::DaemonState;
+
+/// Tracks which sessions currently have an active structured streaming turn in flight.
+#[derive(Default)]
+pub struct ChatTracker {
+    working: Mutex<HashSet<Uuid>>,
+}
+
+impl ChatTracker {
+    pub fn is_working(&self, id: Uuid) -> bool {
+        self.working.lock().unwrap().contains(&id)
+    }
+
+    pub fn set_working(&self, id: Uuid, active: bool) {
+        let mut guard = self.working.lock().unwrap();
+        if active {
+            guard.insert(id);
+        } else {
+            guard.remove(&id);
+        }
+    }
+}
+
+/// Spawn a structured NDJSON streaming turn for Claude Code or OpenAI Codex.
+/// Zero TUI scraping: parses real JSON events and persists clean User / Tool / Assistant / Status turns to SQLite.
+pub fn spawn_structured_turn(
+    state: Arc<DaemonState>,
+    session: Session,
+    profile: Option<ProviderProfile>,
+    prompt: String,
+) -> Result<()> {
+    if state.chat.is_working(session.id) {
+        return Err(anyhow!("Agent is already processing a turn for this session."));
+    }
+
+    // Record the user message immediately
+    state
+        .store
+        .append_chat_turn(session.id, ChatRole::User, None, &prompt)?;
+
+    match session.harness {
+        HarnessKind::Claude => {
+            state.chat.set_working(session.id, true);
+            tokio::spawn(async move {
+                if let Err(e) = run_claude_stream(&state, &session, profile.as_ref(), &prompt).await
+                {
+                    let _ = state.store.append_chat_turn(
+                        session.id,
+                        ChatRole::Status,
+                        Some("Error"),
+                        &e.to_string(),
+                    );
+                }
+                state.chat.set_working(session.id, false);
+            });
+            Ok(())
+        }
+        HarnessKind::Codex => {
+            state.chat.set_working(session.id, true);
+            tokio::spawn(async move {
+                if let Err(e) = run_codex_stream(&state, &session, profile.as_ref(), &prompt).await
+                {
+                    let _ = state.store.append_chat_turn(
+                        session.id,
+                        ChatRole::Status,
+                        Some("Error"),
+                        &e.to_string(),
+                    );
+                }
+                state.chat.set_working(session.id, false);
+            });
+            Ok(())
+        }
+        _ => {
+            // For harnesses without a structured JSON stream mode (agy, autolith, opencode, custom),
+            // forward the prompt to their live tmux session and let the user know they can view it in Terminal (tmux).
+            let tmux = state.tmux.clone();
+            let tmux_name = session.tmux_session.clone();
+            let sid = session.id;
+            let harness_name = session.harness.display_name().to_string();
+            tokio::spawn(async move {
+                let _ = tmux.send_keys(&tmux_name, &prompt, true).await;
+                let _ = state.store.append_chat_turn(
+                    sid,
+                    ChatRole::Status,
+                    Some("Forwarded to tmux"),
+                    &format!(
+                        "Sent to {harness_name} in tmux. Switch to 'Terminal (tmux)' to view its interactive output."
+                    ),
+                );
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn run_claude_stream(
+    state: &DaemonState,
+    session: &Session,
+    profile: Option<&ProviderProfile>,
+    prompt: &str,
+) -> Result<()> {
+    let bin = resolve_binary("claude")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "claude".into());
+
+    let cwd = session
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&session.workspace_path);
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd)
+        .arg("-p")
+        .arg(prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--permission-mode")
+        .arg("acceptEdits");
+
+    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
+        cmd.arg("--resume").arg(prev_id);
+    }
+
+    let mut effective_model = session.model_override.clone();
+    if let Some(p) = profile {
+        for (k, v) in &p.extra_env {
+            cmd.env(k, v);
+        }
+        match &p.backend {
+            ProviderBackend::Native => {}
+            ProviderBackend::CliProxy {
+                base_url,
+                api_key,
+                default_model,
+                protocol,
+            }
+            | ProviderBackend::CustomEndpoint {
+                base_url,
+                api_key,
+                default_model,
+                protocol,
+            } => {
+                if effective_model.is_none() {
+                    effective_model = default_model.clone();
+                }
+                let trimmed = base_url.trim_end_matches('/');
+                if matches!(protocol, ProxyProtocol::Auto | ProxyProtocol::Anthropic) {
+                    cmd.env_remove("ANTHROPIC_API_KEY");
+                    cmd.env("ANTHROPIC_BASE_URL", trimmed);
+                    cmd.env("ANTHROPIC_AUTH_TOKEN", api_key);
+                }
+            }
+        }
+    }
+
+    if let Some(model) = effective_model {
+        cmd.env("ANTHROPIC_MODEL", &model);
+        cmd.arg("--model").arg(model);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture claude stdout"))?;
+    let stderr = child.stderr.take();
+
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            handle_claude_event(state, session.id, &val);
+        }
+    }
+
+    let status = child.wait().await?;
+    if !status.success() {
+        let mut err_msg = format!("claude exited with {status}");
+        if let Some(err_stream) = stderr {
+            let mut err_lines = BufReader::new(err_stream).lines();
+            let mut collected = Vec::new();
+            while let Ok(Some(l)) = err_lines.next_line().await {
+                if !l.trim().is_empty() {
+                    collected.push(l);
+                }
+            }
+            if !collected.is_empty() {
+                err_msg = collected.join("\n");
+            }
+        }
+        return Err(anyhow!("{err_msg}"));
+    }
+
+    Ok(())
+}
+
+fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
+    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ev_type {
+        "system" => {
+            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+                let _ = state.store.set_provider_session_id(session_id, sid);
+            }
+        }
+        "assistant" => {
+            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+                let _ = state.store.set_provider_session_id(session_id, sid);
+            }
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for block in blocks {
+                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
+                                let t = txt.trim();
+                                if !t.is_empty() {
+                                    let _ = state.store.append_chat_turn(
+                                        session_id,
+                                        ChatRole::Assistant,
+                                        None,
+                                        t,
+                                    );
+                                }
+                            }
+                        }
+                        "tool_use" => {
+                            let name = block
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Tool");
+                            let summary = format_tool_input(block.get("input"));
+                            let _ = state.store.append_chat_turn(
+                                session_id,
+                                ChatRole::Tool,
+                                Some(name),
+                                &summary,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "result" => {
+            let is_error = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_error {
+                let msg = val
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Turn failed");
+                let _ = state.store.append_chat_turn(
+                    session_id,
+                    ChatRole::Status,
+                    Some("Error"),
+                    msg,
+                );
+            } else {
+                let dur_ms = val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cost = val
+                    .get("total_cost_usd")
+                    .and_then(|v| v.as_f64())
+                    .map(|c| format!(" · ${c:.4}"))
+                    .unwrap_or_default();
+                let secs = (dur_ms as f64) / 1000.0;
+                let _ = state.store.append_chat_turn(
+                    session_id,
+                    ChatRole::Status,
+                    None,
+                    &format!("Completed in {secs:.1}s{cost}"),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn run_codex_stream(
+    state: &DaemonState,
+    session: &Session,
+    profile: Option<&ProviderProfile>,
+    prompt: &str,
+) -> Result<()> {
+    let bin = resolve_binary("codex")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "codex".into());
+
+    let cwd = session
+        .worktree_path
+        .as_deref()
+        .unwrap_or(&session.workspace_path);
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd).arg("exec");
+
+    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
+        cmd.arg("resume").arg(prev_id);
+    }
+
+    cmd.arg("--json");
+
+    let mut effective_model = session.model_override.clone();
+    if let Some(p) = profile {
+        for (k, v) in &p.extra_env {
+            cmd.env(k, v);
+        }
+        match &p.backend {
+            ProviderBackend::Native => {}
+            ProviderBackend::CliProxy {
+                base_url,
+                api_key,
+                default_model,
+                ..
+            }
+            | ProviderBackend::CustomEndpoint {
+                base_url,
+                api_key,
+                default_model,
+                ..
+            } => {
+                if effective_model.is_none() {
+                    effective_model = default_model.clone();
+                }
+                let trimmed = base_url.trim_end_matches('/');
+                cmd.env("OPENAI_BASE_URL", format!("{trimmed}/v1"));
+                cmd.env("OPENAI_API_KEY", api_key);
+            }
+        }
+    }
+
+    if let Some(model) = effective_model {
+        cmd.arg("-m").arg(model);
+    }
+    cmd.arg(prompt);
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture codex stdout"))?;
+
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            handle_codex_event(state, session.id, &val);
+        }
+    }
+
+    let status = child.wait().await?;
+    if !status.success() {
+        return Err(anyhow!("codex exec exited with {status}"));
+    }
+    Ok(())
+}
+
+fn handle_codex_event(state: &DaemonState, session_id: Uuid, val: &Value) {
+    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ev_type {
+        "thread.started" => {
+            if let Some(tid) = val.get("thread_id").and_then(|v| v.as_str()) {
+                let _ = state.store.set_provider_session_id(session_id, tid);
+            }
+        }
+        "item.completed" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match itype {
+                    "agent_message" => {
+                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                            let t = txt.trim();
+                            if !t.is_empty() {
+                                let _ = state.store.append_chat_turn(
+                                    session_id,
+                                    ChatRole::Assistant,
+                                    None,
+                                    t,
+                                );
+                            }
+                        }
+                    }
+                    "command_execution" => {
+                        let cmd_str = item
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("shell command");
+                        let _ = state.store.append_chat_turn(
+                            session_id,
+                            ChatRole::Tool,
+                            Some("Bash"),
+                            cmd_str,
+                        );
+                    }
+                    "file_change" => {
+                        let summary = format_tool_input(item.get("changes"));
+                        let _ = state.store.append_chat_turn(
+                            session_id,
+                            ChatRole::Tool,
+                            Some("Edit"),
+                            &summary,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "turn.completed" => {
+            let _ = state.store.append_chat_turn(
+                session_id,
+                ChatRole::Status,
+                None,
+                "Turn completed",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn format_tool_input(input: Option<&Value>) -> String {
+    let Some(val) = input else {
+        return String::new();
+    };
+    if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+        return cmd.to_string();
+    }
+    if let Some(path) = val
+        .get("file_path")
+        .or_else(|| val.get("path"))
+        .and_then(|v| v.as_str())
+    {
+        return path.to_string();
+    }
+    if let Some(pattern) = val.get("pattern").and_then(|v| v.as_str()) {
+        return format!("pattern: {pattern}");
+    }
+    let compact = serde_json::to_string(val).unwrap_or_default();
+    if compact.len() > 160 {
+        format!("{}…", &compact[..160])
+    } else {
+        compact
+    }
+}

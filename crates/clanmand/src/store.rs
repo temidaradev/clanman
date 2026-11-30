@@ -104,6 +104,20 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                title TEXT,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_provider_ids (
+                session_id TEXT PRIMARY KEY,
+                provider_session_id TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -257,10 +271,83 @@ impl Store {
 
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.to_string()])?;
+        let id_str = id.to_string();
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id_str])?;
         conn.execute(
             "DELETE FROM orchestration_nodes WHERE session_id = ?1",
-            params![id.to_string()],
+            params![id_str],
+        )?;
+        conn.execute(
+            "DELETE FROM chat_turns WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        conn.execute(
+            "DELETE FROM session_provider_ids WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        Ok(())
+    }
+
+    // ---- Structured Chat Turns ----
+
+    pub fn append_chat_turn(
+        &self,
+        session_id: Uuid,
+        role: clanman_protocol::ChatRole,
+        title: Option<&str>,
+        content: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_turns (session_id, role, title, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id.to_string(),
+                serde_json::to_string(&role)?,
+                title,
+                content,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_chat_turns(&self, session_id: Uuid) -> Result<Vec<clanman_protocol::ChatTurn>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT role, title, content FROM chat_turns WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id.to_string()], |r| {
+            let role_json: String = r.get(0)?;
+            Ok(clanman_protocol::ChatTurn {
+                role: serde_json::from_str(&role_json)
+                    .unwrap_or(clanman_protocol::ChatRole::Assistant),
+                title: r.get(1)?,
+                content: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_provider_session_id(&self, session_id: Uuid) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT provider_session_id FROM session_provider_ids WHERE session_id = ?1",
+            params![session_id.to_string()],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    pub fn set_provider_session_id(&self, session_id: Uuid, provider_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_provider_ids (session_id, provider_session_id) VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET provider_session_id = excluded.provider_session_id",
+            params![session_id.to_string(), provider_id],
         )?;
         Ok(())
     }

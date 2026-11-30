@@ -180,14 +180,19 @@ async fn send_prompt(
             Json(serde_json::json!({ "error": "session not found" })),
         );
     };
-    let prompt = req.prompt.trim();
+    let prompt = req.prompt.trim().to_string();
     if prompt.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "prompt cannot be empty" })),
         );
     }
-    match st.tmux.send_keys(&session.tmux_session, prompt, true).await {
+    let profile = session
+        .profile_id
+        .as_deref()
+        .and_then(|pid| st.store.get_profile(pid).ok().flatten());
+
+    match crate::chat_runner::spawn_structured_turn(st.clone(), session, profile, prompt) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -200,22 +205,18 @@ async fn session_chat(
     State(st): State<Arc<DaemonState>>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let Some(session) = st.store.get_session(id).ok().flatten() else {
+    let Ok(turns) = st.store.list_chat_turns(id) else {
         return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "session not found" })),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "failed to load chat history" })),
         );
     };
-    match st.tmux.capture_pane(&session.tmux_session, 400).await {
-        Ok(raw) => {
-            let snap = crate::chat_parser::parse_pane_to_chat(id, &raw);
-            (StatusCode::OK, Json(serde_json::json!(snap)))
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        ),
-    }
+    let snap = clanman_protocol::SessionChatSnapshot {
+        session_id: id,
+        turns,
+        is_working: st.chat.is_working(id),
+    };
+    (StatusCode::OK, Json(serde_json::json!(snap)))
 }
 
 async fn capture_pane(
