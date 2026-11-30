@@ -11,7 +11,7 @@ use axum::{
 use clanman_protocol::{
     CliProxyConnectRequest, CliProxyLoginRequest, CreateOrchestrationRequest, CreateSessionRequest,
     OrchestrationDetail, ProviderProfile, PtyControlMessage, SendAgentMessageRequest,
-    SendKeysRequest, SpawnAgentRequest,
+    SendKeysRequest, SendPromptRequest, SpawnAgentRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -35,6 +35,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
+        .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
+        .route("/api/v1/sessions/{id}/chat", get(session_chat))
         .route("/api/v1/sessions/{id}/capture", get(capture_pane))
         .route("/api/v1/sessions/{id}/diff", get(session_diff))
         .route("/api/v1/sessions/{id}/diff/file", get(session_file_patch))
@@ -162,6 +164,55 @@ async fn send_keys(
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn send_prompt(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SendPromptRequest>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "prompt cannot be empty" })),
+        );
+    }
+    match st.tmux.send_keys(&session.tmux_session, prompt, true).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn session_chat(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    match st.tmux.capture_pane(&session.tmux_session, 400).await {
+        Ok(raw) => {
+            let snap = crate::chat_parser::parse_pane_to_chat(id, &raw);
+            (StatusCode::OK, Json(serde_json::json!(snap)))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         ),
     }

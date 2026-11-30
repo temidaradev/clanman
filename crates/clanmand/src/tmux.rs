@@ -87,7 +87,12 @@ impl TmuxManager {
             .output()
             .await;
 
-        // Enable mouse and large scrollback history inside clanman sessions.
+        // Enable mouse, focus-events (silences Claude Code hint), and large scrollback history.
+        let _ = self
+            .cmd()
+            .args(["set-option", "-g", "focus-events", "on"])
+            .output()
+            .await;
         let _ = self
             .cmd()
             .args(["set-option", "-t", session_name, "mouse", "on"])

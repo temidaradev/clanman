@@ -70,3 +70,31 @@ fn default_true() -> bool {
 pub struct RenameSessionRequest {
     pub name: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+    Tool,
+    Status,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub role: ChatRole,
+    pub title: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionChatSnapshot {
+    pub session_id: Uuid,
+    pub turns: Vec<ChatTurn>,
+    pub is_working: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    pub prompt: String,
+}

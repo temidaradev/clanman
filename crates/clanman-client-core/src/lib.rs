@@ -4,7 +4,7 @@ use clanman_protocol::{
     CliProxyStatus, CreateOrchestrationRequest, CreateSessionRequest, GitDiffSummary, GitFilePatch,
     HarnessInfo, OAuthPollResponse, OAuthStartResponse, Orchestration, OrchestrationDetail,
     OrchestrationNode, PairingPayload, ProviderProfile, RemoteStatus, SendAgentMessageRequest,
-    Session, SpawnAgentRequest,
+    SendPromptRequest, Session, SessionChatSnapshot, SpawnAgentRequest,
 };
 use reqwest::{header, Client, Response};
 use serde::de::DeserializeOwned;
@@ -135,6 +135,27 @@ impl ClanmanClient {
             .send()
             .await?;
         Self::check_ok(resp).await
+    }
+
+    pub async fn send_prompt(&self, id: Uuid, prompt: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/prompt", self.base_url))
+            .json(&SendPromptRequest {
+                prompt: prompt.to_string(),
+            })
+            .send()
+            .await?;
+        Self::check_ok(resp).await
+    }
+
+    pub async fn session_chat(&self, id: Uuid) -> Result<SessionChatSnapshot> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sessions/{id}/chat", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
     }
 
     pub async fn session_diff(&self, id: Uuid) -> Result<GitDiffSummary> {
