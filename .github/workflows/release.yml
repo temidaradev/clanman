@@ -138,29 +138,16 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
-      # Signed with the stable release key from repository secrets (set them with
-      # scripts/android-signing-secrets.sh) so each release installs over the last.
-      # Without the secrets the APK is debug-signed.
+      # Signed with the committed apps/android/debug.keystore, so every release has
+      # the same signature and installs over the last one.
       - name: Build APK
         working-directory: apps/android
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           VERSION="${TAG#v}"
           IFS=. read -r MAJ MIN PAT <<< "${VERSION%%-*}"
           export CLANMAN_VERSION_NAME="$VERSION"
           export CLANMAN_VERSION_CODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
-          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            echo "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
-          else
-            echo "::warning::ANDROID_KEYSTORE_B64 not set; APK will be debug-signed and won't update in place."
-          fi
           ./gradlew assembleRelease
-          rm -f "$RUNNER_TEMP/release.jks"
       - name: Package
         run: |
           VERSION="${TAG#v}"
