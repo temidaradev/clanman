@@ -1,19 +1,27 @@
 package dev.clanman.android.ui.terminal
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.widget.OverScroller
+import com.termux.terminal.KeyHandler
 import com.termux.terminal.TerminalColors
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
@@ -23,14 +31,20 @@ import com.termux.terminal.TextStyle
 import com.termux.view.TerminalRenderer
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** A sticky modifier on the key row: off, armed for the next key, or locked on. */
+enum class ModState { Off, Once, Locked }
 
 /**
  * A remote terminal: Termux's xterm-compatible [TerminalEmulator] (UTF-8, SGR / 256 / true
  * colour, cursor movement, erase, scroll regions, alternate screen) fed by the daemon's PTY
  * WebSocket, drawn with Termux's [TerminalRenderer]. No local process is spawned.
  *
- * Touch: tap focuses and shows the keyboard; vertical drags send SGR wheel reports
- * (`ESC[<64;x;yM` up / `ESC[<65;x;yM` down) so tmux scrolls its own history.
+ * Touch: tap shows the keyboard; vertical drags and flings send SGR wheel reports
+ * (`ESC[<64;1;1M` up / `ESC[<65;1;1M` down) so tmux scrolls its own history; pinch zooms the
+ * font; long-press then drag selects text.
  */
 @SuppressLint("ViewConstructor")
 class TerminalSurfaceView(context: Context) : View(context) {
@@ -39,24 +53,35 @@ class TerminalSurfaceView(context: Context) : View(context) {
     var output: ((ByteArray) -> Unit)? = null
     /** Called with (cols, rows) whenever the grid size changes. */
     var onResize: ((Int, Int) -> Unit)? = null
-    /** One-shot Ctrl modifier armed from the accessory row. */
-    var ctrlArmed: Boolean = false
-        set(value) {
-            field = value
-            onCtrlChanged?.invoke(value)
-        }
-    var onCtrlChanged: ((Boolean) -> Unit)? = null
+    /** Sticky Ctrl / Alt changed (for the key row highlight). */
+    var onModifiersChanged: ((ctrl: ModState, alt: ModState) -> Unit)? = null
+    /** Pinch zoom changed the font size; [commit] is true once the gesture ends. */
+    var onFontSizeChanged: ((sp: Int, commit: Boolean) -> Unit)? = null
+    /** A selection appeared (true) or was cleared (false). */
+    var onSelectionChanged: ((Boolean) -> Unit)? = null
 
-    private val textSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, resources.displayMetrics).toInt()
-    private val renderer = TerminalRenderer(textSizePx, Typeface.MONOSPACE)
+    var ctrl: ModState = ModState.Off
+        private set
+    var alt: ModState = ModState.Off
+        private set
+    private var ctrlTapAt = 0L
+    private var altTapAt = 0L
+
+    var fontSizeSp: Int = 13
+        private set
+    private var renderer = makeRenderer(fontSizeSp)
     private var backgroundColor = 0xFF0F1014.toInt()
+    private var accentColor = 0xFF7AA2F7.toInt()
 
     private val terminalOutput = object : TerminalOutput() {
         override fun write(data: ByteArray, offset: Int, count: Int) {
             output?.invoke(data.copyOfRange(offset, offset + count))
         }
         override fun titleChanged(oldTitle: String?, newTitle: String?) = Unit
-        override fun onCopyTextToClipboard(text: String?) = Unit
+        override fun onCopyTextToClipboard(text: String?) {
+            // OSC 52 from the remote side (e.g. tmux set-clipboard): honour it.
+            if (!text.isNullOrEmpty()) post { copyToClipboard(text) }
+        }
         override fun onPasteTextFromClipboard() = Unit
         override fun onBell() = Unit
         override fun onColorsChanged() = invalidate()
@@ -83,43 +108,151 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     val emulator = TerminalEmulator(terminalOutput, 80, 24, 2000, sessionClient)
 
+    // ---------------------------------------------------------------- Touch state
+
     private var scrollRemainder = 0f
+    private val scroller = OverScroller(context)
+    private var flingLastY = 0
+    private var scaling = false
+    private var scaleStartSize = fontSizeSp
+    private var scaleAccum = 1f
+
+    private var selecting = false
+    private var selAnchor: Pair<Int, Int>? = null // (col, row)
+    private var selHead: Pair<Int, Int>? = null
+    val hasSelection: Boolean get() = selAnchor != null && selHead != null
+
+    /** Text being composed by the IME (shown at the cursor until it's committed). */
+    private var composing = ""
+    private val composePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            scaling = true
+            stopFling()
+            scaleStartSize = fontSizeSp
+            scaleAccum = 1f
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            scaleAccum *= detector.scaleFactor
+            val target = (scaleStartSize * scaleAccum).roundToInt().coerceIn(MIN_FONT, MAX_FONT)
+            if (target != fontSizeSp) {
+                setFontSize(target)
+                onFontSizeChanged?.invoke(target, false)
+            }
+            return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            onFontSizeChanged?.invoke(fontSizeSp, true)
+        }
+    })
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
+            stopFling()
             scrollRemainder = 0f
             return true
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            showKeyboard()
+            if (scaling) return true
+            if (hasSelection) clearSelection() else showKeyboard()
             return true
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+            if (scaling || selecting || e2.pointerCount > 1) return false
             if (abs(distanceY) < abs(distanceX)) return false
-            scrollRemainder += distanceY
-            val line = renderer.fontLineSpacing.toFloat().coerceAtLeast(1f)
-            val (col, row) = cellAt(e2.x, e2.y)
-            while (abs(scrollRemainder) >= line) {
-                // Finger moving down (negative distance) reveals older output: wheel up.
-                val up = scrollRemainder < 0
-                send("\u001b[<${if (up) 64 else 65};$col;${row}M")
-                scrollRemainder += if (up) line else -line
-            }
+            wheel(distanceY, maxEvents = Int.MAX_VALUE)
             return true
         }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+            if (scaling || selecting || abs(velocityY) < abs(velocityX)) return false
+            startFling(velocityY)
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            if (scaling) return
+            val cell = cellAt(e.x, e.y)
+            selecting = true
+            selAnchor = cell
+            selHead = cell
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+        }
     })
+
+    private val flingStep = object : Runnable {
+        override fun run() {
+            if (!scroller.computeScrollOffset()) return
+            val y = scroller.currY
+            val dy = y - flingLastY
+            flingLastY = y
+            // A downward fling (positive velocity) reveals older output, like dragging down.
+            wheel(-dy.toFloat(), maxEvents = 3)
+            if (!scroller.isFinished) postOnAnimation(this)
+        }
+    }
 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        // The screen stays awake while a terminal is on screen.
+        keepScreenOn = true
+        isHapticFeedbackEnabled = true
+    }
+
+    private fun makeRenderer(sp: Int): TerminalRenderer {
+        val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp.toFloat(), resources.displayMetrics).roundToInt()
+        return TerminalRenderer(max(4, px), Typeface.MONOSPACE)
+    }
+
+    /** Sets the font size (sp) and re-fits the grid to the view. */
+    fun setFontSize(sp: Int) {
+        val v = sp.coerceIn(MIN_FONT, MAX_FONT)
+        if (v == fontSizeSp) return
+        fontSizeSp = v
+        renderer = makeRenderer(v)
+        fitGrid(width, height)
+        invalidate()
     }
 
     private fun cellAt(x: Float, y: Float): Pair<Int, Int> {
-        val col = (x / renderer.fontWidth).toInt().coerceIn(0, emulator.mColumns - 1) + 1
-        val row = (y / renderer.fontLineSpacing).toInt().coerceIn(0, emulator.mRows - 1) + 1
+        val col = (x / renderer.fontWidth).toInt().coerceIn(0, emulator.mColumns - 1)
+        val row = (y / renderer.fontLineSpacing).toInt().coerceIn(0, emulator.mRows - 1)
         return col to row
+    }
+
+    /** Turns finger travel into wheel reports; one report per [WHEEL_STEP_LINES] lines of travel. */
+    private fun wheel(distanceY: Float, maxEvents: Int) {
+        scrollRemainder += distanceY
+        val step = (renderer.fontLineSpacing * WHEEL_STEP_LINES).coerceAtLeast(1f)
+        var sent = 0
+        while (abs(scrollRemainder) >= step && sent < maxEvents) {
+            // Finger moving down (negative distance) reveals older output: wheel up.
+            val up = scrollRemainder < 0
+            send(if (up) WHEEL_UP else WHEEL_DOWN)
+            scrollRemainder += if (up) step else -step
+            sent++
+        }
+        if (sent >= maxEvents) scrollRemainder = scrollRemainder.coerceIn(-step, step)
+    }
+
+    private fun startFling(velocityY: Float) {
+        scroller.forceFinished(true)
+        flingLastY = 0
+        scroller.fling(0, 0, 0, velocityY.toInt(), 0, 0, Int.MIN_VALUE / 2, Int.MAX_VALUE / 2)
+        postOnAnimation(flingStep)
+    }
+
+    private fun stopFling() {
+        if (!scroller.isFinished) scroller.forceFinished(true)
+        removeCallbacks(flingStep)
     }
 
     /**
@@ -128,6 +261,7 @@ class TerminalSurfaceView(context: Context) : View(context) {
      */
     fun setPalette(ansi: IntArray, foreground: Int, background: Int, cursor: Int) {
         backgroundColor = background
+        accentColor = cursor
         fun apply(target: IntArray) {
             for (i in 0 until 16) target[i] = ansi[i]
             target[TextStyle.COLOR_INDEX_FOREGROUND] = foreground
@@ -148,44 +282,145 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     fun send(text: String) = output?.invoke(text.toByteArray(Charsets.UTF_8))
 
-    fun sendKey(key: SpecialKey) {
-        val app = emulator.isCursorKeysApplicationMode
-        val seq = when (key) {
-            SpecialKey.Esc -> "\u001b"
-            SpecialKey.Tab -> "\t"
-            SpecialKey.Enter -> "\r"
-            SpecialKey.Backspace -> "\u007f"
-            SpecialKey.Up -> if (app) "\u001bOA" else "\u001b[A"
-            SpecialKey.Down -> if (app) "\u001bOB" else "\u001b[B"
-            SpecialKey.Right -> if (app) "\u001bOC" else "\u001b[C"
-            SpecialKey.Left -> if (app) "\u001bOD" else "\u001b[D"
+    // ---------------------------------------------------------------- Modifiers
+
+    /** Key-row tap on Ctrl / Alt: off → once; a second tap within 350 ms locks; tap again to release. */
+    fun tapModifier(isCtrl: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val state = if (isCtrl) ctrl else alt
+        val last = if (isCtrl) ctrlTapAt else altTapAt
+        val next = when (state) {
+            ModState.Off -> ModState.Once
+            ModState.Once -> if (now - last < DOUBLE_TAP_MS) ModState.Locked else ModState.Off
+            ModState.Locked -> ModState.Off
         }
-        send(seq)
+        if (isCtrl) {
+            ctrl = next
+            ctrlTapAt = now
+        } else {
+            alt = next
+            altTapAt = now
+        }
+        onModifiersChanged?.invoke(ctrl, alt)
     }
 
-    /** Sends typed text, applying a one-shot Ctrl to the first character when armed. */
-    fun sendTyped(text: String) {
-        if (text.isEmpty()) return
-        var t = text.replace("\n", "\r")
-        if (ctrlArmed) {
-            val ch = t[0]
-            val code = when (ch) {
-                in 'a'..'z' -> ch.code - 'a'.code + 1
-                in 'A'..'Z' -> ch.code - 'A'.code + 1
-                ' ', '@', '2' -> 0
-                '[', '3' -> 27
-                '\\', '4' -> 28
-                ']', '5' -> 29
-                '^', '6' -> 30
-                '_', '7', '/' -> 31
-                '?', '8' -> 127
-                else -> -1
-            }
-            if (code >= 0) t = code.toChar() + t.substring(1)
-            ctrlArmed = false
+    private fun consumeModifiers() {
+        val c = if (ctrl == ModState.Once) ModState.Off else ctrl
+        val a = if (alt == ModState.Once) ModState.Off else alt
+        if (c != ctrl || a != alt) {
+            ctrl = c
+            alt = a
+            onModifiersChanged?.invoke(ctrl, alt)
         }
-        send(t)
     }
+
+    private fun keyMode(extraCtrl: Boolean = false, extraAlt: Boolean = false, shift: Boolean = false): Int {
+        var m = 0
+        if (ctrl != ModState.Off || extraCtrl) m = m or KeyHandler.KEYMOD_CTRL
+        if (alt != ModState.Off || extraAlt) m = m or KeyHandler.KEYMOD_ALT
+        if (shift) m = m or KeyHandler.KEYMOD_SHIFT
+        return m
+    }
+
+    /** Sends a special key (arrows, Home, PgUp, Esc, Tab, …) with any sticky modifiers applied. */
+    fun sendKeyCode(keyCode: Int, extraCtrl: Boolean = false, extraAlt: Boolean = false, shift: Boolean = false): Boolean {
+        val code = KeyHandler.getCode(
+            keyCode,
+            keyMode(extraCtrl, extraAlt, shift),
+            emulator.isCursorKeysApplicationMode,
+            emulator.isKeypadApplicationMode,
+        ) ?: return false
+        send(code)
+        consumeModifiers()
+        return true
+    }
+
+    /** Sends typed text, applying sticky Ctrl / Alt to its first character. */
+    fun sendTyped(text: String, extraCtrl: Boolean = false, extraAlt: Boolean = false) {
+        if (text.isEmpty()) return
+        var t = text.replace("\r\n", "\r").replace("\n", "\r")
+        val useCtrl = ctrl != ModState.Off || extraCtrl
+        val useAlt = alt != ModState.Off || extraAlt
+        if (useCtrl) {
+            val code = ctrlCode(t[0])
+            if (code >= 0) t = code.toChar() + t.substring(1)
+        }
+        if (useAlt) t = "\u001b" + t
+        send(t)
+        consumeModifiers()
+    }
+
+    private fun ctrlCode(ch: Char): Int = when (ch) {
+        in 'a'..'z' -> ch.code - 'a'.code + 1
+        in 'A'..'Z' -> ch.code - 'A'.code + 1
+        ' ', '@', '2' -> 0
+        '[', '3' -> 27
+        '\\', '4' -> 28
+        ']', '5' -> 29
+        '^', '6' -> 30
+        '_', '7', '/', '-' -> 31
+        '?', '8' -> 127
+        else -> -1
+    }
+
+    // ---------------------------------------------------------------- Clipboard / selection
+
+    /** Pastes [text] (bracketed when the remote app asked for it). */
+    fun paste(text: String) {
+        if (text.isEmpty()) return
+        emulator.paste(text)
+    }
+
+    fun pasteClipboard(): Boolean {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        if (text.isNullOrEmpty()) return false
+        paste(text)
+        return true
+    }
+
+    fun selectedText(): String? {
+        val (a, b) = orderedSelection() ?: return null
+        return emulator.getSelectedText(a.first, a.second, b.first, b.second)?.trimEnd()
+    }
+
+    fun copySelection(): Boolean {
+        val text = selectedText()?.takeIf { it.isNotEmpty() } ?: return false
+        copyToClipboard(text)
+        clearSelection()
+        return true
+    }
+
+    private fun copyToClipboard(text: String) {
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Terminal", text))
+    }
+
+    /** Selects the whole visible screen. */
+    fun selectAll() {
+        selecting = false
+        selAnchor = 0 to 0
+        selHead = (emulator.mColumns - 1) to (emulator.mRows - 1)
+        onSelectionChanged?.invoke(true)
+        invalidate()
+    }
+
+    fun clearSelection() {
+        val had = hasSelection
+        selecting = false
+        selAnchor = null
+        selHead = null
+        if (had) onSelectionChanged?.invoke(false)
+        invalidate()
+    }
+
+    /** (start, end) in reading order, as (col, row) pairs. */
+    private fun orderedSelection(): Pair<Pair<Int, Int>, Pair<Int, Int>>? {
+        val a = selAnchor ?: return null
+        val b = selHead ?: return null
+        return if (a.second < b.second || (a.second == b.second && a.first <= b.first)) a to b else b to a
+    }
+
+    // ---------------------------------------------------------------- Layout / drawing
 
     fun showKeyboard() {
         requestFocus()
@@ -195,11 +430,19 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        fitGrid(w, h)
+        invalidate()
+    }
+
+    private fun fitGrid(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
         val cols = max(4, (w / renderer.fontWidth).toInt())
         val rows = max(2, h / renderer.fontLineSpacing)
-        if (cols != emulator.mColumns || rows != emulator.mRows) emulator.resize(cols, rows)
+        if (cols != emulator.mColumns || rows != emulator.mRows) {
+            emulator.resize(cols, rows)
+            if (hasSelection) clearSelection()
+        }
         onResize?.invoke(cols, rows)
-        invalidate()
     }
 
     /** Re-announces the current grid (e.g. after a reconnect). */
@@ -207,13 +450,64 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(backgroundColor)
-        renderer.render(emulator, canvas, 0, -1, -1, -1, -1)
+        val sel = orderedSelection()
+        if (sel == null) {
+            renderer.render(emulator, canvas, 0, -1, -1, -1, -1)
+        } else {
+            val (a, b) = sel
+            renderer.render(emulator, canvas, 0, a.second, b.second, a.first, b.first)
+        }
+        if (composing.isNotEmpty()) drawComposing(canvas)
+    }
+
+    /** Draws the IME's in-progress text over the cursor cell, underlined in the accent colour. */
+    private fun drawComposing(canvas: Canvas) {
+        val fw = renderer.fontWidth
+        val lh = renderer.fontLineSpacing.toFloat()
+        composePaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp.toFloat(), resources.displayMetrics)
+        val textW = composePaint.measureText(composing)
+        val x = min(emulator.cursorCol * fw, max(0f, width - textW))
+        val y = emulator.cursorRow * lh
+        composePaint.color = backgroundColor
+        canvas.drawRect(x, y, x + textW, y + lh, composePaint)
+        composePaint.color = accentColor
+        canvas.drawText(composing, x, y + lh - composePaint.descent(), composePaint)
+        canvas.drawRect(x, y + lh - 2f, x + textW, y + lh, composePaint)
+    }
+
+    override fun onDetachedFromWindow() {
+        stopFling()
+        super.onDetachedFromWindow()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         parent?.requestDisallowInterceptTouchEvent(true)
-        return gestures.onTouchEvent(event) || super.onTouchEvent(event)
+        scaleDetector.onTouchEvent(event)
+        if (selecting) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val cell = cellAt(event.x, event.y)
+                    if (cell != selHead) {
+                        selHead = cell
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    selecting = false
+                    gestures.onTouchEvent(event)
+                    onSelectionChanged?.invoke(hasSelection)
+                    return true
+                }
+            }
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) scaling = false
+        gestures.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (scaleDetector.isInProgress.not()) scaling = false
+        }
+        return true
     }
 
     // ---------------------------------------------------------------- Keyboard
@@ -221,68 +515,127 @@ class TerminalSurfaceView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        // No suggestions / autocorrect (Gboard honours VISIBLE_PASSWORD + NO_SUGGESTIONS).
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
-        return object : BaseInputConnection(this, true) {
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                super.commitText(text, newCursorPosition)
-                flushEditable()
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+            EditorInfo.IME_ACTION_NONE
+        return TerminalInputConnection()
+    }
+
+    private inner class TerminalInputConnection : BaseInputConnection(this@TerminalSurfaceView, true) {
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            super.commitText(text, newCursorPosition)
+            flushEditable()
+            return true
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            super.setComposingText(text, newCursorPosition)
+            updateComposing()
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            super.finishComposingText()
+            flushEditable()
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            val e = editable
+            if (e.isNullOrEmpty()) {
+                // Nothing composed locally: each deletion is a Backspace for the remote side
+                // (the IME repeats this while Backspace is held).
+                repeat(max(1, beforeLength)) { sendKeyCode(KeyEvent.KEYCODE_DEL) }
                 return true
             }
+            super.deleteSurroundingText(beforeLength, afterLength)
+            updateComposing()
+            return true
+        }
 
-            override fun finishComposingText(): Boolean {
-                super.finishComposingText()
-                flushEditable()
-                return true
-            }
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+            deleteSurroundingText(beforeLength, afterLength)
 
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                val editable = editable
-                if (editable.isNullOrEmpty()) {
-                    repeat(max(1, beforeLength)) { sendKey(SpecialKey.Backspace) }
+        override fun performEditorAction(actionCode: Int): Boolean {
+            flushEditable()
+            sendKeyCode(KeyEvent.KEYCODE_ENTER)
+            return true
+        }
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                // Commit anything composed first so the key lands after it.
+                if (event.keyCode == KeyEvent.KEYCODE_DEL && composing.isNotEmpty()) {
+                    // Backspace inside the composition edits it locally.
+                    val e = editable
+                    if (e != null && e.isNotEmpty()) e.delete(e.length - 1, e.length)
+                    updateComposing()
                     return true
                 }
-                return super.deleteSurroundingText(beforeLength, afterLength)
+                flushEditable()
+                onKeyDown(event.keyCode, event)
             }
+            return true
+        }
 
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event)
-                return true
+        private fun updateComposing() {
+            val e = editable
+            composing = if (e == null) "" else {
+                val start = getComposingSpanStart(e)
+                val end = getComposingSpanEnd(e)
+                if (start in 0..end && end <= e.length) e.subSequence(start, end).toString() else e.toString()
             }
+            invalidate()
+        }
 
-            private fun flushEditable() {
-                val e = editable ?: return
-                val s = e.toString()
-                if (s.isNotEmpty()) sendTyped(s)
-                e.clear()
-            }
+        private fun flushEditable() {
+            val e = editable ?: return
+            val s = e.toString()
+            e.clear()
+            composing = ""
+            if (s.isNotEmpty()) sendTyped(s)
+            invalidate()
         }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
+        if (hasSelection) clearSelection()
+        val hwCtrl = event.isCtrlPressed
+        val hwAlt = event.isAltPressed
+        val shift = event.isShiftPressed
         when (keyCode) {
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> sendKey(SpecialKey.Enter)
-            KeyEvent.KEYCODE_DEL -> sendKey(SpecialKey.Backspace)
-            KeyEvent.KEYCODE_FORWARD_DEL -> send("\u001b[3~")
-            KeyEvent.KEYCODE_TAB -> sendKey(SpecialKey.Tab)
-            KeyEvent.KEYCODE_ESCAPE -> sendKey(SpecialKey.Esc)
-            KeyEvent.KEYCODE_DPAD_UP -> sendKey(SpecialKey.Up)
-            KeyEvent.KEYCODE_DPAD_DOWN -> sendKey(SpecialKey.Down)
-            KeyEvent.KEYCODE_DPAD_LEFT -> sendKey(SpecialKey.Left)
-            KeyEvent.KEYCODE_DPAD_RIGHT -> sendKey(SpecialKey.Right)
-            KeyEvent.KEYCODE_BACK -> return super.onKeyDown(keyCode, event)
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL,
+            KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_ESCAPE,
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END, KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN,
+            KeyEvent.KEYCODE_INSERT,
+            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12,
+            -> {
+                val code = if (keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) KeyEvent.KEYCODE_ENTER else keyCode
+                if (!sendKeyCode(code, hwCtrl, hwAlt, shift)) return super.onKeyDown(keyCode, event)
+            }
             else -> {
-                val ctrl = event.isCtrlPressed
-                val uni = event.getUnicodeChar(event.metaState and KeyEvent.META_CTRL_MASK.inv())
+                val uni = event.getUnicodeChar(event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
                 if (uni == 0) return super.onKeyDown(keyCode, event)
-                if (ctrl) ctrlArmed = true
-                sendTyped(String(Character.toChars(uni)))
+                sendTyped(String(Character.toChars(uni)), hwCtrl, hwAlt)
             }
         }
         return true
     }
-}
 
-enum class SpecialKey { Esc, Tab, Enter, Backspace, Up, Down, Left, Right }
+    companion object {
+        const val MIN_FONT = 6
+        const val MAX_FONT = 32
+        private const val DOUBLE_TAP_MS = 350L
+        /** Lines of finger travel per wheel report (tmux scrolls several lines per report). */
+        private const val WHEEL_STEP_LINES = 2.5f
+        private const val WHEEL_UP = "\u001b[<64;1;1M"
+        private const val WHEEL_DOWN = "\u001b[<65;1;1M"
+    }
+}

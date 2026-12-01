@@ -1,5 +1,6 @@
 package dev.clanman.android
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,8 +11,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import dev.clanman.android.ui.ClanmanRoot
 import dev.clanman.android.ui.theme.ClanmanTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -21,15 +26,36 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        val repo = (application as ClanmanApp).repository
+        val app = application as ClanmanApp
+        val repo = app.repository
         if (savedInstanceState == null) acceptShare(intent)
-        val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "dev"
         setContent {
             val settings by repo.settings.collectAsState()
             ClanmanTheme(settings.theme) {
-                ClanmanRoot(repo, versionName)
+                ClanmanRoot(repo, app.updater)
             }
         }
+        // The system's "Install update?" confirmation, launched while Clanman is in front.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                app.updater.confirm.collect { confirm ->
+                    if (confirm != null) {
+                        app.updater.confirmLaunched()
+                        try {
+                            startActivity(confirm)
+                        } catch (_: ActivityNotFoundException) {
+                            app.updater.onInstallStatus(android.content.pm.PackageInstaller.STATUS_FAILURE, "no installer found", null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from "Install unknown apps": continue a pending update.
+        (application as ClanmanApp).updater.onResume()
     }
 
     override fun onNewIntent(intent: Intent) {

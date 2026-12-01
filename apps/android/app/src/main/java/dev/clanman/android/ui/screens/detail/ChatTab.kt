@@ -145,6 +145,10 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            // The synced chat text size scales the transcript's text (14 sp = the design default).
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val scaled = androidx.compose.ui.unit.Density(density.density, density.fontScale * settings.chatFontSize / 14f)
+            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides scaled) {
             ChatTranscript(
                 turns = turns,
                 listState = listState,
@@ -160,6 +164,7 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
                 modifier = Modifier.fillMaxSize(),
                 empty = { ChatIntro(session, loading = chat == null && error == null, error = error) },
             )
+            }
             if (error != null && chat != null) {
                 Text(
                     "Reconnecting… $error",

@@ -76,9 +76,11 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
     var loading by remember { mutableStateOf(false) }
 
     var workspace by remember { mutableStateOf("") }
-    var harness by remember { mutableStateOf("claude") }
-    var profile by remember { mutableStateOf("native") }
-    var model by remember { mutableStateOf("") }
+    // Start from the synced New Session defaults (the last agent / profile / model launched).
+    val defaults = remember { repo.settings.value }
+    var harness by remember { mutableStateOf(defaults.newSessionHarness) }
+    var profile by remember { mutableStateOf(defaults.newSessionProfile) }
+    var model by remember { mutableStateOf(defaults.newSessionModel) }
     var name by remember { mutableStateOf("") }
     var useWorktree by remember { mutableStateOf(false) }
     var branch by remember { mutableStateOf("") }
@@ -96,11 +98,11 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                 setup = st
                 if (workspace.isBlank() || st.workspaces.isNotEmpty()) workspace = st.workspaces.firstOrNull() ?: workspace
                 val usable = st.harnesses.filter { it.available }
-                if (st.harnesses.none { it.kind == harness && it.available }) {
+                if (st.harnesses.isNotEmpty() && st.harnesses.none { it.kind == harness && it.available }) {
                     harness = (usable.firstOrNull { it.kind == "claude" } ?: usable.firstOrNull())?.kind ?: "claude"
+                    model = ""
                 }
                 if (profile != "native" && st.profiles.none { it.id == profile }) profile = "native"
-                model = ""
             }
             .onFailure { setupError = "Couldn't load this computer's setup: ${it.message}" }
         loading = false
@@ -283,7 +285,11 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                             )
                             val target = hostId ?: return@launch
                             repo.createSession(req, target)
-                                .onSuccess { onCreated(target, it) }
+                                .onSuccess {
+                                    val m = model.trim()
+                                    repo.updateSettings { setNewSessionDefaults(harness, profile, m) }
+                                    onCreated(target, it)
+                                }
                                 .onFailure { error = it.message ?: "Couldn't start the session" }
                             busy = false
                         }

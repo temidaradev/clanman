@@ -12,6 +12,7 @@ serializationJson = "1.13.0"
 coroutines = "1.11.0"
 termux = "v0.118.1"
 junit = "4.13.2"
+window = "1.5.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -34,6 +35,7 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 termux-terminal-emulator = { group = "com.github.termux.termux-app", name = "terminal-emulator", version.ref = "termux" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+androidx-window-core = { group = "androidx.window", name = "window-core", version.ref = "window" }
 termux-terminal-view = { group = "com.github.termux.termux-app", name = "terminal-view", version.ref = "termux" }
 
 [plugins]

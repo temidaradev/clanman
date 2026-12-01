@@ -73,6 +73,9 @@ class ClanmanRepository(
     /** Clanman Connect account: sign-in, the account's machines and the route to each. */
     val connect = ConnectManager(settingsStore, vault, scope, _foreground) { _messages.tryEmit(it) }
 
+    /** Settings shared across the account's devices (local-only while signed out). */
+    val sync = SettingsSync(settingsStore, connect, scope, _foreground)
+
     /** Hosts the user added by hand (persisted). */
     private val manualHosts: StateFlow<List<Host>> =
         settingsStore.hosts.stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -186,6 +189,30 @@ class ClanmanRepository(
         val cid = host.connectId
         if (cid != null && (reprobe || connect.routes.value[cid] == null)) connect.resolveRoute(cid).getOrThrow()
         return apiFor(host).ptyUrl(sessionId)
+    }
+
+    /** WebSocket URL of [sessionId]'s integrated shell on [host] (re-probes like [ptyUrl]). */
+    suspend fun shellUrl(host: Host, sessionId: String, reprobe: Boolean): String {
+        val cid = host.connectId
+        if (cid != null && (reprobe || connect.routes.value[cid] == null)) connect.resolveRoute(cid).getOrThrow()
+        return apiFor(host).shellUrl(sessionId)
+    }
+
+    /** Kills [sessionId]'s integrated shell on [hostId]. */
+    fun closeShell(hostId: String, sessionId: String, then: () -> Unit = {}) {
+        val host = host(hostId) ?: return
+        scope.launch {
+            runCatching { apiFor(host).closeShell(sessionId) }
+                .onSuccess { then() }
+                .onFailure { _messages.tryEmit("Couldn't close the shell: ${it.message}") }
+        }
+    }
+
+    /** How the phone reaches [host] right now, for the terminal's status chip. */
+    fun routeLabel(host: Host): String {
+        route(host)?.let { return it.kind.label }
+        if (host.connectId != null) return "Relay"
+        return dev.clanman.android.data.api.ConnectApi.classify(host.baseUrl).label
     }
 
     /** The open host right now (reads the in-memory selection, so it's current right after [selectHost]). */
@@ -309,6 +336,7 @@ class ClanmanRepository(
         _foreground.value = fg
         if (fg) {
             connect.onForeground()
+            sync.onForeground()
             refreshSessions(reprobe = true)
         }
     }
@@ -436,6 +464,9 @@ class ClanmanRepository(
 
     /** A session of the open host. */
     fun session(id: String): Session? = openHost()?.let { h -> _sessionsByHost.value[h.id] }?.firstOrNull { it.id == id }
+
+    /** A session of a specific machine. */
+    fun session(hostId: String, id: String): Session? = _sessionsByHost.value[hostId]?.firstOrNull { it.id == id }
 
     private fun replaceSessions(hostId: String, transform: (List<Session>) -> List<Session>) {
         _sessionsByHost.update { map -> map + (hostId to transform(map[hostId].orEmpty())) }

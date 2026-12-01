@@ -29,12 +29,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
-enum class DetailTab(val label: String) { Chat("Chat"), Terminal("Terminal"), Changes("Changes"), Agents("Agents") }
+enum class DetailTab(val label: String) { Chat("Chat"), Terminal("Terminal"), Shell("Shell"), Changes("Changes"), Agents("Agents") }
 
-class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String) : ViewModel() {
+/** The tablet inspector's tabs (right column). */
+enum class InspectorTab(val label: String) { Changes("Changes"), Agents("Agents"), Usage("Usage") }
+
+class SessionDetailViewModel(
+    val repo: ClanmanRepository,
+    val sessionId: String,
+    hostId: String? = null,
+) : ViewModel() {
 
     /** The machine this session lives on, pinned when the screen opens. */
-    private val hostId: String? = repo.openHost()?.id
+    val hostId: String? = hostId ?: repo.openHost()?.id
 
     private fun api(): ClanmanApi? =
         hostId?.let(repo::host)?.let { runCatching { repo.apiFor(it) }.getOrNull() } ?: repo.api()
@@ -86,6 +93,18 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
     private val _tab = MutableStateFlow(DetailTab.Chat)
     val tab: StateFlow<DetailTab> = _tab.asStateFlow()
 
+    private val _inspector = MutableStateFlow(InspectorTab.Changes)
+    val inspector: StateFlow<InspectorTab> = _inspector.asStateFlow()
+    /** True while the tablet inspector is showing (it polls the Agents list like the tab does). */
+    @Volatile private var inspectorVisible = false
+
+    private val _shellOpen = MutableStateFlow(false)
+    /** Tablet: the integrated shell panel is showing. */
+    val shellOpen: StateFlow<Boolean> = _shellOpen.asStateFlow()
+    private val _shellGeneration = MutableStateFlow(0)
+    /** Bumped when the shell is killed, so the panel reconnects to a fresh one. */
+    val shellGeneration: StateFlow<Int> = _shellGeneration.asStateFlow()
+
     private var pollJob: Job? = null
 
     fun selectTab(t: DetailTab) {
@@ -94,6 +113,34 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
             DetailTab.Changes -> if (_diff.value == null) loadDiff()
             DetailTab.Agents -> loadSubagents()
             else -> Unit
+        }
+    }
+
+    fun selectInspector(t: InspectorTab) {
+        _inspector.value = t
+        onInspectorShown(true)
+    }
+
+    fun onInspectorShown(visible: Boolean) {
+        inspectorVisible = visible
+        if (!visible) return
+        when (_inspector.value) {
+            InspectorTab.Changes -> if (_diff.value == null) loadDiff()
+            InspectorTab.Agents -> loadSubagents()
+            InspectorTab.Usage -> Unit
+        }
+    }
+
+    fun setShellOpen(open: Boolean) {
+        _shellOpen.value = open
+    }
+
+    /** Kills the integrated shell; an open panel / tab then starts a new one. */
+    fun killShell(close: Boolean) {
+        val host = hostId ?: return
+        repo.closeShell(host, sessionId) {
+            _shellGeneration.value++
+            if (close) _shellOpen.value = false
         }
     }
 
@@ -107,7 +154,8 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
             var tick = 0
             while (isActive) {
                 loadChat()
-                if (_tab.value == DetailTab.Agents && tick % 2 == 0) loadSubagents()
+                val agentsShown = _tab.value == DetailTab.Agents || (inspectorVisible && _inspector.value == InspectorTab.Agents)
+                if (agentsShown && tick % 2 == 0) loadSubagents()
                 tick++
                 val working = _chat.value?.isWorking == true || _pending.value.isNotEmpty()
                 val base = repo.settings.value.pollSeconds * 1000L
@@ -253,7 +301,7 @@ class SessionDetailViewModel(val repo: ClanmanRepository, val sessionId: String)
     }
 
     fun approve(yes: Boolean) {
-        repo.session(sessionId)?.let { repo.approve(it, yes, hostId) }
+        (hostId?.let { repo.session(it, sessionId) } ?: repo.session(sessionId))?.let { repo.approve(it, yes, hostId) }
         viewModelScope.launch { delay(700); loadChat() }
     }
 

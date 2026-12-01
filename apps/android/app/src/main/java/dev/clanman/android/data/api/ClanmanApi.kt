@@ -127,8 +127,18 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
     // ---- WebSocket
 
     /** `ws://…/api/v1/sessions/{id}/pty?token=…` */
-    fun ptyUrl(id: String): String {
-        val b = base.newBuilder().addPathSegments("api/v1/sessions/$id/pty")
+    fun ptyUrl(id: String): String = wsUrl("api/v1/sessions/$id/pty")
+
+    /** The session's integrated shell (same framing as `/pty`); reopening reattaches to it. */
+    fun shellUrl(id: String): String = wsUrl("api/v1/sessions/$id/shell")
+
+    /** Kills the session's integrated shell; the next [shellUrl] connection starts a fresh one. */
+    suspend fun closeShell(id: String) {
+        request("DELETE", "api/v1/sessions/$id/shell")
+    }
+
+    private fun wsUrl(path: String): String {
+        val b = base.newBuilder().addPathSegments(path)
         token?.takeIf { it.isNotBlank() }?.let { b.addQueryParameter("token", it) }
         return b.build().toString().replaceFirst("http", "ws")
     }

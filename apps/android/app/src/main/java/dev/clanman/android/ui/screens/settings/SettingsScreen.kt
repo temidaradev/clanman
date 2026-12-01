@@ -22,8 +22,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.runtime.LaunchedEffect
+import dev.clanman.android.data.update.AppUpdater
+import dev.clanman.android.ui.components.UpdatesSection
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.Timer
@@ -68,7 +70,7 @@ private fun parseLines(text: String) = text.lines().map { it.trim() }.filter { i
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(repo: ClanmanRepository, onManageHosts: () -> Unit, versionName: String) {
+fun SettingsScreen(repo: ClanmanRepository, onManageHosts: () -> Unit, updater: AppUpdater) {
     val c = Clan.colors
     val s by repo.settings.collectAsState()
     val hosts by repo.hosts.collectAsState()
@@ -84,6 +86,12 @@ fun SettingsScreen(repo: ClanmanRepository, onManageHosts: () -> Unit, versionNa
     ) {
         Text("Settings", style = ClanType.pageTitle, color = c.text, modifier = Modifier.padding(start = 4.dp, top = 14.dp))
 
+        // ---- Sync
+        SyncSection(repo)
+
+        // ---- Updates
+        UpdatesSection(updater)
+
         // ---- Theme
         Column {
             SectionLabel("Theme", Modifier.padding(start = 4.dp, bottom = 8.dp))
@@ -96,6 +104,9 @@ fun SettingsScreen(repo: ClanmanRepository, onManageHosts: () -> Unit, versionNa
 
         // ---- Working indicator
         WorkingIndicatorSettings(repo, s)
+
+        // ---- Chat & terminal
+        TerminalSettings(repo, s)
 
         // ---- Sessions
         SettingsGroup("Sessions", footer = "How often the session list and chat refresh while the app is open.") {
@@ -131,7 +142,6 @@ fun SettingsScreen(repo: ClanmanRepository, onManageHosts: () -> Unit, versionNa
 
         // ---- About
         SettingsGroup("About") {
-            SettingsRow("Clanman for Android", subtitle = "Version $versionName", icon = Icons.Outlined.Info)
             SettingsRow(
                 "Control plane for AI coding agents",
                 subtitle = "Sessions run in tmux on your computers; this app talks to each computer's clanmand over HTTP + WebSocket.",
@@ -176,6 +186,18 @@ private fun WorkingIndicatorSettings(repo: ClanmanRepository, s: AppSettings) {
     var previewSeed by remember { mutableIntStateOf(Random.nextInt(10_000)) }
     var verbsText by remember { mutableStateOf(s.verbs.joinToString("\n")) }
     var tipsText by remember { mutableStateOf(s.tips.joinToString("\n")) }
+    // Lists this screen wrote; anything else arriving (settings sync from another device) replaces the text.
+    val ownWrites = remember { ArrayDeque<List<String>>() }
+    fun wrote(list: List<String>) {
+        ownWrites.addLast(list)
+        while (ownWrites.size > 40) ownWrites.removeFirst()
+    }
+    LaunchedEffect(s.verbs) {
+        if (parseLines(verbsText) != s.verbs && s.verbs !in ownWrites) verbsText = s.verbs.joinToString("\n")
+    }
+    LaunchedEffect(s.tips) {
+        if (parseLines(tipsText) != s.tips && s.tips !in ownWrites) tipsText = s.tips.joinToString("\n")
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Column {
@@ -236,7 +258,7 @@ private fun WorkingIndicatorSettings(repo: ClanmanRepository, s: AppSettings) {
 
         ClanTextField(
             value = verbsText,
-            onValueChange = { verbsText = it; repo.updateSettings { setVerbs(parseLines(it)) } },
+            onValueChange = { verbsText = it; val v = parseLines(it); wrote(v); repo.updateSettings { setVerbs(v) } },
             label = "Verbs · ${parseLines(verbsText).size}",
             mono = true,
             singleLine = false,
@@ -247,13 +269,23 @@ private fun WorkingIndicatorSettings(repo: ClanmanRepository, s: AppSettings) {
         if (s.showTips) {
             ClanTextField(
                 value = tipsText,
-                onValueChange = { tipsText = it; repo.updateSettings { setTips(parseLines(it)) } },
+                onValueChange = { tipsText = it; val v = parseLines(it); wrote(v); repo.updateSettings { setTips(v) } },
                 label = "Tips · ${parseLines(tipsText).size}",
                 mono = true,
                 singleLine = false,
                 minLines = 4,
             )
-            Text("One per line. Rotates every 8 seconds.", color = c.textFaint, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
+            Text("One per line.", color = c.textFaint, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
+            SettingsGroup(null) {
+                var interval by remember(s.tipIntervalSecs) { mutableFloatStateOf(s.tipIntervalSecs.toFloat()) }
+                SettingsRow("Tip rotation", subtitle = "Every ${interval.toInt()} s", icon = Icons.Outlined.Timer, showDivider = false) {}
+                ClanSlider(
+                    value = interval,
+                    onChange = { interval = it },
+                    onDone = { repo.updateSettings { setTipInterval(interval.toInt()) } },
+                    range = 2f..60f,
+                )
+            }
         }
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {

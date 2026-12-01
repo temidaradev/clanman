@@ -95,12 +95,67 @@ check that `clanmand` is running and signed in.
   machine (`GET /sessions/{id}/export`), imports it on an online machine you pick
   (`POST /sessions/import`), and can end it on the source. The new session opens, and any import
   warnings are shown.
-  - **Terminal**: a live tmux pane over the PTY WebSocket.
+  - **Terminal**: a live tmux pane over the PTY WebSocket. Pinch to zoom the font (synced as
+    `terminal.font_size`); long-press and drag to select, then Copy / Paste / All; drag or fling
+    to scroll tmux's history (SGR wheel reports). A status chip shows **Connected · Relay** /
+    **Direct (Tailscale)** / **LAN**, or **Reconnecting…**. The key row scrolls sideways: Esc,
+    Tab, sticky Ctrl and Alt (tap = next key, double-tap = lock), arrows (repeat while held),
+    Home / End / PgUp / PgDn, `| ~ / - _`, ^C, Paste, keyboard and full screen. Keys give
+    haptic feedback. The soft keyboard has suggestions and autocorrect off, IME composition is
+    shown at the cursor, and the view resizes above the keyboard so the cursor stays visible.
+    Full screen hides the app and system bars (also in landscape); the screen stays awake
+    while a terminal is visible.
+  - **Shell**: the session's integrated shell (`/sessions/{id}/shell`), a login shell in the
+    session's folder on its machine, separate from the agent. Reopening reattaches to it;
+    **Close shell…** in the menu kills it (`DELETE`).
   - **Changes**: the git diff.
   - **Agents**: subagents and their read-only transcripts.
 - **Usage**: totals and per-provider usage bars.
-- **Settings**: all six themes, working-indicator options (spinner, verbs, tips, mirroring
-  the agent's status), poll interval, and computers.
+- **Settings**: sync status, updates, all six themes, working-indicator options (spinner,
+  verbs, tips and their interval, mirroring the agent's status), chat and terminal text size,
+  shell panel position, poll interval, and computers.
+
+## Tablets
+
+When the window is Expanded (≥ 840 dp wide), or Medium and in landscape, and isn't compact in
+height, the app uses a desktop-style layout instead of list → detail navigation:
+
+- a permanent **sidebar** with every machine's sessions (grouped as on phones, with search
+  and New session), plus Usage, Computers and Settings;
+- the **session** in the main area: Chat / Terminal, with the **shell panel** docked at the
+  bottom or on the right (the synced `terminal.shell_panel`). Drag the handle to resize it;
+  the terminal button in the toolbar shows or hides it, and the power button closes (kills)
+  the shell;
+- an optional **inspector** on the right (Changes / Agents / Usage), toggled from the toolbar.
+
+The layout follows rotation, split screen and folding without restarting the activity, and
+the open session carries over when it switches between the phone and tablet layouts.
+
+## Settings sync
+
+Signed in to Clanman Connect, the app syncs its settings with the account
+(`GET`/`PUT {sync}/api/v1/settings`, see `docs/settings-sync.md`): theme, the working
+indicator (style, verbs, tips, show tips / elapsed, mirror status, tip interval), chat and
+terminal font size, shell panel position and the New Session defaults (the last agent,
+profile and model you launched). It pulls on launch, on returning to the app and every
+60 s; a change is pushed about 1 s later as the full object (keys this app doesn't know are
+kept) and the server's answer is adopted. Last write wins by `updated_at`. Signed out, the
+settings stay on the phone and changes are pushed the next time it syncs. Settings shows
+"Synced with your account" or "Local only". The poll interval stays per device.
+
+## Updates
+
+The app checks GitHub Releases (`releases/latest`, one API call) in the background on
+launch, at most every 6 hours, and from **Settings → Check for updates**. When a newer
+version is out, a small banner appears above the session list and Settings shows the
+release notes. **Install** downloads `Clanman-<version>-android.apk` with progress, checks
+it against the `.sha256` file next to it and installs it with a `PackageInstaller` session.
+The first time, Android asks you to allow "Install unknown apps" for Clanman; the update
+continues when you come back.
+
+v0.1.3 is the first APK signed with the stable release key. Going from v0.1.2 or earlier
+to v0.1.3 needs one uninstall (the signatures differ); after that, updates install in
+place. Debug builds (`0.0.0-dev`, debug key) can't be updated in place by release APKs.
 
 ## Layout
 
@@ -108,15 +163,19 @@ check that `clanmand` is running and signed in.
 app/src/main/java/dev/clanman/android/
   data/api/      ClanmanApi (OkHttp REST), PtyConnection (WebSocket + backoff)
   data/model/    kotlinx.serialization models matching crates/clanman-protocol
-  data/repo/     ClanmanRepository, SettingsStore (DataStore), TokenVault (Keystore)
+  data/repo/     ClanmanRepository, SettingsStore (DataStore), SettingsSync, TokenVault (Keystore)
+  data/update/   AppUpdater (GitHub Releases, SHA-256, PackageInstaller), InstallReceiver
   ui/theme/      ClanmanTheme.kt: every colour token for all six themes
-  ui/components/ buttons, badges, Markdown, chat transcript, working indicator, model picker
+  ui/components/ buttons, badges, Markdown, chat transcript, working indicator, model picker, updates
   ui/terminal/   TerminalSurfaceView (Termux emulator + renderer, remote PTY)
-  ui/screens/    hosts, sessions, detail (chat/terminal/changes/agents), usage, settings
+  ui/screens/    hosts, sessions, detail (chat/terminal/shell/changes/agents, shell panel,
+                 inspector), usage, settings
+  ui/            ClanmanRoot (phone navigation), TabletLayout (sidebar / main / inspector)
 ```
 
 The terminal uses Termux's Apache-2.0 `terminal-emulator` and `terminal-view` libraries from
 JitPack. Only `TerminalEmulator` and `TerminalRenderer` are used, with no local shell. Bytes
 from the WebSocket go into the emulator, and keystrokes and emulator replies go back as
-Binary frames. Resizes are sent as `{"type":"resize","cols":N,"rows":M}`. Swiping sends SGR
-wheel reports so tmux scrolls its own history.
+Binary frames. Resizes are sent as `{"type":"resize","cols":N,"rows":M}`. Swiping and
+flinging send SGR wheel reports (`ESC[<64;1;1M` up, `ESC[<65;1;1M` down) so tmux scrolls its
+own history. The integrated shell uses the same view and framing on `/sessions/{id}/shell`.

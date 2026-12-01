@@ -11,14 +11,22 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.data.repo.SettingsStore
 import dev.clanman.android.data.repo.TokenVault
+import dev.clanman.android.data.update.AppUpdater
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 class ClanmanApp : Application() {
     lateinit var repository: ClanmanRepository
         private set
+    lateinit var updater: AppUpdater
+        private set
 
     override fun onCreate() {
         super.onCreate()
-        repository = ClanmanRepository(SettingsStore(this), TokenVault(this))
+        val store = SettingsStore(this)
+        repository = ClanmanRepository(store, TokenVault(this))
+        updater = AppUpdater(this, store, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate), BuildConfig.VERSION_NAME)
         // Poll sessions only while the app is visible.
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) = repository.setForeground(true)
@@ -35,6 +43,8 @@ class ClanmanApp : Application() {
                 }
             },
         )
+        // In the background, at most every 6 h; never blocks startup.
+        updater.checkOnLaunch()
     }
 
     private val main by lazy { Handler(Looper.getMainLooper()) }

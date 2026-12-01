@@ -61,7 +61,7 @@ fun WorkingIndicator(
     val mirrored = if (settings.mirrorAgentStatus) splitActivity(activity) else null
     val tip = (if (settings.mirrorAgentStatus) cleanTip(agentTip) else null)
         ?: if (settings.showTips && settings.tips.isNotEmpty()) {
-            settings.tips[(abs(seed) + (elapsed / 8).toInt()) % settings.tips.size]
+            settings.tips[(abs(seed) + (elapsed / settings.tipIntervalSecs.coerceAtLeast(1)).toInt()) % settings.tips.size]
         } else {
             null
         }

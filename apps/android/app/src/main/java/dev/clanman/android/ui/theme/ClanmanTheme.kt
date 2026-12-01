@@ -16,14 +16,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** The six palettes from `docs/design-system.md`; Midnight is the default. */
-enum class ThemeId(val label: String) {
-    Midnight("Midnight"),
-    Gruvbox("Gruvbox"),
-    Catppuccin("Catppuccin"),
-    TokyoNight("Tokyo Night"),
-    RosePine("Rosé Pine"),
-    Nord("Nord"),
+/**
+ * The six palettes from `docs/design-system.md`; Midnight is the default. [syncId] is the
+ * id used in synced settings (`docs/settings-sync.md`) and by the desktop apps.
+ */
+enum class ThemeId(val label: String, val syncId: String) {
+    Midnight("Midnight", "midnight"),
+    Gruvbox("Gruvbox", "gruvbox"),
+    Catppuccin("Catppuccin", "catppuccin"),
+    TokyoNight("Tokyo Night", "tokyo-night"),
+    RosePine("Rosé Pine", "rose-pine"),
+    Nord("Nord", "nord"),
+    ;
+
+    companion object {
+        fun fromSyncId(id: String?): ThemeId? = entries.firstOrNull { it.syncId == id?.trim()?.lowercase() }
+    }
 }
 
 /** Every colour on screen comes from here. Never hard-code a hex value in a view. */

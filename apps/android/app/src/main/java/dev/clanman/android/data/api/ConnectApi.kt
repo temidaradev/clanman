@@ -6,6 +6,7 @@ import dev.clanman.android.data.model.OAuthPollResponse
 import dev.clanman.android.data.model.OAuthStartRequest
 import dev.clanman.android.data.model.OAuthStartResponse
 import dev.clanman.android.data.model.SyncDevice
+import dev.clanman.android.data.model.SyncedSettings
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,6 +57,13 @@ class ConnectApi(serverUrl: String, private val token: String?) {
     )
 
     suspend fun devices(): List<SyncDevice> = ClanJson.decodeFromString(api.request("GET", "api/v1/devices"))
+
+    /** `GET /api/v1/settings`: the account's synced settings (epoch + `{}` until first saved). */
+    suspend fun settings(): SyncedSettings = SyncedSettings.parse(api.request("GET", "api/v1/settings"))
+
+    /** `PUT /api/v1/settings`; returns the copy now in effect (the server keeps the newest). */
+    suspend fun putSettings(s: SyncedSettings): SyncedSettings =
+        SyncedSettings.parse(api.request("PUT", "api/v1/settings", s.encode()))
 
     suspend fun logout() {
         if (!token.isNullOrBlank()) api.request("POST", "api/v1/auth/logout")

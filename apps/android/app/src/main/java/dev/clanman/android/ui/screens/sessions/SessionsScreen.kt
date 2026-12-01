@@ -115,8 +115,13 @@ fun SessionsScreen(
     repo: ClanmanRepository,
     onOpenSession: (hostId: String, sessionId: String) -> Unit,
     onManageHosts: () -> Unit,
+    /** Tablet sidebar: the open session (host id, session id) is highlighted. */
+    selected: Pair<String, String>? = null,
+    sidebar: Boolean = false,
+    banner: @Composable () -> Unit = {},
 ) {
     val c = Clan.colors
+    val background = if (sidebar) c.panel else c.canvas
     val host by repo.currentHost.collectAsState()
     val hosts by repo.hosts.collectAsState()
     val multi by repo.multiHost.collectAsState()
@@ -142,7 +147,7 @@ fun SessionsScreen(
     fun matches(s: Session) = s.name.lowercase().contains(q) || s.project.lowercase().contains(q) ||
         (s.branch?.lowercase()?.contains(q) == true) || s.harness.contains(q)
 
-    Box(Modifier.fillMaxSize().background(c.canvas)) {
+    Box(Modifier.fillMaxSize().background(background)) {
         Column(Modifier.fillMaxSize()) {
             // ---- Top bar: host chip + search
             Row(
@@ -175,6 +180,7 @@ fun SessionsScreen(
                     Icon(Icons.Outlined.UnfoldMore, "Switch host", tint = c.textFaint, modifier = Modifier.size(16.dp))
                 }
                 Spacer(Modifier.weight(1f))
+                if (sidebar && host != null) ClanIconButton(Icons.Outlined.Add, "New session", { showNew = true })
                 ClanIconButton(
                     if (searching) Icons.Outlined.Close else Icons.Outlined.Search,
                     if (searching) "Close search" else "Search",
@@ -192,6 +198,7 @@ fun SessionsScreen(
                 )
                 androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
             }
+            banner()
             val shared by repo.shareInbox.collectAsState()
             if (shared.isNotEmpty()) {
                 SharedBanner(shared.size, onDismiss = { repo.shareInbox.value = emptyList() })
@@ -206,7 +213,7 @@ fun SessionsScreen(
             ) {
                 LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 96.dp),
+                    contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = if (sidebar) 16.dp else 96.dp),
                 ) {
                     var anyResults = false
                     var anySessions = false
@@ -215,6 +222,7 @@ fun SessionsScreen(
                         val row: @Composable (Session) -> Unit = { s ->
                             SwipeableSessionRow(
                                 session = s,
+                                background = if (selected == (h.id to s.id)) c.elevated else background,
                                 onOpen = { onOpenSession(h.id, s.id) },
                                 onPin = { repo.updateSession(s.id, UpdateSessionRequest(pinned = !s.pinned), hostId = h.id) },
                                 onArchive = { repo.updateSession(s.id, UpdateSessionRequest(archived = !s.archived), hostId = h.id) },
@@ -280,7 +288,7 @@ fun SessionsScreen(
             }
         }
 
-        if (host != null) {
+        if (host != null && !sidebar) {
             FloatingActionButton(
                 onClick = { showNew = true },
                 containerColor = c.accent,
@@ -479,6 +487,7 @@ private fun ReconnectBanner(host: String, error: String, onRetry: () -> Unit) {
 @Composable
 private fun SwipeableSessionRow(
     session: Session,
+    background: androidx.compose.ui.graphics.Color,
     onOpen: () -> Unit,
     onPin: () -> Unit,
     onArchive: () -> Unit,
@@ -524,7 +533,7 @@ private fun SwipeableSessionRow(
             }
         },
     ) {
-        SessionRow(session, onOpen, onPin, onArchive, onApprove, onRename, onEnd, onContinue)
+        SessionRow(session, background, onOpen, onPin, onArchive, onApprove, onRename, onEnd, onContinue)
     }
 }
 
@@ -532,6 +541,7 @@ private fun SwipeableSessionRow(
 @Composable
 private fun SessionRow(
     session: Session,
+    background: androidx.compose.ui.graphics.Color,
     onOpen: () -> Unit,
     onPin: () -> Unit,
     onArchive: () -> Unit,
@@ -548,7 +558,7 @@ private fun SessionRow(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(ClanRadius.row))
-                .background(c.canvas)
+                .background(background)
                 .combinedClickable(onClick = onOpen, onLongClick = { menu = true })
                 .heightIn(min = 52.dp)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
