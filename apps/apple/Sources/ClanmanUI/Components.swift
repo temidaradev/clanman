@@ -306,6 +306,7 @@ public struct KeyboardShortcutsList: View {
         ("⌘,", "Settings"),
         ("⌘J", "Jump to next session needing attention"),
         ("⌘⇧T", "Toggle Chat / Terminal"),
+        ("⌃`", "Toggle the session's shell"),
         ("⌘⇧M", "Change agent / model"),
         ("⌘⇧D", "Open Changes"),
         ("⌥⌘I", "Toggle inspector"),

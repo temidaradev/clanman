@@ -71,6 +71,9 @@ struct SidebarView: View {
                 }
             }
 
+            #if os(macOS)
+            UpdateBanner()
+            #endif
             Rectangle().fill(t.border.opacity(0.5)).frame(height: 1)
             footer
         }

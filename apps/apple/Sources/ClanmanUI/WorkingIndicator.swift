@@ -7,8 +7,26 @@ public enum SpinnerStyle: String, CaseIterable, Identifiable, Codable {
     case claude = "Claude"
     case braille = "Braille"
     case dots = "Dots"
+    case arc = "Arc"
     case pulse = "Pulse"
     public var id: String { rawValue }
+
+    /// `indicator.style` in the synced settings; nil for `.pulse`, which only this app draws
+    /// (the account's value is left alone then).
+    var syncID: String? {
+        switch self {
+        case .claude: return "claude"
+        case .braille: return "braille"
+        case .dots: return "dots"
+        case .arc: return "arc"
+        case .pulse: return nil
+        }
+    }
+
+    init?(syncID: String) {
+        guard let match = Self.allCases.first(where: { $0.syncID == syncID.lowercased() }) else { return nil }
+        self = match
+    }
 
     /// Text frames (empty for `.pulse`, which is drawn as a shape).
     var frames: [String] {
@@ -20,6 +38,8 @@ public enum SpinnerStyle: String, CaseIterable, Identifiable, Codable {
             return ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         case .dots:
             return ["●∙∙", "∙●∙", "∙∙●", "∙●∙"]
+        case .arc:
+            return ["◜", "◝", "◞", "◟"]
         case .pulse:
             return []
         }
@@ -30,6 +50,7 @@ public enum SpinnerStyle: String, CaseIterable, Identifiable, Codable {
         case .claude: return "✻"
         case .braille: return "⠹"
         case .dots: return "●∙∙"
+        case .arc: return "◝"
         case .pulse: return "●"
         }
     }
@@ -88,7 +109,11 @@ public final class WorkingIndicatorSettings: ObservableObject {
         static let showTips = "clanman.working.showTips"
         static let showElapsed = "clanman.working.showElapsed"
         static let mirrorAgent = "clanman.working.mirrorAgent"
+        static let tipInterval = "clanman.working.tipInterval"
     }
+
+    public static let defaultTipInterval = 8
+    static let tipIntervalRange = 2...120
 
     @Published public var spinnerStyle: SpinnerStyle { didSet { save(spinnerStyle.rawValue, Key.style) } }
     @Published public var colorToken: IndicatorColorToken { didSet { save(colorToken.rawValue, Key.color) } }
@@ -98,6 +123,8 @@ public final class WorkingIndicatorSettings: ObservableObject {
     @Published public var showElapsed: Bool { didSet { save(showElapsed, Key.showElapsed) } }
     /// Show the agent TUI's own status line / tip (when reported) instead of our verbs / tips.
     @Published public var mirrorAgentStatus: Bool { didSet { save(mirrorAgentStatus, Key.mirrorAgent) } }
+    /// Seconds between rotating tips.
+    @Published public var tipInterval: Int { didSet { save(tipInterval, Key.tipInterval) } }
 
     private init() {
         let d = UserDefaults.standard
@@ -108,6 +135,8 @@ public final class WorkingIndicatorSettings: ObservableObject {
         showTips = d.object(forKey: Key.showTips) as? Bool ?? true
         showElapsed = d.object(forKey: Key.showElapsed) as? Bool ?? true
         mirrorAgentStatus = d.object(forKey: Key.mirrorAgent) as? Bool ?? true
+        let interval = d.object(forKey: Key.tipInterval) as? Int ?? Self.defaultTipInterval
+        tipInterval = min(max(interval, Self.tipIntervalRange.lowerBound), Self.tipIntervalRange.upperBound)
     }
 
     public func resetToDefaults() {
@@ -118,6 +147,7 @@ public final class WorkingIndicatorSettings: ObservableObject {
         showTips = true
         showElapsed = true
         mirrorAgentStatus = true
+        tipInterval = Self.defaultTipInterval
     }
 
     /// Verbs actually used (falls back to defaults if the user cleared the list).
@@ -212,7 +242,7 @@ struct WorkingIndicator: View {
             if let agentTip {
                 tipLine(agentTip)
             } else if settings.showTips, !tips.isEmpty {
-                tipLine(tips[(abs(seed) + Int(elapsed / 8)) % tips.count])
+                tipLine(tips[(abs(seed) + Int(elapsed / Double(max(1, settings.tipInterval)))) % tips.count])
             }
         }
         .accessibilityElement(children: .combine)
@@ -409,6 +439,24 @@ public struct ChatSettingsView: View {
                     toggleRow("Show elapsed time", icon: "timer", isOn: $settings.showElapsed)
                     Rectangle().fill(t.border.opacity(0.6)).frame(height: 1)
                     toggleRow("Show rotating tips", icon: "lightbulb", isOn: $settings.showTips)
+                    if settings.showTips {
+                        Rectangle().fill(t.border.opacity(0.6)).frame(height: 1)
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.2.circlepath")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(t.textMuted)
+                                .frame(width: 18)
+                            Text("Next tip every").font(ClanFont.body).foregroundStyle(t.text)
+                            Spacer()
+                            Text("\(settings.tipInterval) s")
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(t.textMuted)
+                            Stepper("", value: $settings.tipInterval, in: WorkingIndicatorSettings.tipIntervalRange)
+                                .labelsHidden()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 40)
+                    }
                 }
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(t.panel))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(t.border.opacity(0.6)))
@@ -422,7 +470,7 @@ public struct ChatSettingsView: View {
                 if settings.showTips {
                     listEditor(
                         "Tips",
-                        hint: "One per line. Rotates every 8 seconds.",
+                        hint: "One per line. Rotates every \(settings.tipInterval) seconds.",
                         text: $tipsText
                     ) { settings.tips = WorkingIndicatorSettings.parseLines($0) }
                 }
@@ -437,6 +485,14 @@ public struct ChatSettingsView: View {
                     }
                     .buttonStyle(ClanButtonStyle(.secondary))
                 }
+            }
+            // Lists changed elsewhere (settings sync): refresh the editors, but never while
+            // they already match (that would eat a trailing newline mid-typing).
+            .onChange(of: settings.verbs) { _, new in
+                if WorkingIndicatorSettings.parseLines(verbsText) != new { verbsText = new.joined(separator: "\n") }
+            }
+            .onChange(of: settings.tips) { _, new in
+                if WorkingIndicatorSettings.parseLines(tipsText) != new { tipsText = new.joined(separator: "\n") }
             }
     }
 

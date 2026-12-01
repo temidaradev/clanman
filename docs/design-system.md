@@ -130,7 +130,26 @@ Midnight is the default theme.
 - **Settings**: icon-over-title tab bar on `panel` (selected tab = `elevated`), content
   column max 620 on `canvas`. Groups are a section label + a `panel` box (radius 10,
   `border @ 60%`) of 42pt rows (title, optional 11pt faint subtitle, control right)
-  separated by 50% hairlines; optional 11pt faint footer under the box.
+  separated by 50% hairlines; optional 11pt faint footer under the box. General opens
+  with a "Sync" group: one row titled "Synced with your account" / "This Mac only", the
+  last sync (or error) as the subtitle, a status dot (`green` synced, `textFaint` local)
+  and a secondary "Sync Now".
+- **Shell panel** (integrated shell, like VS Code's terminal): docked at the bottom or on
+  the right of the session view (Settings → Terminal, synced as `terminal.shell_panel`),
+  next to Chat or Terminal. A 7pt grab strip on `canvas` with a centred 1pt
+  `border @ 60%` hairline (`accent @ 60%` while dragging, resize cursor on macOS)
+  separates it; the size is remembered per dock. 34pt header on `canvas` with a 50%
+  bottom hairline: faint shell glyph · "Shell" (12 medium `textMuted`) · mono folder chip,
+  then icon buttons (restart, dock on the other side, close). Toggled with ⌃`, the
+  toolbar icon button (active = `elevated`) and ⌘K "Toggle shell". On compact width it's
+  a third "Shell" segment next to Chat / Terminal instead.
+- **Update banner** (macOS): when an automatic check finds a release, a 40pt card at the
+  bottom of the sidebar above the footer hairline (`surface`, `elevated` on hover, radius
+  8): accent download glyph · "Clanman 0.1.3" (12 medium) over "Update available" (10.5
+  `textFaint`) · dismiss ×. Clicking opens the **update sheet** (520 wide, `surface`):
+  icon tile header with the version, release notes rendered with the chat Markdown at 13pt,
+  and a footer with progress (4pt capsule bar while downloading), "Later" (secondary) and
+  "Install & Relaunch" (primary) — or "Download" when the app can't replace itself.
 
 ## 4. Layout
 
@@ -154,6 +173,9 @@ Midnight is the default theme.
 └──────────────┴──────────────────────────────────────────┴────────────────┘
 ```
 
+- **iPad**: at regular width (full screen, large split) the same three columns as the
+  Mac, with the inspector toggle and hardware-keyboard shortcuts; compact width keeps the
+  phone navigation (stacked sidebar → session, inspector as a sheet).
 - **Sidebar (≈260)**, `panel` bg, no group boxes and no hard dividers (whitespace
   separates nav from sessions; only the footer has a 50% hairline): brand row (logo
   tile + name + **host chip**), a 28pt search field (`surface`, radius 7, accent outline

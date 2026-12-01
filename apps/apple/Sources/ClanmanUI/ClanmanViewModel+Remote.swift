@@ -366,6 +366,7 @@ extension ClanmanViewModel {
             oauth = nil
             showToast("Signed in as \(result.account?.displayName ?? "your account")")
             await loadAccountNow()
+            await SettingsSync.shared.syncNow()
             return
         }
         if oauth == start {

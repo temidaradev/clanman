@@ -11,6 +11,9 @@ struct SessionWorkspaceView: View {
     @AppStorage(SettingsKey.terminalFontFamily) private var termFontFamily = ""
     @AppStorage(SettingsKey.optionAsMeta) private var optionAsMeta = true
     @AppStorage(SettingsKey.terminalScrollback) private var scrollback = SettingsDefault.terminalScrollback
+    @AppStorage(SettingsKey.shellPanelDock) private var shellDockRaw = ShellPanelDock.bottom.rawValue
+
+    private var shellDock: ShellPanelDock { ShellPanelDock(rawValue: shellDockRaw) ?? .bottom }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,10 +57,17 @@ struct SessionWorkspaceView: View {
         } trailing: {
             SegmentedControl(
                 selection: $vm.displayMode,
-                options: SessionDisplayMode.allCases.map { .init($0, title: $0.rawValue, icon: $0.icon) }
+                options: SessionDisplayMode.available(compact: vm.isCompactLayout)
+                    .map { .init($0, title: $0.rawValue, icon: $0.icon) }
             )
             .fixedSize()
             .help("Toggle Chat / Terminal (⌘⇧T)")
+            if !vm.isCompactLayout {
+                IconButton(shellDock.icon, help: vm.showShellPanel ? "Hide shell (⌃`)" : "Show shell (⌃`)",
+                           isActive: vm.showShellPanel) {
+                    vm.toggleShell()
+                }
+            }
             if vm.displayMode == .chat {
                 IconButton("gearshape", help: "Chat settings", isActive: showChatSettings) {
                     showChatSettings.toggle()
@@ -104,8 +114,27 @@ struct SessionWorkspaceView: View {
         .fixedSize()
     }
 
+    /// Chat / Terminal plus the shell: a docked panel on wide layouts, its own mode on iPhone.
     @ViewBuilder
     private func content(for sess: ClanmanSession) -> some View {
+        if vm.isCompactLayout {
+            if vm.displayMode == .shell {
+                ShellPanel(vm: vm, session: sess, docked: false)
+            } else {
+                modeContent(for: sess)
+            }
+        } else {
+            ShellSplit(dock: shellDock, isOpen: vm.showShellPanel) {
+                modeContent(for: sess)
+            } panel: {
+                ShellPanel(vm: vm, session: sess)
+            }
+            .animation(.snappy(duration: 0.2), value: vm.showShellPanel)
+        }
+    }
+
+    @ViewBuilder
+    private func modeContent(for sess: ClanmanSession) -> some View {
         if vm.displayMode == .chat {
             if let agentID = vm.openSubagentID {
                 SubagentTranscriptView(vm: vm, session: sess, agentID: agentID)

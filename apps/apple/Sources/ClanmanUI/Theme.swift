@@ -48,6 +48,23 @@ public enum ClanmanTheme: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    /// Id in the synced settings (`docs/settings-sync.md`).
+    public var syncID: String {
+        switch self {
+        case .midnight: return "midnight"
+        case .gruvbox: return "gruvbox"
+        case .catppuccin: return "catppuccin"
+        case .tokyoNight: return "tokyo-night"
+        case .rosePine: return "rose-pine"
+        case .nord: return "nord"
+        }
+    }
+
+    public init?(syncID: String) {
+        guard let match = Self.allCases.first(where: { $0.syncID == syncID.lowercased() }) else { return nil }
+        self = match
+    }
+
     public subscript(dynamicMember keyPath: KeyPath<ThemePalette, Color>) -> Color {
         palette[keyPath: keyPath]
     }

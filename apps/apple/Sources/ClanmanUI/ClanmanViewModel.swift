@@ -22,13 +22,22 @@ public enum MainTab: String, CaseIterable, Identifiable {
 public enum SessionDisplayMode: String, CaseIterable, Identifiable {
     case chat = "Chat"
     case terminal = "Terminal"
+    /// The session's integrated shell, full screen (compact width only; wider layouts show
+    /// it as a panel next to Chat / Terminal).
+    case shell = "Shell"
     public var id: String { rawValue }
 
     public var icon: String {
         switch self {
         case .chat: return "bubble.left.and.text.bubble.right"
         case .terminal: return "terminal"
+        case .shell: return "apple.terminal"
         }
+    }
+
+    /// Modes offered in the session toolbar.
+    static func available(compact: Bool) -> [SessionDisplayMode] {
+        compact ? [.chat, .terminal, .shell] : [.chat, .terminal]
     }
 }
 
@@ -112,6 +121,18 @@ public final class ClanmanViewModel: ObservableObject {
     @Published public var displayMode: SessionDisplayMode = .chat
     @Published public var inspectorSection: InspectorSection = .diffs
     @Published public var showInspector = true
+    /// Integrated shell panel in the session view (macOS / iPad; iPhone uses the Shell mode).
+    @Published public var showShellPanel = false
+    /// Compact width (iPhone, narrow iPad split): phone navigation and the Shell mode.
+    @Published public var isCompactLayout = false {
+        didSet {
+            // Widening (iPad leaving a narrow split): the Shell mode becomes the panel.
+            if !isCompactLayout, displayMode == .shell {
+                displayMode = .chat
+                showShellPanel = true
+            }
+        }
+    }
     @Published public var showThinking = true
     @Published public var showNewSessionSheet = false
     @Published public var theme: ClanmanTheme = .default {
@@ -336,6 +357,7 @@ public final class ClanmanViewModel: ObservableObject {
 
     /// Starts the refresh loops once (safe to call from every window).
     public func startPolling() {
+        SettingsSync.shared.start(vm: self)
         if pollTask == nil {
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
@@ -948,6 +970,26 @@ public final class ClanmanViewModel: ObservableObject {
         guard selectedSession != nil else { return }
         selectedTab = .sessions
         displayMode = displayMode == .chat ? .terminal : .chat
+    }
+
+    /// ⌃` / ⌘K "Toggle shell": the shell panel, or the Shell mode at compact width.
+    public func toggleShell() {
+        guard selectedSession != nil else { return }
+        selectedTab = .sessions
+        if isCompactLayout {
+            displayMode = displayMode == .shell ? .chat : .shell
+        } else {
+            withAnimation(.snappy(duration: 0.2)) { showShellPanel.toggle() }
+        }
+    }
+
+    /// Kills the session's integrated shell; the next connection starts a fresh one.
+    func restartShell(for session: ClanmanSession) async {
+        do {
+            try await client(for: session).api.closeShell(sessionID: session.id)
+        } catch {
+            showToast("Couldn't restart the shell: \(error.localizedDescription)", error: true)
+        }
     }
 
     public func openChanges() {

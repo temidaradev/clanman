@@ -75,6 +75,8 @@ struct CommandPalette: View {
         items += [
             PaletteItem(id: "new", title: "New session", icon: "plus", shortcut: "⌘N", section: "Actions") { vm.openNewSession() },
             PaletteItem(id: "toggle", title: "Toggle Chat / Terminal", icon: "terminal", shortcut: "⌘⇧T", section: "Actions") { vm.toggleDisplayMode() },
+            PaletteItem(id: "shell", title: "Toggle shell", subtitle: current.map { "Shell in \($0.name)" },
+                        icon: "apple.terminal", shortcut: "⌃`", section: "Actions") { vm.toggleShell() },
             PaletteItem(id: "changes", title: "Open Changes", icon: "plusminus", shortcut: "⌘⇧D", section: "Actions") { vm.openChanges() },
             PaletteItem(id: "model", title: "Switch model…", icon: "cpu", shortcut: "⌘⇧M", section: "Actions") { vm.openModelPicker() },
             PaletteItem(id: "theme", title: "Switch theme…", subtitle: vm.theme.rawValue, icon: "paintpalette", section: "Actions", opensMode: .themes),

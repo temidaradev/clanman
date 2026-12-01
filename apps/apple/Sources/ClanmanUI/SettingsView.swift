@@ -228,6 +228,8 @@ private struct GeneralSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            SyncStatusGroup(vm: vm)
+
             SettingsGroup(title: "Appearance") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Theme").font(ClanFont.body).foregroundStyle(t.text)
@@ -299,6 +301,65 @@ private struct GeneralSettings: View {
     }
 }
 
+/// "Synced with your account" / "This Mac only", with the last sync and a manual sync.
+private struct SyncStatusGroup: View {
+    @ObservedObject var vm: ClanmanViewModel
+    @ObservedObject private var sync = SettingsSync.shared
+    @Environment(\.clanTheme) private var t
+
+    private var synced: Bool { sync.isAccountSynced }
+
+    private var title: String {
+        if synced { return "Synced with your account" }
+        #if os(macOS)
+        return "This Mac only"
+        #else
+        return "This device only"
+        #endif
+    }
+
+    private var subtitle: String {
+        if let error = sync.lastError, synced || isMac { return "Couldn't sync: \(error)" }
+        if synced {
+            return sync.lastSyncedAt.map { "Updated \(agoText($0))" } ?? "Syncing…"
+        }
+        return isMac
+            ? "Shared with the other Clanman apps on this Mac. Sign in to Clanman Connect to sync your devices."
+            : "Sign in to Clanman Connect to sync your devices."
+    }
+
+    private var isMac: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// macOS always has the local daemon; iOS needs the account.
+    private var canSync: Bool { isMac || synced }
+
+    var body: some View {
+        SettingsGroup(title: "Sync",
+                      footer: "Theme, working indicator, chat and terminal preferences, and New Session defaults.") {
+            SettingsRow(title: title, subtitle: subtitle, showDivider: false) {
+                HStack(spacing: 8) {
+                    if sync.isSyncing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        StatusDot(synced ? .running : .exited, size: 7)
+                    }
+                    if canSync {
+                        Button("Sync Now") { Task { await sync.syncNow() } }
+                            .buttonStyle(ClanButtonStyle(.secondary))
+                            .disabled(sync.isSyncing)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Chat
 
 private struct ChatSettingsTab: View {
@@ -350,6 +411,7 @@ private struct TerminalSettingsTab: View {
     @AppStorage(SettingsKey.optionAsMeta) private var optionAsMeta = true
     @AppStorage(SettingsKey.terminalWheelMode) private var wheelRaw = TerminalWheelMode.tmux.rawValue
     @AppStorage(SettingsKey.terminalScrollback) private var scrollback = SettingsDefault.terminalScrollback
+    @AppStorage(SettingsKey.shellPanelDock) private var shellDock = ShellPanelDock.bottom.rawValue
     @State private var families: [String] = []
 
     private var previewFont: Font {
@@ -398,6 +460,17 @@ private struct TerminalSettingsTab: View {
                         ForEach([1_000, 5_000, 10_000, 50_000], id: \.self) { Text("\($0.formatted()) lines").tag($0) }
                     }
                     .labelsHidden()
+                    .fixedSize()
+                }
+            }
+
+            SettingsGroup(title: "Shell panel",
+                          footer: "A login shell in the session's folder on its machine, next to Chat or Terminal. Toggle it with ⌃` or the toolbar button; closing it keeps the shell running. On iPhone it's the Shell mode.") {
+                SettingsRow(title: "Dock position", showDivider: false) {
+                    SegmentedControl(
+                        selection: $shellDock,
+                        options: ShellPanelDock.allCases.map { .init($0.rawValue, title: $0.title, icon: $0.icon) }
+                    )
                     .fixedSize()
                 }
             }
@@ -496,10 +569,6 @@ private struct AboutSettingsTab: View {
     @ObservedObject var vm: ClanmanViewModel
     @Environment(\.clanTheme) private var t
 
-    private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
@@ -510,10 +579,14 @@ private struct AboutSettingsTab: View {
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(t.accent))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Clanman").font(ClanFont.pageTitle).foregroundStyle(t.text)
-                    Text("Version \(version)").font(ClanFont.mono(12)).foregroundStyle(t.textMuted)
+                    Text(AppVersion.label).font(ClanFont.mono(12)).foregroundStyle(t.textMuted)
                 }
             }
             .padding(.bottom, 24)
+
+            #if os(macOS)
+            UpdatesSettingsGroup()
+            #endif
 
             SettingsGroup(title: "Daemon") {
                 SettingsRow(title: "Host", subtitle: vm.currentHostName) {
@@ -546,3 +619,79 @@ private struct AboutSettingsTab: View {
         }
     }
 }
+
+#if os(macOS)
+/// Settings → About: automatic checks, the current state and the install button.
+private struct UpdatesSettingsGroup: View {
+    @ObservedObject private var updater = AppUpdater.shared
+    @Environment(\.clanTheme) private var t
+    @AppStorage(SettingsKey.autoCheckUpdates) private var autoCheck = true
+
+    private var statusTitle: String {
+        if let release = updater.release, updater.updateAvailable { return "Clanman \(release.version) is available" }
+        switch updater.phase {
+        case .checking: return "Checking for updates…"
+        case .upToDate: return "Clanman is up to date"
+        case .failed: return "Couldn't check for updates"
+        default: return "Updates"
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch updater.phase {
+        case let .downloading(fraction): return "Downloading… \(Int(fraction * 100))%"
+        case .verifying: return "Verifying the download…"
+        case .installing: return "Installing…"
+        case let .failed(message): return message
+        default:
+            if updater.updateAvailable, !AppUpdater.canInstallInPlace {
+                return "Clanman can't replace itself from this folder; download it instead."
+            }
+            return updater.lastCheckedAt.map { "Last checked \(agoText($0))" } ?? "Not checked yet"
+        }
+    }
+
+    var body: some View {
+        SettingsGroup(title: "Updates") {
+            if AppUpdater.supportsUpdates {
+                SettingsRow(title: "Check for updates automatically", subtitle: "On launch, at most every 6 hours.") {
+                    SettingsToggle(isOn: $autoCheck)
+                }
+                SettingsRow(title: statusTitle, subtitle: statusSubtitle, showDivider: false) {
+                    HStack(spacing: 6) {
+                        if updater.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                        if updater.updateAvailable {
+                            Button("Release Notes") { updater.showSheet = true }
+                                .buttonStyle(ClanButtonStyle(.secondary))
+                            if AppUpdater.canInstallInPlace {
+                                Button { updater.installAndRelaunch() } label: {
+                                    Label("Install & Relaunch", systemImage: "arrow.down.circle")
+                                }
+                                .buttonStyle(ClanButtonStyle(.primary))
+                                .disabled(updater.isBusy)
+                            } else {
+                                Button { updater.openReleasePage() } label: {
+                                    Label("Download", systemImage: "arrow.up.right.square")
+                                }
+                                .buttonStyle(ClanButtonStyle(.primary))
+                            }
+                        } else {
+                            Button("Check Now") { updater.check(userInitiated: false) }
+                                .buttonStyle(ClanButtonStyle(.secondary))
+                                .disabled(updater.isBusy)
+                        }
+                    }
+                }
+            } else {
+                SettingsRow(title: "Development build",
+                            subtitle: "Running outside a packaged app (e.g. swift run), so there's nothing to update.",
+                            showDivider: false) {
+                    EmptyView()
+                }
+            }
+        }
+    }
+}
+#endif

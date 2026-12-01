@@ -415,11 +415,37 @@ public final class ClanmanAPI: @unchecked Sendable {
 
     /// `ws(s)://…/api/v1/sessions/{id}/pty?token=…`
     public func ptyURL(sessionID: String) -> URL? {
-        guard var comps = URLComponents(url: baseURL.appendingPathComponent("/api/v1/sessions/\(sessionID)/pty"),
+        webSocketURL("/api/v1/sessions/\(sessionID)/pty")
+    }
+
+    /// `ws(s)://…/api/v1/sessions/{id}/shell?token=…`: the session's integrated shell (same
+    /// framing as the PTY socket; reopening reattaches to the same shell).
+    public func shellURL(sessionID: String) -> URL? {
+        webSocketURL("/api/v1/sessions/\(sessionID)/shell")
+    }
+
+    private func webSocketURL(_ path: String) -> URL? {
+        guard var comps = URLComponents(url: baseURL.appendingPathComponent(path),
                                         resolvingAgainstBaseURL: false) else { return nil }
         comps.scheme = comps.scheme == "https" ? "wss" : "ws"
         if let token { comps.queryItems = [URLQueryItem(name: "token", value: token)] }
         return comps.url
+    }
+
+    /// Raw JSON request (bodies kept as `Data` so unknown keys survive a round trip).
+    func rawRequest(_ path: String, method: String = "GET", body: Data? = nil,
+                    timeout: TimeInterval = 10) async throws -> Data {
+        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        try Self.checkStatus(data, resp)
+        return data
     }
 
     private func request<T: Decodable>(
@@ -446,6 +472,12 @@ public final class ClanmanAPI: @unchecked Sendable {
     }
 
     static func decode<T: Decodable>(_ data: Data, _ resp: URLResponse) throws -> T {
+        try checkStatus(data, resp)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Throws the daemon's `{"error": …}` message (or "HTTP n") for non-2xx responses.
+    static func checkStatus(_ data: Data, _ resp: URLResponse) throws {
         guard let http = resp as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -455,7 +487,6 @@ public final class ClanmanAPI: @unchecked Sendable {
             }
             throw NSError(domain: "Clanman", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
         }
-        return try JSONDecoder().decode(T.self, from: data)
     }
 
     /// True when `{endpoint}/api/v1/health` answers 200 within `timeout`.
@@ -693,6 +724,26 @@ public final class ClanmanAPI: @unchecked Sendable {
     public func remoteHosts() async throws -> RemoteHostsResponse {
         try await request("/api/v1/remote/hosts", timeout: 4)
     }
+
+    // MARK: - Integrated shell
+
+    /// `DELETE /sessions/{id}/shell`: kills the session's integrated shell (the next
+    /// connection starts a fresh one).
+    public func closeShell(sessionID: String) async throws {
+        _ = try await rawRequest("/api/v1/sessions/\(sessionID)/shell", method: "DELETE")
+    }
+
+    // MARK: - Settings sync (docs/settings-sync.md)
+
+    /// `GET /account/settings` on the local daemon: `{updated_at, data}` (raw JSON).
+    func accountSettingsData() async throws -> Data {
+        try await rawRequest("/api/v1/account/settings")
+    }
+
+    /// `PUT /account/settings`; returns the settings now in effect (raw JSON).
+    func putAccountSettingsData(_ body: Data) async throws -> Data {
+        try await rawRequest("/api/v1/account/settings", method: "PUT", body: body)
+    }
 }
 
 /// Decodes (and ignores) any JSON object body.
@@ -821,5 +872,29 @@ public struct SyncClient: Sendable {
 
     public func devices() async throws -> [RemoteHost] {
         try await request("/api/v1/devices")
+    }
+
+    /// The account's settings object (`{updated_at, data}`, raw JSON).
+    func settingsData() async throws -> Data {
+        try await rawSettings(method: "GET", body: nil)
+    }
+
+    /// Stores settings (newest `updated_at` wins); returns what the server keeps.
+    func putSettingsData(_ body: Data) async throws -> Data {
+        try await rawSettings(method: "PUT", body: body)
+    }
+
+    private func rawSettings(method: String, body: Data?) async throws -> Data {
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/v1/settings"))
+        req.httpMethod = method
+        req.timeoutInterval = 10
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        try ClanmanAPI.checkStatus(data, resp)
+        return data
     }
 }

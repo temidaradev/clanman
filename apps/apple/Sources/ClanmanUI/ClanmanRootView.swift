@@ -4,6 +4,9 @@ public struct ClanmanRootView: View {
     @StateObject private var vm = ClanmanViewModel.shared
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
+    @ObservedObject private var updater = AppUpdater.shared
+    #else
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
 
     public init() {}
@@ -22,6 +25,17 @@ public struct ClanmanRootView: View {
             .preferredColorScheme(.dark)
             .focusedSceneObject(vm)
             .task { vm.startPolling() }
+            #if os(macOS)
+            .task { updater.checkOnLaunch() }
+            .sheet(isPresented: $updater.showSheet) {
+                UpdateSheet(updater: updater)
+                    .environment(\.clanTheme, vm.theme)
+            }
+            #else
+            .onChange(of: horizontalSizeClass, initial: true) { _, size in
+                vm.isCompactLayout = size != .regular
+            }
+            #endif
             .onChange(of: vm.settingsRequest) { _, _ in
                 #if os(macOS)
                 openSettings()
@@ -46,18 +60,27 @@ public struct ClanmanRootView: View {
                 SettingsView(vm: vm)
                     .environment(\.clanTheme, vm.theme)
             }
-            .background {
-                // iOS hardware-keyboard shortcuts (macOS uses the menu bar commands).
-                Button("") { vm.showCommandPalette.toggle() }
-                    .keyboardShortcut("k", modifiers: .command)
-                    .hidden()
-            }
+            .background { HardwareKeyboardShortcuts(vm: vm) }
             #endif
     }
 
     @ViewBuilder
     private var layout: some View {
         #if os(macOS)
+        desktopLayout
+            .ignoresSafeArea(.container, edges: .top)
+        #else
+        if horizontalSizeClass == .regular {
+            // iPad full screen / large split: the same three columns as the Mac.
+            desktopLayout
+        } else {
+            phoneLayout
+        }
+        #endif
+    }
+
+    /// Sidebar | session | inspector (macOS, and iPad at regular width).
+    private var desktopLayout: some View {
         ZStack {
             HStack(spacing: 0) {
                 SidebarView(vm: vm)
@@ -83,10 +106,14 @@ public struct ClanmanRootView: View {
                     .transition(.scale(scale: 0.97).combined(with: .opacity))
             }
         }
-        .ignoresSafeArea(.container, edges: .top)
+        .background(t.canvas.ignoresSafeArea())
         .animation(.snappy(duration: 0.22), value: vm.showNewSessionSheet)
         .animation(.snappy(duration: 0.22), value: vm.showInspector)
-        #else
+    }
+
+    #if !os(macOS)
+    /// iPhone (and narrow iPad splits): stacked navigation with a sheet inspector.
+    private var phoneLayout: some View {
         NavigationSplitView {
             SidebarView(vm: vm)
                 .toolbar(.hidden, for: .navigationBar)
@@ -103,8 +130,8 @@ public struct ClanmanRootView: View {
             NewSessionSheet(vm: vm)
                 .environment(\.clanTheme, vm.theme)
         }
-        #endif
     }
+    #endif
 
     @ViewBuilder
     private var toast: some View {
@@ -231,6 +258,41 @@ struct PageScaffold<Content: View>: View {
     }
 }
 
+#if !os(macOS)
+/// iPad hardware-keyboard shortcuts (macOS uses the menu bar commands), as hidden buttons.
+struct HardwareKeyboardShortcuts: View {
+    @ObservedObject var vm: ClanmanViewModel
+
+    var body: some View {
+        ZStack {
+            shortcut("k", .command) { vm.showCommandPalette.toggle() }
+            shortcut("`", .control) { vm.toggleShell() }
+            shortcut("t", [.command, .shift]) { vm.toggleDisplayMode() }
+            shortcut("m", [.command, .shift]) { vm.openModelPicker() }
+            shortcut("d", [.command, .shift]) { vm.openChanges() }
+            shortcut("i", [.command, .option]) { withAnimation(.snappy) { vm.showInspector.toggle() } }
+            shortcut("j", .command) { vm.selectNextAttentionSession() }
+            shortcut("f", .command) {
+                vm.selectedTab = .sessions
+                vm.sidebarSearchRequest += 1
+            }
+            shortcut("r", .command) { Task { await vm.refreshNow() } }
+            shortcut(",", .command) { vm.openSettings() }
+            ForEach(0..<9, id: \.self) { i in
+                shortcut(KeyEquivalent(Character("\(i + 1)")), .command) { vm.selectSession(atSidebarIndex: i) }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func shortcut(_ key: KeyEquivalent, _ modifiers: EventModifiers, action: @escaping () -> Void) -> some View {
+        Button("", action: action)
+            .keyboardShortcut(key, modifiers: modifiers)
+            .hidden()
+    }
+}
+#endif
+
 #if os(macOS)
 /// App menu commands and keyboard shortcuts. Acts on the focused window's view model.
 public struct ClanmanCommands: Commands {
@@ -239,6 +301,11 @@ public struct ClanmanCommands: Commands {
     public init() {}
 
     public var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") { AppUpdater.shared.check(userInitiated: true) }
+                .disabled(!AppUpdater.supportsUpdates)
+        }
+
         CommandGroup(replacing: .newItem) {
             Button("New Session") { vm?.openNewSession() }
                 .keyboardShortcut("n", modifiers: .command)
@@ -259,6 +326,9 @@ public struct ClanmanCommands: Commands {
             Divider()
             Button("Toggle Chat / Terminal") { vm?.toggleDisplayMode() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(vm?.selectedSession == nil)
+            Button(vm?.showShellPanel == true ? "Hide Shell" : "Show Shell") { vm?.toggleShell() }
+                .keyboardShortcut("`", modifiers: .control)
                 .disabled(vm?.selectedSession == nil)
             Button("Change Model…") { vm?.openModelPicker() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
