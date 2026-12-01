@@ -91,6 +91,7 @@ terminal streams its tmux session over WebSocket.
    ```bash
    curl -L https://github.com/temidaradev/clanman/releases/latest/download/clanman-0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
    # or …-aarch64-unknown-linux-gnu.tar.gz for ARM boards (Raspberry Pi etc.)
+   # or …-riscv64gc-unknown-linux-gnu.tar.gz for RISC-V boards (VisionFive 2, etc.)
    ```
 
    or build it on the server. clanman-sync needs no GUI libraries:

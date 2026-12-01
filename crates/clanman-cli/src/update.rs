@@ -14,6 +14,7 @@ fn target_triple() -> Option<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
         ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
+        ("riscv64", "linux") => Some("riscv64gc-unknown-linux-gnu"),
         ("x86_64", "macos") => Some("x86_64-apple-darwin"),
         ("aarch64", "macos") => Some("aarch64-apple-darwin"),
         _ => None,

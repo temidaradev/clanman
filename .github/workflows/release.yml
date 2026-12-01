@@ -28,6 +28,8 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # No RISC-V runners: cross-compiled, then smoke-tested under qemu-user.
+          - { os: ubuntu-24.04, target: riscv64gc-unknown-linux-gnu, cross: true }
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-latest, target: x86_64-apple-darwin }
     steps:
@@ -35,9 +37,10 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
+      # For cross targets this also exports the linker / pkg-config / qemu env.
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
-        run: ./scripts/install-linux-deps.sh
+        run: ./scripts/install-linux-deps.sh ${{ matrix.cross && matrix.target || '' }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -50,6 +53,12 @@ jobs:
         run: >
           cargo build --release --locked --target ${{ matrix.target }}
           -p clanmand -p clanman-cli -p clanman-sync -p clanman-desktop
+
+      - name: Smoke test (qemu)
+        if: matrix.cross
+        run: |
+          RUNNER_VAR="CARGO_TARGET_$(echo '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+          ${!RUNNER_VAR} target/${{ matrix.target }}/release/clanman --help
 
       - name: Package
         shell: bash
@@ -175,9 +184,12 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Notes are nice-to-have: if git-cliff can't be fetched (flaky download),
+      # publish anyway with GitHub's generated notes instead of failing the release.
       - name: Generate release notes
         uses: orhun/git-cliff-action@v4
         id: notes
+        continue-on-error: true
         with:
           config: cliff.toml
           args: --latest --strip header
@@ -189,7 +201,8 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: Clanman ${{ env.TAG }}
-          body_path: RELEASE_NOTES.md
+          body_path: ${{ steps.notes.outcome == 'success' && 'RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outcome != 'success' }}
           prerelease: ${{ contains(env.TAG, '-') }}
           files: dist/*
           fail_on_unmatched_files: true
