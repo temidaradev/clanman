@@ -78,6 +78,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/remote/status", get(remote_status))
         .route("/api/v1/remote/hosts", get(remote_hosts))
+        .route(
+            "/api/v1/account/settings",
+            get(get_account_settings).put(put_account_settings),
+        )
         .route("/api/v1/remote/pair", post(create_pairing))
         .route("/api/v1/remote/oauth/start", post(remote_oauth_start))
         .route("/api/v1/remote/oauth/poll", post(remote_oauth_poll))
@@ -736,6 +740,68 @@ async fn remote_hosts(
             .into_response();
     }
     Json(st.remote.hosts().await).into_response()
+}
+
+const SETTINGS_KV: &str = "synced_settings";
+
+fn local_settings(st: &DaemonState) -> clanman_protocol::SyncedSettings {
+    st.store
+        .get_kv(SETTINGS_KV)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| clanman_protocol::SyncedSettings {
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            data: serde_json::json!({}),
+        })
+}
+
+fn save_local_settings(st: &DaemonState, s: &clanman_protocol::SyncedSettings) {
+    if let Ok(json) = serde_json::to_string(s) {
+        let _ = st.store.set_kv(SETTINGS_KV, &json);
+    }
+}
+
+/// Settings shared across the account's devices. Comes from the sync server when
+/// signed in (and is cached here); otherwise this machine's own copy, so local
+/// apps still agree with each other.
+async fn get_account_settings(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let local = local_settings(&st);
+    let merged = match st.remote.fetch_settings().await {
+        Some(remote) if remote.updated_at > local.updated_at => {
+            save_local_settings(&st, &remote);
+            remote
+        }
+        Some(remote) if local.updated_at > remote.updated_at => {
+            // Changed here while offline: publish it now.
+            st.remote.push_settings(&local).await.unwrap_or(local)
+        }
+        Some(remote) => remote,
+        None => local,
+    };
+    Json(merged)
+}
+
+/// Save settings here and, when signed in, on the sync server (newer wins).
+async fn put_account_settings(
+    State(st): State<Arc<DaemonState>>,
+    Json(incoming): Json<clanman_protocol::SyncedSettings>,
+) -> impl IntoResponse {
+    if !incoming.data.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "settings must be a JSON object" })),
+        );
+    }
+    let local = local_settings(&st);
+    let mut current = if incoming.updated_at >= local.updated_at {
+        incoming
+    } else {
+        local
+    };
+    if let Some(remote) = st.remote.push_settings(&current).await {
+        current = remote;
+    }
+    save_local_settings(&st, &current);
+    (StatusCode::OK, Json(serde_json::json!(current)))
 }
 
 async fn remote_oauth_start(

@@ -55,6 +55,9 @@ struct Persisted {
     tokens: HashMap<String, String>,
     /// account id → registered hosts
     devices: HashMap<String, Vec<SyncDevice>>,
+    /// account id → settings shared by all its devices
+    #[serde(default)]
+    settings: HashMap<String, clanman_protocol::SyncedSettings>,
 }
 
 struct SyncState {
@@ -156,6 +159,7 @@ async fn main() -> Result<()> {
         .route("/oauth/approve", post(oauth_approve))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices", get(list_devices))
+        .route("/api/v1/settings", get(get_settings).put(put_settings))
         .route("/api/v1/relay/connect", get(relay::host_connect))
         .route(
             "/relay/{host_id}/{*path}",
@@ -476,6 +480,57 @@ async fn list_devices(State(st): State<Arc<SyncState>>, headers: HeaderMap) -> i
         }
     }
     Json(devices).into_response()
+}
+
+fn empty_settings() -> clanman_protocol::SyncedSettings {
+    clanman_protocol::SyncedSettings {
+        updated_at: DateTime::<Utc>::UNIX_EPOCH,
+        data: serde_json::json!({}),
+    }
+}
+
+/// Settings shared across the account's devices (empty object until first saved).
+async fn get_settings(State(st): State<Arc<SyncState>>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(account) = bearer(&headers).and_then(|t| st.account_for_token(&t)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let settings = st
+        .data
+        .read()
+        .unwrap()
+        .settings
+        .get(&account.id)
+        .cloned()
+        .unwrap_or_else(empty_settings);
+    Json(settings).into_response()
+}
+
+/// Save settings unless the server already has newer ones (last write wins).
+/// Always returns the settings now in effect, so clients can adopt them.
+async fn put_settings(
+    State(st): State<Arc<SyncState>>,
+    headers: HeaderMap,
+    Json(incoming): Json<clanman_protocol::SyncedSettings>,
+) -> impl IntoResponse {
+    let Some(account) = bearer(&headers).and_then(|t| st.account_for_token(&t)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !incoming.data.is_object() {
+        return (StatusCode::BAD_REQUEST, "settings must be a JSON object").into_response();
+    }
+    let current = {
+        let mut data = st.data.write().unwrap();
+        let slot = data
+            .settings
+            .entry(account.id)
+            .or_insert_with(empty_settings);
+        if incoming.updated_at >= slot.updated_at {
+            *slot = incoming;
+        }
+        slot.clone()
+    };
+    st.save();
+    Json(current).into_response()
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {

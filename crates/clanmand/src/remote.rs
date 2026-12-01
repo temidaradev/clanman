@@ -418,6 +418,49 @@ impl RemoteManager {
         Ok(polled)
     }
 
+    /// Account settings from the sync server (`None` when signed out or unreachable).
+    pub async fn fetch_settings(&self) -> Option<clanman_protocol::SyncedSettings> {
+        let (url, token) = {
+            let s = self.sync.read().unwrap();
+            (s.server_url.clone(), s.access_token.clone()?)
+        };
+        let resp = self
+            .http
+            .get(format!("{url}/api/v1/settings"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    /// Push settings; returns what the server keeps (newer wins), `None` if
+    /// signed out or unreachable.
+    pub async fn push_settings(
+        &self,
+        settings: &clanman_protocol::SyncedSettings,
+    ) -> Option<clanman_protocol::SyncedSettings> {
+        let (url, token) = {
+            let s = self.sync.read().unwrap();
+            (s.server_url.clone(), s.access_token.clone()?)
+        };
+        let resp = self
+            .http
+            .put(format!("{url}/api/v1/settings"))
+            .bearer_auth(token)
+            .json(settings)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
     /// `(sync server url, account token, host id)` when signed in, for the relay tunnel.
     pub fn relay_target(&self) -> Option<(String, String, String)> {
         let s = self.sync.read().unwrap();

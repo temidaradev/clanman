@@ -109,3 +109,14 @@ pub struct RemoteHostsResponse {
     #[serde(default)]
     pub tailscale_login: Option<String>,
 }
+
+/// App settings shared by every device on an account (theme, working-indicator
+/// texts, chat and terminal preferences, New Session defaults…). The payload is
+/// a JSON object whose keys are documented in `docs/settings-sync.md`; clients
+/// keep unknown keys intact. Conflicts resolve by `updated_at` (last write wins).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedSettings {
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
