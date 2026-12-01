@@ -181,8 +181,41 @@ impl DaemonState {
         Ok(session)
     }
 
+    /// Hidden tmux session holding a session's integrated shell (not a Clanman
+    /// session itself, so it never shows up in session lists).
+    pub fn shell_tmux_name(id: Uuid) -> String {
+        format!("cm-sh-{}", &id.simple().to_string()[..8])
+    }
+
+    /// Make sure the session's integrated shell exists (a login shell in the
+    /// session's folder) and return its tmux name. A shell that was exited is
+    /// replaced with a fresh one.
+    pub async fn ensure_session_shell(&self, session: &Session) -> Result<String> {
+        let name = Self::shell_tmux_name(session.id);
+        if self.tmux.pane_alive(&name).await {
+            return Ok(name);
+        }
+        let _ = self.tmux.kill_session(&name).await;
+        let cwd = session
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| session.workspace_path.clone());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        env.insert("CLANMAN_SESSION_ID".to_string(), session.id.to_string());
+        self.tmux
+            .create_session(&name, &cwd, &env, &format!("exec {shell} -l"))
+            .await?;
+        Ok(name)
+    }
+
     pub async fn kill_session(&self, id: Uuid, remove_worktree: bool) -> Result<()> {
         if let Some(session) = self.store.get_session(id)? {
+            let _ = self.tmux.kill_session(&Self::shell_tmux_name(id)).await;
             self.tmux.kill_session(&session.tmux_session).await?;
             if remove_worktree && let Some(wt) = &session.worktree_path {
                 let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;

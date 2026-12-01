@@ -87,7 +87,7 @@
       devShells = forAllSystems (pkgs:
         let
           rustTools = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config openssl ];
-          common = with pkgs; [ tmux git gh just python3 sqlite ];
+          common = with pkgs; [ tmux git gh just python3 uv sqlite ];
         in
         {
           # `nix develop`: everything for the Rust workspace (daemon, CLI, sync, GPUI app).
@@ -100,7 +100,7 @@
           # `nix develop .#android`: JDK 17 + Android SDK for apps/android.
           android =
             let
-              buildTools = "37.0.0";
+              buildTools = "36.0.0";
               sdk = (pkgs.androidenv.composeAndroidPackages {
                 platformVersions = [ "37" ];
                 buildToolsVersions = [ buildTools ];

@@ -64,6 +64,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/diff", get(session_diff))
         .route("/api/v1/sessions/{id}/diff/file", get(session_file_patch))
         .route("/api/v1/sessions/{id}/pty", get(session_pty_ws))
+        // Integrated shell (like VS Code's terminal panel) in the session's folder.
+        .route(
+            "/api/v1/sessions/{id}/shell",
+            get(session_shell_ws).delete(close_session_shell),
+        )
         .route("/api/v1/profiles", get(list_profiles).post(upsert_profile))
         .route("/api/v1/profiles/{id}", delete(delete_profile))
         .route("/api/v1/cliproxy/status", get(cliproxy_status))
@@ -950,6 +955,48 @@ async fn handle_events_ws(st: Arc<DaemonState>, mut socket: WebSocket) {
             break;
         }
     }
+}
+
+/// WebSocket to the session's integrated shell; same framing as `/pty`.
+/// Reopening reattaches to the same shell (history and running commands kept).
+async fn session_shell_ws(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response();
+    };
+    let name = match st.ensure_session_shell(&session).await {
+        Ok(n) => n,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("couldn't start a shell: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let socket_name = st.tmux.socket_name().to_string();
+    ws.on_upgrade(move |socket| async move {
+        handle_pty_ws(socket, socket_name, name).await;
+    })
+}
+
+/// Close the session's integrated shell.
+async fn close_session_shell(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let _ = st
+        .tmux
+        .kill_session(&DaemonState::shell_tmux_name(id))
+        .await;
+    Json(serde_json::json!({ "closed": true }))
 }
 
 async fn session_pty_ws(

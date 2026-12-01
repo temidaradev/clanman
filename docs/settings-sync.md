@@ -48,7 +48,8 @@ Every key is optional. Clients must **preserve keys they don't know about**
     "font_size": 14
   },
   "terminal": {
-    "font_size": 13
+    "font_size": 13,
+    "shell_panel": "bottom"   // bottom | right: where the integrated shell panel docks
   },
   "new_session": {
     "harness": "claude",
