@@ -10,6 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+flate2 = "1"
+reqwest.workspace = true
+sha2 = "0.10"
+tar = "0.4"
 clanman-client-core = { path = "../clanman-client-core" }
 clanman-protocol.workspace = true
 clap.workspace = true

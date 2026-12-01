@@ -68,6 +68,45 @@ impl ClanmanClient {
         }
     }
 
+    /// `ws://…/api/v1/sessions/{id}/shell?token=…`: the session's integrated shell.
+    pub fn shell_ws_url(&self, session_id: Uuid) -> String {
+        self.pty_ws_url(session_id).replacen("/pty", "/shell", 1)
+    }
+
+    /// Settings shared across the account's devices (see docs/settings-sync.md).
+    pub async fn account_settings(&self) -> Result<clanman_protocol::SyncedSettings> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/account/settings", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Save shared settings; returns the copy now in effect (newest wins).
+    pub async fn put_account_settings(
+        &self,
+        settings: &clanman_protocol::SyncedSettings,
+    ) -> Result<clanman_protocol::SyncedSettings> {
+        let resp = self
+            .http
+            .put(format!("{}/api/v1/account/settings", self.base_url))
+            .json(settings)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Close the session's integrated shell.
+    pub async fn close_shell(&self, id: Uuid) -> Result<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/api/v1/sessions/{id}/shell", self.base_url))
+            .send()
+            .await?;
+        Self::check_ok(resp).await
+    }
+
     /// First endpoint whose daemon answers `/api/v1/health` quickly, in order.
     pub async fn pick_reachable_endpoint(endpoints: &[String]) -> Option<String> {
         let probe = Client::builder()

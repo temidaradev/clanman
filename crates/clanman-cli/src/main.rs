@@ -1,3 +1,5 @@
+mod update;
+
 use anyhow::{Result, anyhow};
 use clanman_client_core::ClanmanClient;
 use clanman_protocol::{
@@ -70,6 +72,12 @@ enum Commands {
     },
     /// Show remote connectivity status and generate a mobile pairing QR code
     Pair,
+    /// Install the latest release of the Clanman binaries in place
+    Update {
+        /// Only report whether an update is available
+        #[arg(long)]
+        check: bool,
+    },
     /// Orchestration Mode: God agent -> Worker agents -> Subagents
     Orch {
         #[command(subcommand)]
@@ -170,6 +178,7 @@ async fn main() -> Result<()> {
     let client = ClanmanClient::new(base);
 
     match cli.command {
+        Commands::Update { check } => update::run(check).await?,
         Commands::Ls => {
             let sessions = client.list_sessions().await?;
             if sessions.is_empty() {
