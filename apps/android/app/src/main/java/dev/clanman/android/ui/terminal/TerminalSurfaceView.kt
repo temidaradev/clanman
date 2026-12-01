@@ -124,7 +124,8 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     /** Text being composed by the IME (shown at the cursor until it's committed). */
     private var composing = ""
-    private val composePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private val backgroundPaint = Paint()
+    private val composePaint =Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
@@ -449,7 +450,17 @@ class TerminalSurfaceView(context: Context) : View(context) {
     fun currentSize(): Pair<Int, Int> = emulator.mColumns to emulator.mRows
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(backgroundColor)
+        // Inside Compose the canvas isn't clipped to this view: drawColor() would paint over
+        // the whole window (sidebar, toolbar…), so fill and draw within our own bounds only.
+        canvas.save()
+        canvas.clipRect(0, 0, width, height)
+        backgroundPaint.color = backgroundColor
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backgroundPaint)
+        drawContent(canvas)
+        canvas.restore()
+    }
+
+    private fun drawContent(canvas: Canvas) {
         val sel = orderedSelection()
         if (sel == null) {
             renderer.render(emulator, canvas, 0, -1, -1, -1, -1)

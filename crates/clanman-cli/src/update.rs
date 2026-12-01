@@ -76,6 +76,16 @@ pub async fn run(check_only: bool) -> Result<()> {
             "This Clanman was installed with Nix; update it through Nix (e.g. `nix profile upgrade`)."
         );
     }
+    // Release binaries are linked for a standard FHS loader, which NixOS doesn't have
+    // (without nix-ld): installing them would replace working binaries with ones that
+    // can't start.
+    if Path::new("/etc/NIXOS").exists() {
+        bail!(
+            "Release binaries don't run on NixOS. Update by building {latest} instead:\n  \
+             nix profile install github:{REPO}/v{latest}\n\
+             or, in a checkout: git pull && nix develop -c cargo build --release"
+        );
+    }
     let target = target_triple().ok_or_else(|| anyhow!("no release build for this platform"))?;
     let name = format!("clanman-{latest}-{target}.tar.gz");
     let asset_url = |n: &str| {

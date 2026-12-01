@@ -58,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -227,7 +228,7 @@ fun TerminalPane(
 
     Column(modifier.fillMaxSize().background(c.canvas)) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
-            AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+            AndroidView(factory = { view }, modifier = Modifier.fillMaxSize().clipToBounds())
             ConnectionChip(
                 state = state,
                 route = remember(routes, host) { repo.routeLabel(host) },
@@ -235,8 +236,17 @@ fun TerminalPane(
                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
             )
             val s = state
-            if (s is PtyConnection.State.Reconnecting && s.attempt > 1) {
-                ReconnectOverlay(s, onRetry = connection::reconnectNow, modifier = Modifier.align(Alignment.Center))
+            if (s is PtyConnection.State.Reconnecting) {
+                // A 404 on the shell means that computer's daemon predates the integrated shell.
+                val tooOld = kind == TerminalKind.Shell && s.error == "HTTP 404"
+                if (tooOld || s.attempt > 1) {
+                    val shown = if (tooOld) {
+                        s.copy(error = "This computer's Clanman is too old for the shell. Update it to 0.1.3 or newer (clanman update) and restart the daemon.")
+                    } else {
+                        s
+                    }
+                    ReconnectOverlay(shown, onRetry = connection::reconnectNow, modifier = Modifier.align(Alignment.Center))
+                }
             }
             if (hasSelection) {
                 SelectionBar(
