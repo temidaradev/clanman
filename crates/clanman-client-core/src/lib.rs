@@ -613,3 +613,42 @@ pub fn load_local_auth_token() -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
+
+/// Latest published Clanman release on GitHub: `(version, release page URL)`.
+pub async fn latest_release() -> Result<Option<(String, String)>> {
+    let http = reqwest::Client::builder()
+        .user_agent("clanman-desktop")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let resp = http
+        .get("https://api.github.com/repos/temidaradev/clanman/releases/latest")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = resp.json().await?;
+    let Some(tag) = v["tag_name"].as_str() else {
+        return Ok(None);
+    };
+    let url = v["html_url"].as_str().unwrap_or_default().to_string();
+    Ok(Some((tag.trim_start_matches('v').to_string(), url)))
+}
+
+/// `latest` > `current` comparing `major.minor.patch` (pre-release suffixes ignored).
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse(v: &str) -> (u64, u64, u64) {
+        let core = v
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut p = core.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
+        (
+            p.next().unwrap_or(0),
+            p.next().unwrap_or(0),
+            p.next().unwrap_or(0),
+        )
+    }
+    parse(latest) > parse(current)
+}

@@ -1160,6 +1160,7 @@ impl ClanmanApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.indicator.style = style;
                     crate::indicator::save_settings(&this.indicator);
+                    this.push_settings(cx);
                     cx.notify();
                 }))
             }),
@@ -1182,6 +1183,7 @@ impl ClanmanApp {
                             cx.listener(|this, _, _, cx| {
                                 this.indicator.show_elapsed = !this.indicator.show_elapsed;
                                 crate::indicator::save_settings(&this.indicator);
+                    this.push_settings(cx);
                                 cx.notify();
                             }),
                         ),
@@ -1191,6 +1193,7 @@ impl ClanmanApp {
                             |this, _, _, cx| {
                                 this.indicator.show_tips = !this.indicator.show_tips;
                                 crate::indicator::save_settings(&this.indicator);
+                    this.push_settings(cx);
                                 cx.notify();
                             },
                         )),
@@ -1233,6 +1236,7 @@ impl ClanmanApp {
                             cx.listener(|this, _, _, cx| {
                                 this.indicator = Default::default();
                                 crate::indicator::save_settings(&this.indicator);
+                    this.push_settings(cx);
                                 cx.notify();
                             }),
                         ),

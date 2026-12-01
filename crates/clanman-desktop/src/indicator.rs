@@ -70,6 +70,9 @@ pub struct IndicatorSettings {
     pub tips: Vec<String>,
     /// Seconds between tip changes.
     pub tip_interval_secs: u64,
+    /// Show the agent's own status line ("Synthesizing… (3m · ↓ 9k tokens)") when
+    /// the daemon reports one, instead of our verbs.
+    pub mirror_status: bool,
 }
 
 impl Default for IndicatorSettings {
@@ -122,6 +125,7 @@ impl Default for IndicatorSettings {
             show_tips: true,
             tips: tips.iter().map(|s| s.to_string()).collect(),
             tip_interval_secs: 8,
+            mirror_status: true,
         }
     }
 }

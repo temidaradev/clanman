@@ -91,6 +91,27 @@ pub struct TargetSetup {
     pub workspaces: Vec<String>,
 }
 
+/// Where the integrated shell panel docks (synced as `terminal.shell_panel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellDock {
+    Bottom,
+    Right,
+}
+
+impl ShellDock {
+    pub fn id(self) -> &'static str {
+        match self {
+            ShellDock::Bottom => "bottom",
+            ShellDock::Right => "right",
+        }
+    }
+}
+
+pub const SHELL_PANEL_H: f32 = 260.0;
+pub const SHELL_PANEL_W: f32 = 460.0;
+const SETTINGS_PULL_EVERY: Duration = Duration::from_secs(60);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -162,6 +183,18 @@ pub struct ClanmanApp {
     /// Subagents of the selected session, and the one opened in the main column.
     pub subagents: Vec<clanman_protocol::SubagentInfo>,
     pub pending_attachments: Vec<PendingAttachment>,
+    /// Settings shared across devices: last `data` object seen and its timestamp.
+    pub synced_data: serde_json::Value,
+    pub synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub settings_pulled_at: Option<std::time::Instant>,
+    /// Integrated shell (like VS Code's terminal panel) for the selected session.
+    pub shell_open: bool,
+    pub shell_dock: ShellDock,
+    pub shell_terminal: Option<Entity<TmuxTerminal>>,
+    pub shell_for: Option<Uuid>,
+    /// Newer release on GitHub: (version, release page).
+    pub update_available: Option<(String, String)>,
+    pub update_checked_at: Option<std::time::Instant>,
     /// Chat transcript: scroll position, expanded tool/thinking rows, and the
     /// turn count seen last render (to auto-follow new turns at the bottom).
     pub chat_scroll: ScrollHandle,
@@ -340,6 +373,15 @@ impl ClanmanApp {
             pending_select: None,
             subagents: Vec::new(),
             pending_attachments: Vec::new(),
+            synced_data: serde_json::json!({}),
+            synced_at: None,
+            settings_pulled_at: None,
+            shell_open: false,
+            shell_dock: ShellDock::Bottom,
+            shell_terminal: None,
+            shell_for: None,
+            update_available: None,
+            update_checked_at: None,
             chat_scroll: ScrollHandle::new(),
             chat_expanded: Default::default(),
             chat_seen_turns: std::cell::Cell::new(0),
@@ -379,6 +421,8 @@ impl ClanmanApp {
                 if this
                     .update(cx, |app, cx| {
                         app.expire_banner();
+                        app.maybe_pull_settings(cx);
+                        app.maybe_check_update(cx);
                         app.refresh_all(cx)
                     })
                     .is_err()
@@ -444,7 +488,242 @@ impl ClanmanApp {
         if let Some(term) = &self.active_terminal {
             term.update(cx, |t, cx| t.set_palette(palette, cx));
         }
+        if let Some(term) = &self.shell_terminal {
+            term.update(cx, |t, cx| t.set_palette(palette, cx));
+        }
+        self.push_settings(cx);
         cx.notify();
+    }
+
+    // ---- Settings sync (docs/settings-sync.md) -------------------------------------------
+
+    pub fn maybe_pull_settings(&mut self, cx: &mut Context<Self>) {
+        if self
+            .settings_pulled_at
+            .is_some_and(|t| t.elapsed() < SETTINGS_PULL_EVERY)
+        {
+            return;
+        }
+        self.settings_pulled_at = Some(std::time::Instant::now());
+        // Always the *local* daemon: it proxies to the sync server when signed in.
+        let local = ClanmanClient::new(self.base_url.clone());
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { local.account_settings().await })
+                .await;
+            if let Ok(Ok(remote)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    // Nothing shared yet: seed it with this machine's settings.
+                    if remote.data.as_object().is_none_or(|m| m.is_empty()) {
+                        app.push_settings(cx);
+                    } else {
+                        app.adopt_settings(remote, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Apply shared settings if they're newer than what this window last applied.
+    fn adopt_settings(&mut self, s: clanman_protocol::SyncedSettings, cx: &mut Context<Self>) {
+        if self.synced_at.is_some_and(|at| at >= s.updated_at) {
+            return;
+        }
+        self.synced_at = Some(s.updated_at);
+        self.synced_data = s.data.clone();
+        let d = &s.data;
+        if let Some(theme) = d.get("theme").and_then(|v| v.as_str()) {
+            let kind = ThemeKind::from_id(theme);
+            if kind != self.theme {
+                self.theme = kind;
+                save_theme(kind);
+                let palette = kind.palette();
+                cx.set_global(ActivePalette(palette));
+                crate::theme::apply_component_theme(&palette, cx);
+                for term in [&self.active_terminal, &self.shell_terminal]
+                    .into_iter()
+                    .flatten()
+                {
+                    term.update(cx, |t, cx| t.set_palette(palette, cx));
+                }
+            }
+        }
+        if let Some(ind) = d.get("indicator").filter(|v| v.is_object())
+            && let Ok(parsed) =
+                serde_json::from_value::<crate::indicator::IndicatorSettings>(ind.clone())
+        {
+            self.indicator = parsed;
+            crate::indicator::save_settings(&self.indicator);
+        }
+        if let Some(v) = d.pointer("/chat/show_thinking").and_then(|v| v.as_bool()) {
+            self.show_thinking = v;
+        }
+        if let Some(v) = d.pointer("/terminal/shell_panel").and_then(|v| v.as_str()) {
+            self.shell_dock = if v == "right" {
+                ShellDock::Right
+            } else {
+                ShellDock::Bottom
+            };
+        }
+        cx.notify();
+    }
+
+    /// Publish this window's settings (merged into the last shared object so keys
+    /// other apps own are preserved).
+    pub fn push_settings(&mut self, cx: &mut Context<Self>) {
+        let mut data = if self.synced_data.is_object() {
+            self.synced_data.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let obj = data.as_object_mut().expect("object");
+        obj.insert("theme".into(), self.theme.id().into());
+        let mut indicator = obj
+            .get("indicator")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let (Some(dst), Ok(serde_json::Value::Object(src))) = (
+            indicator.as_object_mut(),
+            serde_json::to_value(&self.indicator),
+        ) {
+            dst.extend(src);
+        }
+        obj.insert("indicator".into(), indicator);
+        for (section, key, value) in [
+            (
+                "chat",
+                "show_thinking",
+                serde_json::Value::from(self.show_thinking),
+            ),
+            (
+                "terminal",
+                "shell_panel",
+                serde_json::Value::from(self.shell_dock.id()),
+            ),
+        ] {
+            let entry = obj
+                .entry(section.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                *entry = serde_json::json!({});
+            }
+            if let Some(m) = entry.as_object_mut() {
+                m.insert(key.into(), value);
+            }
+        }
+        let settings = clanman_protocol::SyncedSettings {
+            updated_at: chrono::Utc::now(),
+            data,
+        };
+        self.synced_at = Some(settings.updated_at);
+        self.synced_data = settings.data.clone();
+        let local = ClanmanClient::new(self.base_url.clone());
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { local.put_account_settings(&settings).await })
+                .await;
+            if let Ok(Ok(now)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    // Adopt a newer copy from another device, if the server had one.
+                    if app.synced_at.is_some_and(|at| now.updated_at > at) {
+                        app.synced_at = None;
+                        app.adopt_settings(now, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- Updates ----------------------------------------------------------------------------
+
+    pub fn maybe_check_update(&mut self, cx: &mut Context<Self>) {
+        if self
+            .update_checked_at
+            .is_some_and(|t| t.elapsed() < UPDATE_CHECK_EVERY)
+        {
+            return;
+        }
+        self.update_checked_at = Some(std::time::Instant::now());
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { clanman_client_core::latest_release().await })
+                .await;
+            if let Ok(Ok(Some((version, url)))) = res {
+                let current = env!("CARGO_PKG_VERSION");
+                if clanman_client_core::is_newer_version(&version, current) {
+                    let _ = this.update(cx, |app, cx| {
+                        app.update_available = Some((version, url));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---- Integrated shell -------------------------------------------------------------------
+
+    /// Show/hide the shell panel for the selected session (the shell keeps running
+    /// on the machine while hidden; reopening reattaches to it).
+    pub fn toggle_shell(&mut self, cx: &mut Context<Self>) {
+        if self.shell_open {
+            self.shell_open = false;
+            self.shell_terminal = None;
+            cx.notify();
+            return;
+        }
+        self.shell_open = true;
+        self.connect_shell(cx);
+    }
+
+    fn connect_shell(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        let palette = self.theme.palette();
+        let url = self.api_client().shell_ws_url(sid);
+        match TmuxTerminal::open_ws(&self.rt, url, "shell".into(), 100, 14) {
+            Ok(attached) => {
+                self.shell_terminal =
+                    Some(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)));
+                self.shell_for = Some(sid);
+            }
+            Err(e) => {
+                self.shell_open = false;
+                self.set_banner(format!("Couldn't open a shell: {e}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Kill the session's shell (a fresh one starts next time).
+    pub fn kill_shell(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.shell_for else {
+            return;
+        };
+        self.shell_open = false;
+        self.shell_terminal = None;
+        let client = self.api_client();
+        let rt = self.rt.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt.spawn(async move { client.close_shell(sid).await }).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn set_shell_dock(&mut self, dock: ShellDock, cx: &mut Context<Self>) {
+        if self.shell_dock != dock {
+            self.shell_dock = dock;
+            self.push_settings(cx);
+            cx.notify();
+        }
     }
 
     #[allow(dead_code)]
@@ -694,6 +973,10 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            self.shell_terminal = None;
+            if self.shell_open {
+                self.connect_shell(cx);
+            }
             self.pending_attachments.clear();
             self.chat_expanded.clear();
             self.chat_seen_turns.set(0);
@@ -2014,11 +2297,24 @@ impl Render for ClanmanApp {
         } else {
             0.0
         };
-        let pane_w = (f32::from(vp.width) - SIDEBAR_W - inspector_w).max(320.0);
-        let pane_h = (f32::from(vp.height) - TOOLBAR_H - confirm_h).max(220.0);
+        let full_w = (f32::from(vp.width) - SIDEBAR_W - inspector_w).max(320.0);
+        let full_h = (f32::from(vp.height) - TOOLBAR_H - confirm_h).max(220.0);
+        let shell_shown = self.shell_open && self.shell_terminal.is_some();
+        let (pane_w, pane_h) = match (shell_shown, self.shell_dock) {
+            (true, ShellDock::Bottom) => (full_w, (full_h - SHELL_PANEL_H).max(160.0)),
+            (true, ShellDock::Right) => ((full_w - SHELL_PANEL_W).max(260.0), full_h),
+            (false, _) => (full_w, full_h),
+        };
 
         if let Some(term) = &self.active_terminal {
             term.update(cx, |t, _| t.resize_for_pane(pane_w, pane_h));
+        }
+        if let Some(term) = &self.shell_terminal {
+            let (w, h) = match self.shell_dock {
+                ShellDock::Bottom => (full_w, SHELL_PANEL_H - 32.0),
+                ShellDock::Right => (SHELL_PANEL_W, full_h - 32.0),
+            };
+            term.update(cx, |t, _| t.resize_for_pane(w, h));
         }
 
         let t = self.theme.palette();
@@ -2047,6 +2343,10 @@ impl Render for ClanmanApp {
                         }
                         ("r", false, false) => {
                             this.refresh_all(cx);
+                            true
+                        }
+                        ("`", false, false) => {
+                            this.toggle_shell(cx);
                             true
                         }
                         ("t", true, false) => {

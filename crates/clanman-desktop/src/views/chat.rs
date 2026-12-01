@@ -491,8 +491,17 @@ impl ClanmanApp {
         };
         // Prefer the agent's own TUI status line ("Synthesizing… (3m · ↓ 9k tokens)")
         // and tip when the daemon reports them; fall back to our configured ones.
-        let tui_activity = self.active_chat.as_ref().and_then(|c| c.activity.clone());
-        let tui_tip = self.active_chat.as_ref().and_then(|c| c.tip.clone());
+        let mirror = cfg.mirror_status;
+        let tui_activity = self
+            .active_chat
+            .as_ref()
+            .and_then(|c| c.activity.clone())
+            .filter(|_| mirror);
+        let tui_tip = self
+            .active_chat
+            .as_ref()
+            .and_then(|c| c.tip.clone())
+            .filter(|_| mirror);
         let headline = tui_activity.clone().unwrap_or_else(|| format!("{verb}…"));
         let show_elapsed = cfg.show_elapsed && tui_activity.is_none();
         let tip = tui_tip.or_else(|| cfg.tip_at(elapsed, seed).map(str::to_string));

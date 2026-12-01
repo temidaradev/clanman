@@ -391,6 +391,32 @@ impl ClanmanApp {
                         cx,
                     )),
             )
+            .when_some(self.update_available.clone(), |el, (version, url)| {
+                el.child(
+                    div()
+                        .id("update-chip")
+                        .flex_none()
+                        .mx_2()
+                        .mb_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(t.accent_soft())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(t.text())
+                        .child(ui::icon(IconName::CircleArrowUp, 14.0, t.accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("Clanman {version} is out — run `clanman update`")),
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+            })
             // Session list header
             .child(
                 div()

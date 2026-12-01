@@ -4,7 +4,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{harness_icon, short_path, status_color, status_label};
-use crate::app::{ActiveTab, CONFIRM_BAR_H, ClanmanApp, SessionViewMode};
+use crate::app::{
+    ActiveTab, CONFIRM_BAR_H, ClanmanApp, SHELL_PANEL_H, SHELL_PANEL_W, SessionViewMode, ShellDock,
+};
 use crate::ui::{self, Btn};
 
 impl ClanmanApp {
@@ -276,6 +278,7 @@ impl ClanmanApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_thinking = !this.show_thinking;
+                                this.push_settings(cx);
                                 cx.notify();
                             })),
                         )
@@ -291,6 +294,21 @@ impl ClanmanApp {
                                 })),
                         )
                     })
+                    .child(
+                        ui::icon_button(
+                            "btn-toggle-shell",
+                            IconName::SquareTerminal,
+                            self.shell_open,
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_shell(cx);
+                            if let Some(term) = &this.shell_terminal {
+                                let fh = term.read(cx).focus_handle();
+                                window.focus(&fh, cx);
+                            }
+                        })),
+                    )
                     .child(
                         ui::icon_button(
                             "btn-continue-on",
@@ -501,6 +519,7 @@ impl ClanmanApp {
                 .into_any_element()
         };
 
+        let body = self.with_shell_panel(body, cx);
         let handoff_menu =
             (self.handoff_menu_for == Some(sid)).then(|| self.render_handoff_menu(sid, cx));
         let moving = self.handing_off.clone();
@@ -531,6 +550,89 @@ impl ClanmanApp {
             .child(body)
             .children(handoff_menu)
             .into_any_element()
+    }
+
+    /// Wrap the session body with the integrated shell panel, docked below or to
+    /// the right (like VS Code's terminal panel).
+    fn with_shell_panel(&self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some(term) = self.shell_terminal.clone().filter(|_| self.shell_open) else {
+            return body;
+        };
+        let t = self.theme.palette();
+        let dock = self.shell_dock;
+        let header = div()
+            .flex_none()
+            .h(px(32.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(t.border())
+            .child(ui::icon(IconName::SquareTerminal, 13.0, t.text_muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(t.text_muted())
+                    .child("Shell — runs in this session's folder"),
+            )
+            .child(
+                ui::icon_button(
+                    "shell-dock-bottom",
+                    IconName::PanelBottom,
+                    dock == ShellDock::Bottom,
+                    &t,
+                )
+                .size(px(22.0))
+                .on_click(cx.listener(|this, _, _, cx| this.set_shell_dock(ShellDock::Bottom, cx))),
+            )
+            .child(
+                ui::icon_button(
+                    "shell-dock-right",
+                    IconName::PanelRight,
+                    dock == ShellDock::Right,
+                    &t,
+                )
+                .size(px(22.0))
+                .on_click(cx.listener(|this, _, _, cx| this.set_shell_dock(ShellDock::Right, cx))),
+            )
+            .child(
+                ui::icon_button("shell-kill", IconName::Trash, false, &t)
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.kill_shell(cx))),
+            )
+            .child(
+                ui::icon_button("shell-hide", IconName::X, false, &t)
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shell(cx))),
+            );
+        let panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(t.canvas())
+            .border_color(t.border())
+            .child(header)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(term));
+        match dock {
+            ShellDock::Bottom => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+                .child(panel.h(px(SHELL_PANEL_H)).border_t_1())
+                .into_any_element(),
+            ShellDock::Right => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(div().flex_1().min_w_0().flex().flex_col().child(body))
+                .child(panel.w(px(SHELL_PANEL_W)).border_l_1())
+                .into_any_element(),
+        }
     }
 
     /// "Continue on…": pick another machine to move this session to.
