@@ -4,6 +4,10 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Release signing comes from the environment (CI secrets or a local keystore), so
+// every published APK has the same signature and installs over the previous one.
+val releaseKeystore = System.getenv("ANDROID_KEYSTORE_FILE")?.let(::file)?.takeIf { it.exists() }
+
 android {
     namespace = "dev.clanman.android"
     compileSdk = 37
@@ -12,15 +16,29 @@ android {
         applicationId = "dev.clanman.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        // Set by the release workflow from the git tag (v1.2.3 -> 1002003).
+        versionCode = (System.getenv("CLANMAN_VERSION_CODE") ?: "1").toInt()
+        versionName = System.getenv("CLANMAN_VERSION_NAME") ?: "0.0.0-dev"
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("clanman") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Shrinking is off until it's verified against kotlinx.serialization at runtime.
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("clanman") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -31,6 +49,8 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig.VERSION_NAME is what the in-app updater compares against.
+        buildConfig = true
     }
 
     lint {
