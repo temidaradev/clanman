@@ -44,7 +44,8 @@
                 filter = path: type:
                   let rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
                   in rel == "Cargo.toml" || rel == "Cargo.lock"
-                    || rel == "crates" || pkgs.lib.hasPrefix "crates/" rel;
+                    || rel == "crates" || pkgs.lib.hasPrefix "crates/" rel
+                    || rel == "vendor" || pkgs.lib.hasPrefix "vendor/" rel;
               };
               cargoLock.lockFile = ./Cargo.lock;
               cargoBuildFlags = [ "-p" cargoPackage ];

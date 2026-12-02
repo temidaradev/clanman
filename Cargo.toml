@@ -43,3 +43,8 @@ gpui-kit = "0.10"
 base64 = "0.22"
 rand = "0.9"
 qrcode = "0.14"
+
+[patch.crates-io]
+# gpui's renderer with a branchless hsla_to_rgba, so the quad shader compiles on
+# PowerVR GPUs (StarFive VisionFive 2, IMG DDK 1.19 GLES). See vendor/gpui-pre-wgpu.
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
