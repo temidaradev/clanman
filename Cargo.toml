@@ -40,7 +40,7 @@ tokio-tungstenite = "0.26"
 portable-pty = "0.9"
 alacritty_terminal = "0.26"
 gpui-kit = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.9"
 qrcode = "0.14"
 
