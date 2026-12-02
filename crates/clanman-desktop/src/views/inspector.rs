@@ -132,6 +132,23 @@ impl ClanmanApp {
                 ))
                 .into_any_element();
         };
+        // A plain folder has no branch or working tree: say so rather than "detached" + "clean".
+        if !diff.is_git_repo {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(ui::empty_state(
+                    IconName::FolderOpen,
+                    "Not a git repository",
+                    "This session's folder isn't tracked by git. Run `git init` in it to \
+                     review changes here.",
+                    &t,
+                ))
+                .into_any_element();
+        }
 
         let selected_file = self.selected_diff_file.clone();
         let total_add: u32 = diff.files.iter().map(|f| f.insertions).sum();
@@ -229,7 +246,7 @@ impl ClanmanApp {
                                     .w(px(16.0))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .font_family(ui::MONO)
+                                    .font_family(ui::mono())
                                     .text_color(color)
                                     .child(letter),
                             )
@@ -271,7 +288,7 @@ impl ClanmanApp {
                                     .flex_none()
                                     .flex()
                                     .gap_1()
-                                    .font_family(ui::MONO)
+                                    .font_family(ui::mono())
                                     .text_xs()
                                     .when(f.insertions > 0, |el| {
                                         el.child(
@@ -300,7 +317,7 @@ impl ClanmanApp {
                     .border_color(t.border())
                     .bg(t.canvas())
                     .overflow_y_scroll()
-                    .font_family(ui::MONO)
+                    .font_family(ui::mono())
                     .text_xs()
                     .flex()
                     .flex_col()
@@ -531,7 +548,7 @@ impl ClanmanApp {
                                 div()
                                     .flex()
                                     .gap_3()
-                                    .font_family(ui::MONO)
+                                    .font_family(ui::mono())
                                     .text_xs()
                                     .text_color(t.text_muted())
                                     .child(format!("↓ {}", compact_num(p.input_tokens)))
@@ -706,7 +723,7 @@ impl ClanmanApp {
                             )
                             .child(
                                 div()
-                                    .font_family(ui::MONO)
+                                    .font_family(ui::mono())
                                     .text_xs()
                                     .text_color(t.text_faint())
                                     .overflow_hidden()

@@ -161,6 +161,8 @@ pub struct ClanmanApp {
     pub remote: Option<RemoteStatus>,
     pub pairing: Option<PairingPayload>,
     pub pending_oauth: Option<OAuthStartResponse>,
+    /// Set when the new-session dialog opens; render moves focus into it once.
+    pub focus_new_session_input: bool,
     pub orchestrations: Vec<Orchestration>,
     pub selected_orch: Option<OrchestrationDetail>,
     pub status_banner: Option<(String, bool)>,
@@ -356,6 +358,7 @@ impl ClanmanApp {
             remote: None,
             pairing: None,
             pending_oauth: None,
+            focus_new_session_input: false,
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
@@ -440,23 +443,36 @@ impl ClanmanApp {
         let rt = self.rt.clone();
         let base_url = self.base_url.clone();
         cx.spawn(async move |this, cx| {
+            // None: it was already running. Some(Ok(answering)): we started it.
             let started = rt
                 .spawn(async move {
                     let probe = ClanmanClient::new(base_url);
                     if probe.health().await.unwrap_or(false) {
-                        return false;
+                        return None;
                     }
-                    try_spawn_local_daemon();
+                    if let Err(err) = try_spawn_local_daemon() {
+                        return Some(Err(err));
+                    }
                     tokio::time::sleep(Duration::from_millis(900)).await;
-                    true
+                    Some(Ok(probe.health().await.unwrap_or(false)))
                 })
                 .await
-                .unwrap_or(false);
+                .ok()
+                .flatten();
 
             let _ = this.update(cx, |app, cx| {
                 app.client = app.api_client();
-                if started {
-                    app.set_banner("Auto-started local clanmand daemon.", false);
+                match started {
+                    Some(Ok(true)) => app.set_banner("Auto-started local clanmand daemon.", false),
+                    Some(Ok(false)) => app.set_banner(
+                        "Started clanmand, but it isn't answering on :7420 yet. Check `journalctl --user -u clanmand` or run `clanmand` in a terminal to see why.",
+                        true,
+                    ),
+                    Some(Err(err)) => app.set_banner(
+                        format!("Couldn't start clanmand: {err}. Install it next to clanman-desktop or on your PATH."),
+                        true,
+                    ),
+                    None => {}
                 }
                 app.refresh_all(cx);
             });
@@ -739,16 +755,29 @@ impl ClanmanApp {
             prompt: Some("Select Workspace Folder".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(first) = paths.into_iter().next()
-            {
-                let path_str = first.display().to_string();
-                let _ = this.update(cx, |app, cx| {
-                    app.input_workspace
-                        .update(cx, |i, cx| i.set_value(path_str.clone(), cx));
-                    app.record_recent_project(&path_str);
-                    cx.notify();
-                });
+            match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(first) = paths.into_iter().next() {
+                        let path_str = first.display().to_string();
+                        let _ = this.update(cx, |app, cx| {
+                            app.input_workspace
+                                .update(cx, |i, cx| i.set_value(path_str.clone(), cx));
+                            app.record_recent_project(&path_str);
+                            cx.notify();
+                        });
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.set_banner(
+                            format!("Couldn't open a folder picker: {err}. Type the path instead."),
+                            true,
+                        );
+                        cx.notify();
+                    });
+                }
+                // Cancelled, or the picker went away.
+                Ok(Ok(None)) | Err(_) => {}
             }
         })
         .detach();
@@ -1452,10 +1481,20 @@ impl ClanmanApp {
             multiple: true,
             prompt: Some("Attach files".into()),
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
                 let _ = this.update(cx, |app, cx| app.add_attachment_paths(paths, cx));
             }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(
+                        format!("Couldn't open a file picker: {err}. Paste or drop files instead."),
+                        true,
+                    );
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
         })
         .detach();
     }
@@ -2110,9 +2149,20 @@ impl ClanmanApp {
                         app.refresh_all(cx);
                         cx.notify();
                     });
-                    break;
+                    return;
                 }
             }
+            // Never approved within the window (3 minutes): stop waiting and say so.
+            let _ = this.update(cx, |app, cx| {
+                if app.pending_oauth.is_some() {
+                    app.pending_oauth = None;
+                    app.set_banner(
+                        "Sign-in wasn't approved in time. Press Sign in to try again.",
+                        true,
+                    );
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2121,12 +2171,16 @@ impl ClanmanApp {
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let _ = rt
+            let res = rt
                 .spawn(async move { client.remote_sync_logout().await })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.pending_oauth = None;
-                app.set_banner("Signed out of Clanman Sync.", false);
+                match res {
+                    Ok(Ok(_)) => app.set_banner("Signed out of Clanman Sync.", false),
+                    Ok(Err(e)) => app.set_banner(format!("Sign-out failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
                 app.refresh_all(cx);
                 cx.notify();
             });
@@ -2269,12 +2323,16 @@ impl ClanmanApp {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn(async move { client.create_pairing().await }).await;
-            if let Ok(Ok(payload)) = res {
-                let _ = this.update(cx, |app, cx| {
-                    app.pairing = Some(payload);
-                    cx.notify();
-                });
-            }
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(payload)) => app.pairing = Some(payload),
+                    Ok(Err(e)) => {
+                        app.set_banner(format!("Couldn't create a pairing code: {e}"), true)
+                    }
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -2282,6 +2340,10 @@ impl ClanmanApp {
 
 impl Render for ClanmanApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_new_session_input) && self.show_new_session_panel {
+            let handle = self.input_workspace.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        }
         // Dynamically resize the active PTY to match the actual available terminal pane bounds!
         // Size the PTY to the terminal pane: window minus sidebar, inspector, toolbar
         // and (when visible) the end-session confirmation strip. The composer and
@@ -2331,7 +2393,14 @@ impl Render for ClanmanApp {
                 let m = ev.keystroke.modifiers;
                 if m.secondary(cx) {
                     let key = ev.keystroke.key.as_str();
-                    let handled = match (key, m.shift, m.alt) {
+                    // Off macOS, Ctrl+Shift also reaches the plain-Ctrl shortcuts: the
+                    // terminal keeps plain Ctrl+letter for the program it runs.
+                    let shift_alias = !cfg!(target_os = "macos")
+                        && m.shift
+                        && (matches!(key, "n" | "," | "r" | "`" | "j")
+                            || (key.len() == 1 && ("1"..="9").contains(&key)));
+                    let shift = m.shift && !shift_alias;
+                    let handled = match (key, shift, m.alt) {
                         ("n", false, false) => {
                             this.active_tab = ActiveTab::Sessions;
                             this.open_new_session(cx);
@@ -2403,12 +2472,25 @@ impl Render for ClanmanApp {
                         return;
                     }
                 }
+                // Enter in the focused new-session dialog launches it.
+                if ev.keystroke.key == "enter" && this.show_new_session_panel && !m.modified() {
+                    this.launch_session_from_form(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.key == "escape"
-                    && (this.show_new_session_panel || this.show_theme_menu || this.show_host_menu)
+                    && (this.show_new_session_panel
+                        || this.show_theme_menu
+                        || this.show_host_menu
+                        || this.handoff_menu_for.is_some()
+                        || this.confirming_end_session.is_some())
                 {
                     this.show_new_session_panel = false;
                     this.show_theme_menu = false;
                     this.show_host_menu = false;
+                    this.handoff_menu_for = None;
+                    this.confirming_end_session = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2597,7 +2679,7 @@ fn save_recent_projects(projects: &[String]) {
     }
 }
 
-fn try_spawn_local_daemon() {
+fn try_spawn_local_daemon() -> Result<(), String> {
     let candidate = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|dir| dir.join("clanmand")))
@@ -2608,8 +2690,9 @@ fn try_spawn_local_daemon() {
     } else {
         std::process::Command::new("clanmand")
     };
-    let _ = cmd
-        .stdout(std::process::Stdio::null())
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+        .map(drop)
+        .map_err(|err| err.to_string())
 }

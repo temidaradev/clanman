@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="256" height="256">
+  <!-- The sidebar brand glyph on the Midnight panel, as on Android. -->
+  <rect width="108" height="108" rx="24" fill="#0B0C0F"/>
+  <path d="M54 22 L86 54 L54 86 L22 54 Z" fill="#7C8CFF"/>
+  <path d="M54 41 L67 54 L54 67 L41 54 Z" fill="#0B0C0F"/>
+</svg>

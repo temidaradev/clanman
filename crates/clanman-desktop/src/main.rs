@@ -1,4 +1,5 @@
 mod app;
+mod desktop_entry;
 mod indicator;
 mod terminal;
 mod text_input;
@@ -26,6 +27,8 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            ui::init_mono(cx);
+            desktop_entry::register();
             let rt_clone = rt.clone();
             gpui_kit::open_window(
                 WindowOptions {
@@ -42,6 +45,8 @@ fn main() {
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: Some(point(px(14.0), px(15.0))),
                     }),
+                    // Wayland app id / X11 WM_CLASS: matches the .desktop entry above.
+                    app_id: Some(desktop_entry::APP_ID.into()),
                     ..WindowOptions::default()
                 },
                 cx,

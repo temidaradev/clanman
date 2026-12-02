@@ -434,22 +434,36 @@ impl TmuxTerminal {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        // Copy/paste chord: Cmd on macOS; Ctrl+Shift elsewhere, since plain Ctrl+C/V
+        // belong to the program running in the terminal.
+        let copy_paste_chord = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt
+        };
 
-        // Cmd+C copy
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("c") {
+        // Copy
+        if copy_paste_chord && ks.key.eq_ignore_ascii_case("c") {
             self.copy_selected_or_visible(cx);
             cx.stop_propagation();
             return;
         }
 
-        // Cmd+V paste
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
+        // Paste
+        if copy_paste_chord && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
                 self.write_bytes(text.as_bytes());
             }
             cx.stop_propagation();
+            return;
+        }
+
+        // Off macOS the app's shortcuts share the Ctrl key with the terminal, so
+        // Ctrl+Shift+letter is left to bubble up to them instead of becoming a
+        // control byte (as in other Linux terminals).
+        if !cfg!(target_os = "macos") && ks.modifiers.control && ks.modifiers.shift {
             return;
         }
 
@@ -604,7 +618,7 @@ impl Render for TmuxTerminal {
             .bg(self.palette.bg())
             .px_3()
             .py_2()
-            .font_family("Menlo")
+            .font_family(crate::ui::mono())
             .text_xs()
             .overflow_hidden()
             .when(display_offset > 0, |el| {

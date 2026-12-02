@@ -387,7 +387,7 @@ impl DaemonState {
             if resolve_binary("cliproxyapi").is_none() {
                 let url = self.cliproxy.current_config().base_url;
                 return Err(anyhow!(
-                    "cliproxyapi is not installed on this Mac. If you're using a remote CLIProxyAPI ({url}), click 'Open Web UI' to sign in via {url}/management.html, or click 'Install via Homebrew' to install locally."
+                    "cliproxyapi is not installed on this machine. If you're using a remote CLIProxyAPI ({url}), click 'Open Web UI' to sign in via {url}/management.html; otherwise install it locally first."
                 ));
             }
             let login_cmd = CliProxyManager::login_command(provider)?;

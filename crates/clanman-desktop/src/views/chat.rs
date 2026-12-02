@@ -238,7 +238,7 @@ impl ClanmanApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(ui::MONO)
+                                            .font_family(ui::mono())
                                             .text_xs()
                                             .text_color(t.text_faint())
                                             .child(model_label),
@@ -440,7 +440,7 @@ fn chat_turn(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .font_family(ui::MONO)
+                    .font_family(ui::mono())
                     .text_xs()
                     .text_color(t.text_muted())
                     .overflow_hidden()
@@ -522,7 +522,7 @@ impl ClanmanApp {
                     .child(
                         div()
                             .w(px(16.0))
-                            .font_family(ui::MONO)
+                            .font_family(ui::mono())
                             .text_sm()
                             .text_color(t.accent())
                             .child(cfg.style.frame(elapsed)),
@@ -552,7 +552,7 @@ impl ClanmanApp {
                         .gap_2()
                         .text_xs()
                         .text_color(t.text_faint())
-                        .child(div().font_family(ui::MONO).child("⎿"))
+                        .child(div().font_family(ui::mono()).child("⎿"))
                         .child(format!("Tip: {tip}")),
                 )
             })
@@ -846,7 +846,7 @@ impl ClanmanApp {
                                         el.child(
                                             div()
                                                 .pl(px(24.0))
-                                                .font_family(ui::MONO)
+                                                .font_family(ui::mono())
                                                 .text_xs()
                                                 .text_color(t.text_muted())
                                                 .child(turn.content),
@@ -933,7 +933,7 @@ fn tool_line(turn: ChatTurn, t: &ThemePalette) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(ui::MONO)
+                .font_family(ui::mono())
                 .text_color(t.text_faint())
                 .overflow_hidden()
                 .text_ellipsis()

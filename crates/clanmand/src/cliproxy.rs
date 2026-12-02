@@ -217,7 +217,9 @@ impl CliProxyManager {
 
     pub async fn start_managed(&self) -> Result<()> {
         let bin = resolve_binary("cliproxyapi").ok_or_else(|| {
-            anyhow!("cliproxyapi not found in PATH. Install via `brew install cliproxyapi`.")
+            anyhow!(
+                "cliproxyapi not found in PATH. Install it with `brew install cliproxyapi`, or from https://github.com/router-for-me/CLIProxyAPI/releases."
+            )
         })?;
         let cfg = self.current_config();
         let mut guard = self.child.lock().unwrap();

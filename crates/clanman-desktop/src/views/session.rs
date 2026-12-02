@@ -456,7 +456,7 @@ impl ClanmanApp {
                                         .bg(t.panel())
                                         .border_1()
                                         .border_color(t.border())
-                                        .font_family(ui::MONO)
+                                        .font_family(ui::mono())
                                         .text_xs()
                                         .text_color(t.text_muted())
                                         .child(format!("$ {copy_cmd}")),

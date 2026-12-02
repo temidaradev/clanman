@@ -92,7 +92,7 @@ impl ClanmanApp {
                             .bg(t.panel())
                             .border_1()
                             .border_color(t.border())
-                            .font_family(ui::MONO)
+                            .font_family(ui::mono())
                             .text_xs()
                             .text_color(if available {
                                 t.text_muted()
@@ -287,7 +287,7 @@ impl ClanmanApp {
                         })),
                     )
                     .child(div().flex_1())
-                    .when(!installed, |el| {
+                    .when(!installed && cfg!(target_os = "macos"), |el| {
                         el.child(
                             ui::button(
                                 "cp-install",
@@ -298,6 +298,27 @@ impl ClanmanApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cliproxy_launch_oauth("install", cx);
+                            })),
+                        )
+                    })
+                    // No Homebrew off macOS: point at the release builds instead.
+                    .when(!installed && !cfg!(target_os = "macos"), |el| {
+                        el.child(
+                            ui::button(
+                                "cp-download",
+                                Some(IconName::Download),
+                                "Download CLIProxyAPI",
+                                Btn::Secondary,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let url = "https://github.com/router-for-me/CLIProxyAPI/releases/latest";
+                                cx.open_url(url);
+                                this.set_banner(
+                                    "Opened the CLIProxyAPI releases. Put `cliproxyapi` on your PATH, then press Refresh.",
+                                    false,
+                                );
+                                cx.notify();
                             })),
                         )
                     })
@@ -363,7 +384,7 @@ impl ClanmanApp {
                                 .border_color(t.border())
                                 .flex()
                                 .items_center()
-                                .font_family(ui::MONO)
+                                .font_family(ui::mono())
                                 .text_xs()
                                 .text_color(t.text_muted())
                                 .cursor_pointer()
@@ -783,7 +804,7 @@ impl ClanmanApp {
                                 )
                                 .child(
                                     div()
-                                        .font_family(ui::MONO)
+                                        .font_family(ui::mono())
                                         .text_xl()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text())
@@ -808,7 +829,7 @@ impl ClanmanApp {
                                 )
                                 .child(
                                     div()
-                                        .font_family(ui::MONO)
+                                        .font_family(ui::mono())
                                         .text_xs()
                                         .text_color(t.accent())
                                         .child(pend.verification_url.clone()),
@@ -867,7 +888,7 @@ impl ClanmanApp {
                                         .child(div().text_sm().child(d.hostname))
                                         .child(
                                             div()
-                                                .font_family(ui::MONO)
+                                                .font_family(ui::mono())
                                                 .text_xs()
                                                 .text_color(t.text_faint())
                                                 .overflow_hidden()
@@ -921,7 +942,7 @@ impl ClanmanApp {
             };
             let mono = |s: String| {
                 div()
-                    .font_family(ui::MONO)
+                    .font_family(ui::mono())
                     .text_xs()
                     .text_color(t.text())
                     .overflow_hidden()
@@ -1031,7 +1052,7 @@ impl ClanmanApp {
                         .bg(t.panel())
                         .border_1()
                         .border_color(t.border())
-                        .font_family(ui::MONO)
+                        .font_family(ui::mono())
                         .text_xs()
                         .text_color(t.text())
                         .child(pair.pairing_token.clone()),
@@ -1043,7 +1064,7 @@ impl ClanmanApp {
                         .child(ui::kv_row(
                             "Endpoints",
                             div()
-                                .font_family(ui::MONO)
+                                .font_family(ui::mono())
                                 .text_xs()
                                 .child(pair.endpoints.join(", ")),
                             &t,
@@ -1051,7 +1072,7 @@ impl ClanmanApp {
                         .child(ui::kv_row(
                             "Expires",
                             div()
-                                .font_family(ui::MONO)
+                                .font_family(ui::mono())
                                 .text_xs()
                                 .child(pair.expires_at.to_string()),
                             &t,
@@ -1246,7 +1267,7 @@ impl ClanmanApp {
         let account = self.hosts.as_ref().and_then(|h| h.account.clone());
         let mono = |s: String| {
             div()
-                .font_family(ui::MONO)
+                .font_family(ui::mono())
                 .text_xs()
                 .text_color(t.text())
                 .child(s)
@@ -1461,7 +1482,7 @@ impl ClanmanApp {
                             .child(div().text_sm().child(h.hostname.clone()))
                             .child(
                                 div()
-                                    .font_family(ui::MONO)
+                                    .font_family(ui::mono())
                                     .text_xs()
                                     .text_color(t.text_faint())
                                     .overflow_hidden()

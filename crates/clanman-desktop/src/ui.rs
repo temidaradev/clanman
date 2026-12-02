@@ -8,8 +8,28 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::theme::ThemePalette;
+use std::sync::OnceLock;
 
-pub const MONO: &str = "Menlo";
+static MONO: OnceLock<SharedString> = OnceLock::new();
+
+/// Records the theme's monospace family, which gpui-component resolves to one
+/// that is installed (Menlo on macOS, DejaVu Sans Mono or an alternate on
+/// Linux). Call once, after `gpui_kit::init`.
+pub fn init_mono(cx: &App) {
+    use gpui_kit::component::ActiveTheme;
+    let _ = MONO.set(cx.theme().mono_font_family.clone());
+}
+
+/// The monospace family for code, paths and the terminal.
+pub fn mono() -> SharedString {
+    MONO.get().cloned().unwrap_or_else(|| {
+        SharedString::new_static(if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "DejaVu Sans Mono"
+        })
+    })
+}
 
 // ---------------------------------------------------------------------------------------
 // Icons
@@ -220,7 +240,7 @@ pub fn code_chip(text: impl Into<SharedString>, t: &ThemePalette) -> Div {
         .bg(t.surface())
         .border_1()
         .border_color(t.border())
-        .font_family(MONO)
+        .font_family(mono())
         .text_xs()
         .text_color(t.text_muted())
         .whitespace_nowrap()
@@ -459,6 +479,8 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .gap_3()
+        // Fill the parent up to 380px, so the description wraps inside narrow panels.
+        .w_full()
         .max_w(px(380.0))
         .child(
             div()

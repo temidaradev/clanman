@@ -765,7 +765,7 @@ impl ClanmanApp {
                         .py_1()
                         .rounded(px(5.0))
                         .bg(t.soft(t.yellow()))
-                        .font_family(ui::MONO)
+                        .font_family(ui::mono())
                         .text_xs()
                         .text_color(t.yellow())
                         .overflow_hidden()
@@ -1032,6 +1032,9 @@ impl ClanmanApp {
     pub fn open_new_session(&mut self, cx: &mut Context<Self>) {
         self.show_new_session_panel = true;
         self.launch_error = None;
+        // Focus moves to the dialog on the next render (which has the window), so
+        // typing, Enter and Esc go to it rather than the chat box or terminal behind.
+        self.focus_new_session_input = true;
         cx.notify();
     }
 }

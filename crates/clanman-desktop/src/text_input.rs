@@ -45,6 +45,10 @@ impl TextInput {
         &self.value
     }
 
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.value = value.into();
         cx.notify();
@@ -57,7 +61,9 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
+        // Cmd on macOS, Ctrl elsewhere (`platform` is the Super key on Linux).
+        let shortcut = ks.modifiers.secondary(cx);
+        if shortcut && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
@@ -69,7 +75,7 @@ impl TextInput {
             // No text (e.g. a copied image or file): let the parent handle it.
             return;
         }
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("backspace") {
+        if shortcut && ks.key.eq_ignore_ascii_case("backspace") {
             self.value.clear();
             cx.notify();
             cx.stop_propagation();
