@@ -604,14 +604,19 @@ pub fn load_local_auth_token() -> Option<String> {
             return Some(trimmed);
         }
     }
-    let path = dirs::data_local_dir()
+    let primary = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("clanman")
-        .join("auth.token");
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .join("clanman");
+    // The daemon usually runs as a systemd user service, which doesn't inherit a
+    // desktop session's custom XDG_DATA_HOME; it then keeps the token under the XDG
+    // default, so look there too.
+    let xdg_default = dirs::home_dir().map(|home| home.join(".local/share/clanman"));
+    std::iter::once(primary).chain(xdg_default).find_map(|dir| {
+        std::fs::read_to_string(dir.join("auth.token"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 /// Latest published Clanman release on GitHub: `(version, release page URL)`.
