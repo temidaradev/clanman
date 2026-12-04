@@ -491,6 +491,7 @@ impl TmuxTerminal {
         let seq: Option<&[u8]> = match ks.key.as_str() {
             "enter" => Some(b"\r"),
             "backspace" => Some(b"\x7f"),
+            "tab" if ks.modifiers.shift => Some(b"\x1b[Z"),
             "tab" => Some(b"\t"),
             "escape" => Some(b"\x1b"),
             "up" => Some(b"\x1b[A"),
@@ -502,12 +503,33 @@ impl TmuxTerminal {
             "pageup" => Some(b"\x1b[5~"),
             "pagedown" => Some(b"\x1b[6~"),
             "delete" => Some(b"\x1b[3~"),
+            "f1" => Some(b"\x1bOP"),
+            "f2" => Some(b"\x1bOQ"),
+            "f3" => Some(b"\x1bOR"),
+            "f4" => Some(b"\x1bOS"),
+            "f5" => Some(b"\x1b[15~"),
+            "f6" => Some(b"\x1b[17~"),
+            "f7" => Some(b"\x1b[18~"),
+            "f8" => Some(b"\x1b[19~"),
+            "f9" => Some(b"\x1b[20~"),
+            "f10" => Some(b"\x1b[21~"),
+            "f11" => Some(b"\x1b[23~"),
+            "f12" => Some(b"\x1b[24~"),
             "space" => Some(b" "),
             _ => None,
         };
 
         if let Some(bytes) = seq {
             self.write_bytes(bytes);
+            cx.stop_propagation();
+        } else if ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && ks.key.len() == 1
+        {
+            let mut buf = vec![0x1b];
+            buf.extend_from_slice(ks.key.as_bytes());
+            self.write_bytes(&buf);
             cx.stop_propagation();
         } else if let Some(ch) = &ks.key_char
             && !ks.modifiers.platform

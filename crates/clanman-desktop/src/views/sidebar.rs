@@ -21,7 +21,7 @@ impl ClanmanApp {
         let attention_total = self
             .sessions
             .iter()
-            .filter(|s| matches!(s.status, SessionStatus::NeedsAttention { .. }))
+            .filter(|s| !s.archived && matches!(s.status, SessionStatus::NeedsAttention { .. }))
             .count();
 
         // ---- Session groups --------------------------------------------------------------
@@ -417,15 +417,13 @@ impl ClanmanApp {
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
             })
-            // Session list header
+            // Session list header (separated by whitespace per design-system.md)
             .child(
                 div()
                     .flex_none()
                     .px_3()
-                    .pt_2()
+                    .pt_3()
                     .pb_2()
-                    .border_t_1()
-                    .border_color(t.border())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -471,13 +469,15 @@ impl ClanmanApp {
                                 .flex_col()
                                 .gap_2()
                                 .child(div().text_xs().text_color(t.text_muted()).child(
-                                    if self.daemon_online {
+                                    if !query.is_empty() {
+                                        "No matching sessions."
+                                    } else if self.daemon_online {
                                         "No sessions yet. Start an agent to see it here."
                                     } else {
                                         "Waiting for the clanmand daemon…"
                                     },
                                 ))
-                                .when(self.daemon_online, |el| {
+                                .when(self.daemon_online && query.is_empty(), |el| {
                                     el.child(
                                         ui::button(
                                             "sidebar-empty-new",
@@ -652,29 +652,17 @@ impl ClanmanApp {
             .pl_2p5()
             .pr_2()
             .py_1p5()
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .cursor_pointer()
             .flex()
             .flex_col()
             .gap_1()
+            .when(is_archived, |el| el.opacity(0.7))
             .when(selected, |el| el.bg(t.elevated()))
             .when(!selected, |el| el.hover(move |s| s.bg(t.surface())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_session(&s_click, cx);
             }))
-            // Accent bar for the selected row
-            .when(selected, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(8.0))
-                        .bottom(px(8.0))
-                        .w(px(2.0))
-                        .rounded_full()
-                        .bg(t.accent()),
-                )
-            })
             .child(
                 div()
                     .flex()

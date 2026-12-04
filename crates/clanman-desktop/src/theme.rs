@@ -74,9 +74,9 @@ impl ThemeKind {
                 border_strong: 0x2f333d,
                 text: 0xecedef,
                 text_muted: 0x9399a4,
-                text_faint: 0x5f6570,
+                text_faint: 0x7a8190,
                 accent: 0x7c8cff,
-                on_accent: 0xffffff,
+                on_accent: 0x0f1014,
                 green: 0x4ade80,
                 yellow: 0xfbbf24,
                 red: 0xf87171,
@@ -92,7 +92,7 @@ impl ThemeKind {
                 border_strong: 0x504945,
                 text: 0xebdbb2,
                 text_muted: 0xa89984,
-                text_faint: 0x7c6f64,
+                text_faint: 0x8e8073,
                 accent: 0xfabd2f,
                 on_accent: 0x1d2021,
                 green: 0xb8bb26,
@@ -110,7 +110,7 @@ impl ThemeKind {
                 border_strong: 0x45475a,
                 text: 0xcdd6f4,
                 text_muted: 0xa6adc8,
-                text_faint: 0x7f849c,
+                text_faint: 0x8b90a8,
                 accent: 0x89b4fa,
                 on_accent: 0x11111b,
                 green: 0xa6e3a1,
@@ -128,7 +128,7 @@ impl ThemeKind {
                 border_strong: 0x3b4261,
                 text: 0xc0caf5,
                 text_muted: 0x9aa5ce,
-                text_faint: 0x565f89,
+                text_faint: 0x737ca6,
                 accent: 0x7aa2f7,
                 on_accent: 0x16161e,
                 green: 0x9ece6a,
@@ -146,7 +146,7 @@ impl ThemeKind {
                 border_strong: 0x403d52,
                 text: 0xe0def4,
                 text_muted: 0x908caa,
-                text_faint: 0x6e6a86,
+                text_faint: 0x827d9c,
                 accent: 0xc4a7e7,
                 on_accent: 0x191724,
                 green: 0x9ccfd8,
@@ -164,7 +164,7 @@ impl ThemeKind {
                 border_strong: 0x4c566a,
                 text: 0xeceff4,
                 text_muted: 0xc2c9d6,
-                text_faint: 0x7b88a1,
+                text_faint: 0x8f9db5,
                 accent: 0x88c0d0,
                 on_accent: 0x2e3440,
                 green: 0xa3be8c,
@@ -217,6 +217,14 @@ impl ThemePalette {
     }
     pub fn border(&self) -> Rgba {
         rgb(self.border)
+    }
+    /// `border @ 50%` — faint hairline divider per `docs/design-system.md`.
+    pub fn border_hairline(&self) -> Rgba {
+        self.border().alpha(0.5)
+    }
+    /// `border @ 60%` — subtle card / segmented-track outline per `docs/design-system.md`.
+    pub fn border_card(&self) -> Rgba {
+        self.border().alpha(0.6)
     }
     pub fn border_strong(&self) -> Rgba {
         rgb(self.border_strong)

@@ -314,9 +314,9 @@ impl ClanmanApp {
                     .flex_1()
                     .min_h_0()
                     .border_t_1()
-                    .border_color(t.border())
+                    .border_color(t.border_hairline())
                     .bg(t.canvas())
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .font_family(ui::mono())
                     .text_xs()
                     .flex()
@@ -466,20 +466,32 @@ impl ClanmanApp {
             .flex()
             .flex_col()
             .gap_2()
-            // Totals
+            // Totals (last 24h)
             .child(
                 div()
                     .p_3()
                     .rounded(px(10.0))
                     .bg(t.surface())
                     .border_1()
-                    .border_color(t.border())
+                    .border_color(t.border_card())
                     .flex()
-                    .child(stat("Input", compact_num(usage.total_input_tokens), &t))
-                    .child(div().w_px().bg(t.border()))
-                    .child(stat("Output", compact_num(usage.total_output_tokens), &t))
-                    .child(div().w_px().bg(t.border()))
-                    .child(stat("Cost", format!("${:.2}", usage.total_cost_usd), &t)),
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .child(stat("Input", compact_num(usage.total_input_tokens), &t))
+                            .child(div().w_px().bg(t.border_hairline()))
+                            .child(stat("Output", compact_num(usage.total_output_tokens), &t))
+                            .child(div().w_px().bg(t.border_hairline()))
+                            .child(stat("Cost", format!("${:.2}", usage.total_cost_usd), &t)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_faint())
+                            .child("Last 24h across active providers"),
+                    ),
             )
             .children(usage.providers.iter().map(|p| {
                 let pct = p.used_percent.map(|v| v.clamp(0.0, 100.0) as f32);
@@ -493,7 +505,7 @@ impl ClanmanApp {
                     .rounded(px(10.0))
                     .bg(t.surface())
                     .border_1()
-                    .border_color(t.border())
+                    .border_color(t.border_card())
                     .flex()
                     .flex_col()
                     .gap_2()

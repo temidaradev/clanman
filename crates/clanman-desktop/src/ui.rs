@@ -302,7 +302,7 @@ pub fn segmented_track(t: &ThemePalette) -> Div {
         .rounded(px(8.0))
         .bg(t.panel())
         .border_1()
-        .border_color(t.border())
+        .border_color(t.border_card())
 }
 
 pub fn segment(
@@ -327,7 +327,7 @@ pub fn segment(
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
-        .when(active, |el| el.bg(t.elevated()).shadow_xs())
+        .when(active, |el| el.bg(t.elevated()))
         .when(!active, |el| el.hover(move |s| s.text_color(t.text())))
         .when_some(leading, |el, name| el.child(icon(name, 13.0, fg)))
         .child(label.into())
@@ -339,11 +339,11 @@ pub fn segment(
 
 pub fn card(t: &ThemePalette) -> Div {
     div()
-        .p_4()
+        .p_5()
         .rounded(px(12.0))
         .bg(t.surface())
         .border_1()
-        .border_color(t.border())
+        .border_color(t.border_card())
         .flex()
         .flex_col()
         .gap_3()
@@ -441,7 +441,7 @@ pub fn toolbar(t: &ThemePalette) -> Div {
         .px_4()
         .bg(t.canvas())
         .border_b_1()
-        .border_color(t.border())
+        .border_color(t.border_hairline())
         .flex()
         .items_center()
         .justify_between()
@@ -487,8 +487,6 @@ pub fn empty_state(
                 .size(px(60.0))
                 .rounded_full()
                 .bg(t.surface())
-                .border_1()
-                .border_color(t.border())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -547,7 +545,7 @@ pub fn kv_row(key: impl Into<SharedString>, value: impl IntoElement, t: &ThemePa
         .gap_4()
         .py_1p5()
         .border_b_1()
-        .border_color(t.border())
+        .border_color(t.border_hairline())
         .child(
             div()
                 .flex_none()
@@ -562,7 +560,7 @@ pub fn kv_row(key: impl Into<SharedString>, value: impl IntoElement, t: &ThemePa
 pub fn progress_bar(fraction: f32, color: Rgba, t: &ThemePalette) -> Div {
     div()
         .w_full()
-        .h(px(6.0))
+        .h(px(4.0))
         .rounded_full()
         .bg(t.elevated())
         .overflow_hidden()

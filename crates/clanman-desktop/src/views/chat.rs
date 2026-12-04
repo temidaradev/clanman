@@ -23,11 +23,12 @@ impl ClanmanApp {
         } else {
             self.active_chat.as_ref()
         };
-        let turns: Vec<ChatTurn> = source
+        let indexed_turns: Vec<(usize, ChatTurn)> = source
             .map(|c| c.turns.clone())
             .unwrap_or_default()
             .into_iter()
-            .filter(|turn| self.show_thinking || turn.role != ChatRole::Thinking)
+            .enumerate()
+            .filter(|(_, turn)| self.show_thinking || turn.role != ChatRole::Thinking)
             .collect();
         let is_working = source.map(|c| c.is_working).unwrap_or(false) && subagent.is_none();
         let session = self
@@ -122,11 +123,16 @@ impl ClanmanApp {
             .or_else(|| session.and_then(|s| s.profile_id.clone()))
             .unwrap_or_else(|| "native".into());
 
-        // Open at the newest message; afterwards follow new turns only while the
-        // reader is already at (or near) the bottom.
-        let count = turns.len();
+        // Open at the newest message; afterwards follow new turns and streamed output
+        // only while the reader is already at (or near) the bottom.
+        let count = indexed_turns.len();
+        let last_len = indexed_turns
+            .last()
+            .map(|(_, t)| t.content.len())
+            .unwrap_or(0);
         let seen = self.chat_seen_turns.get();
-        if count != seen {
+        let seen_len = self.chat_seen_last_len.get();
+        if count != seen || last_len != seen_len {
             let max_y = f32::from(self.chat_scroll.max_offset().y);
             let y = -f32::from(self.chat_scroll.offset().y);
             let near_bottom = max_y - y < 160.0;
@@ -134,10 +140,13 @@ impl ClanmanApp {
                 self.chat_scroll.scroll_to_bottom();
             }
             self.chat_seen_turns.set(count);
+            self.chat_seen_last_len.set(last_len);
         }
 
-        let rendered = self.render_transcript(turns, harness_ico, cx);
+        let rendered = self.render_transcript(indexed_turns, harness_ico, cx);
         let empty = rendered.is_empty();
+        let has_input = !self.input_chat_prompt.read(cx).value().trim().is_empty()
+            || !self.pending_attachments.is_empty();
 
         div()
             .flex_1()
@@ -258,16 +267,16 @@ impl ClanmanApp {
                         div()
                             .w_full()
                             .max_w(px(COLUMN_W))
-                            .rounded(px(16.0))
+                            .rounded(px(20.0))
                             .bg(t.surface())
                             .border_1()
-                            .border_color(t.border_strong())
+                            .border_color(t.border_card())
                             .shadow_lg()
                             .flex()
                             .flex_col()
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                                 let ks = &ev.keystroke;
-                                if ks.key == "enter" && !ks.modifiers.shift {
+                                if ks.key == "enter" && !ks.modifiers.shift && !ks.modifiers.alt {
                                     this.send_chat_prompt(cx);
                                     cx.stop_propagation();
                                 } else if ks.modifiers.secondary(cx)
@@ -326,25 +335,41 @@ impl ClanmanApp {
                                             .child(model_label),
                                     )
                                     .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(t.text_faint())
-                                            .child("⏎ to send"),
-                                    )
+                                    .when(has_input, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text_faint())
+                                                .child("⏎ send · ⇧⏎ newline"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("chat-send-btn")
-                                            .size(px(28.0))
+                                            .size(px(30.0))
                                             .rounded_full()
-                                            .bg(t.accent())
+                                            .bg(if has_input {
+                                                t.accent()
+                                            } else {
+                                                t.elevated()
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.88))
-                                            .active(|s| s.opacity(0.75))
-                                            .child(ui::icon(IconName::ArrowUp, 15.0, t.on_accent()))
+                                            .when(has_input, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.opacity(0.88))
+                                                    .active(|s| s.opacity(0.75))
+                                            })
+                                            .child(ui::icon(
+                                                IconName::ArrowUp,
+                                                15.0,
+                                                if has_input {
+                                                    t.on_accent()
+                                                } else {
+                                                    t.text_faint()
+                                                },
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.send_chat_prompt(cx);
                                             })),
@@ -744,9 +769,9 @@ enum TranscriptItem {
     Tools(usize, Vec<ChatTurn>),
 }
 
-fn group_items(turns: Vec<ChatTurn>) -> Vec<TranscriptItem> {
+fn group_items(turns: Vec<(usize, ChatTurn)>) -> Vec<TranscriptItem> {
     let mut items: Vec<TranscriptItem> = Vec::new();
-    for (idx, turn) in turns.into_iter().enumerate() {
+    for (idx, turn) in turns {
         if turn.role == ChatRole::Tool {
             match items.last_mut() {
                 Some(TranscriptItem::Tools(_, run)) => {
@@ -790,7 +815,7 @@ impl ClanmanApp {
     /// and thoughts that expand on click, soft user bubbles.
     fn render_transcript(
         &self,
-        turns: Vec<ChatTurn>,
+        turns: Vec<(usize, ChatTurn)>,
         harness_ico: IconName,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1040,14 +1065,19 @@ mod tests {
 
     #[test]
     fn groups_consecutive_tool_calls() {
-        let items = group_items(vec![
-            turn(ChatRole::User, "u"),
-            turn(ChatRole::Tool, "Bash"),
-            turn(ChatRole::Tool, "Read"),
-            turn(ChatRole::Tool, "Bash"),
-            turn(ChatRole::Assistant, "a"),
-            turn(ChatRole::Tool, "Edit"),
-        ]);
+        let items = group_items(
+            vec![
+                turn(ChatRole::User, "u"),
+                turn(ChatRole::Tool, "Bash"),
+                turn(ChatRole::Tool, "Read"),
+                turn(ChatRole::Tool, "Bash"),
+                turn(ChatRole::Assistant, "a"),
+                turn(ChatRole::Tool, "Edit"),
+            ]
+            .into_iter()
+            .enumerate()
+            .collect(),
+        );
         assert_eq!(items.len(), 4);
         match &items[1] {
             TranscriptItem::Tools(start, run) => {

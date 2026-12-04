@@ -170,6 +170,7 @@ impl ClanmanApp {
                         &t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.new_sess_profile_id = "native".into();
                         this.input_model_override
                             .update(cx, |i, cx| i.set_value(p_str.clone(), cx));
                         cx.notify();

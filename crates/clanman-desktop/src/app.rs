@@ -203,6 +203,8 @@ pub struct ClanmanApp {
     pub chat_scroll: ScrollHandle,
     pub chat_expanded: std::collections::HashSet<usize>,
     pub chat_seen_turns: std::cell::Cell<usize>,
+    pub chat_seen_last_len: std::cell::Cell<usize>,
+    pub root_focus: FocusHandle,
     pub next_attachment_id: u64,
     pub viewing_subagent: Option<String>,
     pub subagent_chat: Option<SessionChatSnapshot>,
@@ -320,8 +322,11 @@ impl ClanmanApp {
         let input_sidebar_search =
             cx.new(|cx| TextInput::new("in-sidebar-search", "Search sessions", "", cx));
         let input_chat_prompt = cx.new(|cx| {
-            TextInput::new("in-chat-prompt", "Ask your agent anything…", "", cx).borderless(true)
+            TextInput::new("in-chat-prompt", "Ask your agent anything…", "", cx)
+                .borderless(true)
+                .multiline(true)
         });
+        let root_focus = cx.focus_handle();
 
         let mut app = Self {
             rt,
@@ -392,6 +397,8 @@ impl ClanmanApp {
             chat_scroll: ScrollHandle::new(),
             chat_expanded: Default::default(),
             chat_seen_turns: std::cell::Cell::new(0),
+            chat_seen_last_len: std::cell::Cell::new(0),
+            root_focus,
             next_attachment_id: 1,
             viewing_subagent: None,
             subagent_chat: None,
@@ -1016,6 +1023,7 @@ impl ClanmanApp {
             self.pending_attachments.clear();
             self.chat_expanded.clear();
             self.chat_seen_turns.set(0);
+            self.chat_seen_last_len.set(0);
             self.subagents.clear();
             self.viewing_subagent = None;
             self.subagent_chat = None;
@@ -1390,6 +1398,7 @@ impl ClanmanApp {
         if prompt.is_empty() && attachments.is_empty() {
             return;
         }
+        let draft_backup = prompt.clone();
         self.pending_attachments.clear();
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
@@ -1411,10 +1420,22 @@ impl ClanmanApp {
                     Ok(Ok(())) => app.fetch_chat_for_session(session_id, cx),
                     Ok(Err(e)) => {
                         app.sync_working(false, cx);
+                        if app.input_chat_prompt.read(cx).value().is_empty()
+                            && !draft_backup.is_empty()
+                        {
+                            app.input_chat_prompt
+                                .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                        }
                         app.set_banner(format!("Send prompt failed: {e}"), true);
                     }
                     Err(e) => {
                         app.sync_working(false, cx);
+                        if app.input_chat_prompt.read(cx).value().is_empty()
+                            && !draft_backup.is_empty()
+                        {
+                            app.input_chat_prompt
+                                .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                        }
                         app.set_banner(format!("Task error: {e}"), true);
                     }
                 }
@@ -2452,13 +2473,14 @@ impl Render for ClanmanApp {
         let t = self.theme.palette();
         div()
             .id("clanman-root")
+            .track_focus(&self.root_focus)
             .size_full()
             .relative()
             .flex()
             .bg(t.canvas())
             .text_color(t.text())
             .text_sm()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // App shortcuts on the platform modifier (⌘ on macOS, Ctrl elsewhere).
                 let m = ev.keystroke.modifiers;
                 if m.secondary(cx) {
@@ -2467,13 +2489,18 @@ impl Render for ClanmanApp {
                     // terminal keeps plain Ctrl+letter for the program it runs.
                     let shift_alias = !cfg!(target_os = "macos")
                         && m.shift
-                        && (matches!(key, "n" | "," | "r" | "`" | "j")
+                        && (matches!(key, "n" | "," | "r" | "`" | "j" | "f")
                             || (key.len() == 1 && ("1"..="9").contains(&key)));
                     let shift = m.shift && !shift_alias;
                     let handled = match (key, shift, m.alt) {
                         ("n", false, false) => {
                             this.active_tab = ActiveTab::Sessions;
                             this.open_new_session(cx);
+                            true
+                        }
+                        ("f", false, false) => {
+                            let fh = this.input_sidebar_search.read(cx).focus_handle();
+                            window.focus(&fh, cx);
                             true
                         }
                         (",", false, false) => {
@@ -2486,12 +2513,28 @@ impl Render for ClanmanApp {
                         }
                         ("`", false, false) => {
                             this.toggle_shell(cx);
+                            if this.shell_open
+                                && let Some(term) = &this.shell_terminal
+                            {
+                                let fh = term.read(cx).focus_handle();
+                                window.focus(&fh, cx);
+                            }
                             true
                         }
                         ("t", true, false) => {
                             this.session_view_mode = match this.session_view_mode {
-                                SessionViewMode::Chat => SessionViewMode::Terminal,
-                                SessionViewMode::Terminal => SessionViewMode::Chat,
+                                SessionViewMode::Chat => {
+                                    if let Some(term) = &this.active_terminal {
+                                        let fh = term.read(cx).focus_handle();
+                                        window.focus(&fh, cx);
+                                    }
+                                    SessionViewMode::Terminal
+                                }
+                                SessionViewMode::Terminal => {
+                                    let fh = this.input_chat_prompt.read(cx).focus_handle();
+                                    window.focus(&fh, cx);
+                                    SessionViewMode::Chat
+                                }
                             };
                             true
                         }
@@ -2505,8 +2548,8 @@ impl Render for ClanmanApp {
                             true
                         }
                         ("j", false, false) => {
-                            // Next session that needs you.
-                            let next = this
+                            // Cycle through all sessions that need attention in order.
+                            let attention: Vec<Session> = this
                                 .sessions
                                 .iter()
                                 .filter(|s| {
@@ -2516,10 +2559,16 @@ impl Render for ClanmanApp {
                                             clanman_protocol::SessionStatus::NeedsAttention { .. }
                                         )
                                 })
-                                .find(|s| Some(s.id) != this.selected_session_id)
-                                .cloned();
-                            if let Some(s) = next {
-                                this.select_session(&s, cx);
+                                .cloned()
+                                .collect();
+                            if !attention.is_empty() {
+                                let next_idx = this
+                                    .selected_session_id
+                                    .and_then(|cur| attention.iter().position(|s| s.id == cur))
+                                    .map(|i| (i + 1) % attention.len())
+                                    .unwrap_or(0);
+                                let target = attention[next_idx].clone();
+                                this.select_session(&target, cx);
                             }
                             true
                         }
