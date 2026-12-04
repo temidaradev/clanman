@@ -97,6 +97,13 @@ struct ChatTranscriptOptions {
     var localFiles = false
 }
 
+/// Non-observed scroll bookkeeping so 60–120fps scroll geometry updates never trigger
+/// `ChatTranscript.body` re-evaluation unless `isAtBottom` actually flips.
+private final class ScrollTracker {
+    var lastContentTop: CGFloat?
+    var viewportHeight: CGFloat = 0
+}
+
 /// The chat transcript renderer shared by the session chat and subagent transcripts:
 /// turns, tool runs, thinking, status captions and (optionally) subagent cards, with
 /// bottom-pinned auto-scroll. Callers add the intro, pending bubbles and working indicator.
@@ -120,10 +127,9 @@ struct ChatTranscript<Intro: View, Footer: View>: View {
     @State private var expandedTools: Set<Int> = []
     @State private var expandedRuns: Set<Int> = []
 
-    // Auto-scroll bookkeeping.
+    // Auto-scroll bookkeeping (non-observed tracker avoids per-pixel body invalidation).
     @State private var isAtBottom = true
-    @State private var lastContentTop: CGFloat?
-    @State private var viewportHeight: CGFloat = 0
+    @State private var scrollTracker = ScrollTracker()
 
     /// Column gutter; wide enough for the run glyph that hangs in the left margin.
     static var gutter: CGFloat { 36 }
@@ -168,16 +174,18 @@ struct ChatTranscript<Intro: View, Footer: View>: View {
             .background(
                 GeometryReader { g in
                     Color.clear
-                        .onAppear { viewportHeight = g.size.height }
-                        .onChange(of: g.size.height) { _, h in viewportHeight = h }
+                        .onAppear { scrollTracker.viewportHeight = g.size.height }
+                        .onChange(of: g.size.height) { _, h in scrollTracker.viewportHeight = h }
                 }
             )
             .onPreferenceChange(ChatContentFrameKey.self) { frame in
                 trackScroll(frame)
             }
             .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
-            .onChange(of: turns.count) { followIfAtBottom(proxy, animated: true) }
-            .onChange(of: turns.last?.content.count) { followIfAtBottom(proxy, animated: false) }
+            .onChange(of: turns.count) { oldCount, _ in
+                followIfAtBottom(proxy, animated: oldCount > 0)
+            }
+            .onChange(of: turns.last?.content.utf8.count) { followIfAtBottom(proxy, animated: false) }
             .onChange(of: isWorking) { followIfAtBottom(proxy, animated: true) }
             .onChange(of: scrollRequest) {
                 isAtBottom = true
@@ -212,9 +220,9 @@ struct ChatTranscript<Intro: View, Footer: View>: View {
     /// Only a change of the content's *top* edge means the user scrolled; growth at the
     /// bottom (new turns, streaming) keeps the current pinned/unpinned state.
     private func trackScroll(_ frame: CGRect) {
-        defer { lastContentTop = frame.minY }
-        guard let last = lastContentTop, abs(last - frame.minY) > 0.5 else { return }
-        let atBottom = frame.maxY <= viewportHeight + 120
+        defer { scrollTracker.lastContentTop = frame.minY }
+        guard let last = scrollTracker.lastContentTop, abs(last - frame.minY) > 0.5 else { return }
+        let atBottom = frame.maxY <= scrollTracker.viewportHeight + 120
         if atBottom != isAtBottom { isAtBottom = atBottom }
     }
 
@@ -299,17 +307,10 @@ struct ChatView: View {
     @ObservedObject var vm: ClanmanViewModel
     let session: ClanmanSession
     @Environment(\.clanTheme) private var t
-    @FocusState private var composerFocused: Bool
     @AppStorage(SettingsKey.chatFontSize) private var chatFontSize = SettingsDefault.chatFontSize
-    @AppStorage(SettingsKey.sendKey) private var sendKeyRaw = SendKeyMode.enter.rawValue
-
-    private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
 
     @State private var composerHeight: CGFloat = 150
     @State private var dropTargeted = false
-    #if os(macOS)
-    @State private var pasteMonitor = ComposerPasteMonitor()
-    #endif
 
     private static var gutter: CGFloat { 36 }
 
@@ -360,17 +361,6 @@ struct ChatView: View {
             }
         }
         .animation(.snappy(duration: 0.15), value: dropTargeted)
-        #if os(macOS)
-        .onChange(of: composerFocused) { _, focused in
-            if focused {
-                pasteMonitor.install(onFiles: { [vm] urls in vm.addAttachments(fileURLs: urls) },
-                                     onImages: { [vm] images in vm.addAttachments(images) })
-            } else {
-                pasteMonitor.remove()
-            }
-        }
-        .onDisappear { pasteMonitor.remove() }
-        #endif
     }
 
     // MARK: Pieces
@@ -409,20 +399,6 @@ struct ChatView: View {
 
     // MARK: Composer
 
-    private var canSend: Bool {
-        !vm.chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !vm.visibleReviewComments.isEmpty
-            || !vm.visibleComposerAttachments.isEmpty
-    }
-
-    private func send() {
-        guard canSend else { return }
-        vm.submitChatPrompt()
-        // Keep typing without re-clicking the field.
-        composerFocused = true
-        Task { @MainActor in composerFocused = true }
-    }
-
     /// Approval card + composer, floating over the transcript.
     private var composerStack: some View {
         VStack(spacing: 10) {
@@ -434,8 +410,10 @@ struct ChatView: View {
             } else {
                 if session.pendingApproval != nil {
                     ApprovalCard(vm: vm, session: session, showOpenTerminal: true)
+                } else if case let .needsAttention(reason, snippet, _, _) = session.status {
+                    fallbackAttentionCard(reason: reason, snippet: snippet)
                 }
-                composer
+                ChatComposerCard(vm: vm, session: session, chatFontSize: chatFontSize)
             }
         }
         .frame(maxWidth: 760)
@@ -457,7 +435,69 @@ struct ChatView: View {
         .animation(.snappy(duration: 0.2), value: session.pendingApproval != nil)
     }
 
-    private var composer: some View {
+    private func fallbackAttentionCard(reason: String, snippet: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(t.yellow)
+                Text(reason.isEmpty ? "Agent needs attention" : reason)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(t.text)
+                Spacer(minLength: 4)
+                Button("Open terminal") { vm.displayMode = .terminal }
+                    .buttonStyle(ClanButtonStyle(.secondary, height: 26))
+            }
+            if !snippet.isEmpty {
+                Text(snippet)
+                    .font(ClanFont.mono(11.5))
+                    .foregroundStyle(t.textMuted)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(t.surface))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(t.yellow.opacity(0.3), lineWidth: 1))
+        .shadow(color: t.shadow, radius: 18, y: 6)
+    }
+}
+
+/// Isolated composer owning live `@State` draft text so typing never triggers
+/// `ClanmanViewModel.objectWillChange` across the sidebar, transcript, inspector, or menus.
+private struct ChatComposerCard: View {
+    @ObservedObject var vm: ClanmanViewModel
+    let session: ClanmanSession
+    let chatFontSize: CGFloat
+    @Environment(\.clanTheme) private var t
+    @FocusState private var composerFocused: Bool
+    @AppStorage(SettingsKey.sendKey) private var sendKeyRaw = SendKeyMode.enter.rawValue
+    @State private var draft = ""
+    #if os(macOS)
+    @State private var pasteMonitor = ComposerPasteMonitor()
+    #endif
+
+    private var sendKey: SendKeyMode { SendKeyMode(rawValue: sendKeyRaw) ?? .enter }
+    private var shortName: String { HarnessStyle.shortName(session.harness) }
+
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !vm.visibleReviewComments.isEmpty
+            || !vm.visibleComposerAttachments.isEmpty
+    }
+
+    private func send() {
+        guard canSend else { return }
+        let text = draft
+        draft = ""
+        vm.sessionDrafts[session.id] = ""
+        vm.submitChatPrompt(text)
+        // Keep typing without re-clicking the field.
+        composerFocused = true
+        Task { @MainActor in composerFocused = true }
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ChangesInlineRow(vm: vm)
             ReviewCommentChips(vm: vm)
@@ -465,7 +505,7 @@ struct ChatView: View {
 
             TextField(
                 "",
-                text: $vm.chatPrompt,
+                text: $draft,
                 prompt: Text("Ask \(shortName) anything…").foregroundStyle(t.textFaint),
                 axis: .vertical
             )
@@ -483,7 +523,7 @@ struct ChatView: View {
                 case .enter:
                     if press.modifiers.contains(.command) { return .ignored } // ⌘⏎ belongs to shortcuts
                     if press.modifiers.contains(.shift) {
-                        vm.chatPrompt += "\n"
+                        draft += "\n"
                         return .handled
                     }
                     send()
@@ -491,7 +531,7 @@ struct ChatView: View {
                     if press.modifiers.contains(.command) {
                         send()
                     } else {
-                        vm.chatPrompt += "\n"
+                        draft += "\n"
                     }
                 }
                 return .handled
@@ -534,7 +574,7 @@ struct ChatView: View {
             .padding(.bottom, 8)
             .animation(.snappy(duration: 0.15), value: canSend)
         }
-        .animation(.snappy(duration: 0.15), value: vm.visibleComposerAttachments.map(\.id))
+        .animation(.snappy(duration: 0.15), value: vm.visibleComposerAttachments.count)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(t.surface))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -544,11 +584,36 @@ struct ChatView: View {
         .contentShape(Rectangle())
         .onTapGesture { composerFocused = true }
         .onAppear {
+            draft = vm.sessionDrafts[session.id] ?? ""
             #if os(macOS)
             composerFocused = true
             #endif
         }
+        .onChange(of: session.id) { oldID, newID in
+            vm.sessionDrafts[oldID] = draft
+            draft = vm.sessionDrafts[newID] ?? ""
+        }
+        .onChange(of: draft) { _, newVal in
+            vm.sessionDrafts[session.id] = newVal
+            vm.chatPrompt = newVal
+        }
+        .onChange(of: vm.restoredDraft) { _, restored in
+            if let restored, restored.sessionID == session.id, draft.isEmpty {
+                draft = restored.text
+            }
+        }
         .animation(.snappy(duration: 0.15), value: composerFocused)
+        #if os(macOS)
+        .onChange(of: composerFocused) { _, focused in
+            if focused {
+                pasteMonitor.install(onFiles: { [vm] urls in vm.addAttachments(fileURLs: urls) },
+                                     onImages: { [vm] images in vm.addAttachments(images) })
+            } else {
+                pasteMonitor.remove()
+            }
+        }
+        .onDisappear { pasteMonitor.remove() }
+        #endif
     }
 }
 
@@ -897,7 +962,8 @@ struct ThinkingBlock: View {
     @State private var hovering = false
 
     private var preview: String {
-        content.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        let slice = content.firstIndex(where: \.isNewline).map { content[..<$0] } ?? content[...]
+        return slice.trimmingCharacters(in: .whitespaces)
     }
 
     var body: some View {
@@ -967,7 +1033,7 @@ struct ToolRow: View {
         return "wrench.and.screwdriver"
     }
 
-    private var isLong: Bool { summary.count > 90 || summary.contains("\n") }
+    private var isLong: Bool { summary.utf8.count > 90 || summary.contains("\n") }
 
     var body: some View {
         Button(action: onToggle) {
@@ -1040,9 +1106,59 @@ struct MarkdownText: View, Equatable {
         case code(lang: String, body: String)
     }
 
+    /// In-memory cache of parsed Markdown blocks and styled inline `AttributedString`s so
+    /// `LazyVStack` scroll-back is O(1) without re-running `cmark` on `@MainActor`.
+    private final class RenderedCacheBox: NSObject {
+        let blocks: [RenderedBlock]
+        init(_ blocks: [RenderedBlock]) { self.blocks = blocks }
+    }
+
+    enum RenderedBlock {
+        case heading(level: Int, attributed: AttributedString)
+        case paragraph(AttributedString)
+        case list([(indent: Int, marker: String, attributed: AttributedString)])
+        case quote(AttributedString)
+        case rule
+        case table(String)
+        case code(lang: String, body: String)
+    }
+
+    private static let renderCache: NSCache<NSString, RenderedCacheBox> = {
+        let c = NSCache<NSString, RenderedCacheBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private func cachedRenderedBlocks() -> [RenderedBlock] {
+        let key = "\(theme.rawValue)|\(Int((fontSize * 10).rounded()))|\(content)" as NSString
+        if let hit = Self.renderCache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = Self.parse(content).map { block -> RenderedBlock in
+            switch block {
+            case let .heading(level, text):
+                return .heading(level: level, attributed: attributed(text))
+            case let .paragraph(text):
+                return .paragraph(attributed(text))
+            case let .list(items):
+                return .list(items.map { ($0.indent, $0.marker, attributed($0.text)) })
+            case let .quote(text):
+                return .quote(attributed(text))
+            case .rule:
+                return .rule
+            case let .table(text):
+                return .table(text)
+            case let .code(lang, body):
+                return .code(lang: lang, body: body)
+            }
+        }
+        Self.renderCache.setObject(RenderedCacheBox(parsed), forKey: key)
+        return parsed
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(Self.parse(content).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(cachedRenderedBlocks().enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }
@@ -1051,16 +1167,16 @@ struct MarkdownText: View, Equatable {
     }
 
     @ViewBuilder
-    private func blockView(_ block: Block) -> some View {
+    private func blockView(_ block: RenderedBlock) -> some View {
         switch block {
-        case let .heading(level, text):
-            Text(attributed(text))
+        case let .heading(level, attr):
+            Text(attr)
                 .font(.system(size: fontSize + (level == 1 ? 3 : (level == 2 ? 1 : 0)), weight: .semibold))
                 .foregroundStyle(theme.text)
                 .padding(.top, 4)
                 .frame(maxWidth: Self.proseWidth, alignment: .leading)
-        case let .paragraph(text):
-            prose(text)
+        case let .paragraph(attr):
+            prose(attr)
         case let .list(items):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -1069,14 +1185,14 @@ struct MarkdownText: View, Equatable {
                             .font(item.marker == "•" ? bodyFont : bodyFont.monospacedDigit())
                             .foregroundStyle(theme.textMuted)
                             .frame(minWidth: 14, alignment: .trailing)
-                        prose(item.text)
+                        prose(item.attributed)
                     }
                     .padding(.leading, CGFloat(item.indent) * 18 + 2)
                 }
             }
             .frame(maxWidth: Self.proseWidth, alignment: .leading)
-        case let .quote(text):
-            prose(text, color: theme.textMuted)
+        case let .quote(attr):
+            prose(attr, color: theme.textMuted)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 1).fill(theme.borderStrong).frame(width: 2)
@@ -1099,8 +1215,8 @@ struct MarkdownText: View, Equatable {
         }
     }
 
-    private func prose(_ text: String, color: Color? = nil) -> some View {
-        Text(attributed(text))
+    private func prose(_ attr: AttributedString, color: Color? = nil) -> some View {
+        Text(attr)
             .font(bodyFont)
             .foregroundStyle(color ?? theme.text)
             .lineSpacing(4)

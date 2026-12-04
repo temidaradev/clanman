@@ -79,8 +79,6 @@ struct SidebarView: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(t.panel)
-        .animation(.snappy(duration: 0.2), value: vm.selectedTab)
-        .animation(.snappy(duration: 0.2), value: vm.selectedSessionID)
         .onChange(of: vm.sidebarSearchRequest) { _, _ in searchFocused = true }
         .confirmationDialog(
             "End session “\(endingSession?.name ?? "")”?",
@@ -203,6 +201,7 @@ struct SidebarView: View {
             groupHeader(title: "Needs attention", count: attention.count, countColor: t.yellow, project: nil, workspace: nil)
             ForEach(attention) { session in
                 sessionRow(session, showSnippet: true)
+                    .id("attention:\(session.id)")
             }
             Color.clear.frame(height: 14)
         }

@@ -153,6 +153,12 @@ extension ClanmanViewModel {
         activeDiff = nil
         selectedDiffFile = nil
         activeFilePatch = nil
+        chatCache.removeAll()
+        diffCache.removeAll()
+        sessionDrafts.removeAll()
+        for task in attachmentTasks.values { task.cancel() }
+        attachmentTasks.removeAll()
+        composerAttachments.removeAll()
         pendingPrompts = []
         reviewComments = []
         harnesses = []
@@ -282,29 +288,32 @@ extension ClanmanViewModel {
     public func refreshAccount() async {
         #if os(macOS)
         guard let resp = try? await localAPI.remoteHosts() else { return }
-        account = resp.account
+        if account != resp.account { account = resp.account }
         accessToken = resp.access_token
-        accountHosts = resp.hosts
-        tailscaleRunning = resp.tailscale_running ?? false
-        tailscaleLogin = resp.tailscale_login
-        if let url = resp.sync_server_url, !url.isEmpty, account != nil { syncServerURL = url }
+        if accountHosts != resp.hosts { accountHosts = resp.hosts }
+        let tsRunning = resp.tailscale_running ?? false
+        if tailscaleRunning != tsRunning { tailscaleRunning = tsRunning }
+        if tailscaleLogin != resp.tailscale_login { tailscaleLogin = resp.tailscale_login }
+        if let url = resp.sync_server_url, !url.isEmpty, account != nil, syncServerURL != url { syncServerURL = url }
         #else
         guard let token = accessToken, let client = SyncClient(urlString: syncServerURL, token: token) else {
-            account = nil
-            accountHosts = []
+            if account != nil { account = nil }
+            if !accountHosts.isEmpty { accountHosts = [] }
             return
         }
         do {
-            account = try await client.me()
-            accountHosts = try await client.devices()
-            accountError = nil
+            let newAccount = try await client.me()
+            let newHosts = try await client.devices()
+            if account != newAccount { account = newAccount }
+            if accountHosts != newHosts { accountHosts = newHosts }
+            if accountError != nil { accountError = nil }
         } catch {
             if (error as NSError).code == 401 {
                 Keychain.set(nil, for: Self.syncTokenKey)
                 accessToken = nil
-                account = nil
-                accountHosts = []
-            } else {
+                if account != nil { account = nil }
+                if !accountHosts.isEmpty { accountHosts = [] }
+            } else if accountError != error.localizedDescription {
                 accountError = error.localizedDescription
             }
         }
@@ -390,11 +399,22 @@ extension ClanmanViewModel {
             return
         }
         #else
+        if let token = accessToken, let client = SyncClient(urlString: syncServerURL, token: token) {
+            await client.logout()
+        }
         Keychain.set(nil, for: Self.syncTokenKey)
         #endif
+        SettingsSync.shared.reset()
         accessToken = nil
         account = nil
+        let removedIDs = Set(accountHosts.filter { !$0.isTailscale }.map(\.host_id))
         accountHosts.removeAll { !$0.isTailscale }
+        for id in removedIDs {
+            machineClients.removeValue(forKey: id)
+            machinePoll.removeValue(forKey: id)
+            hostCaches.removeValue(forKey: id)
+            machines.removeValue(forKey: id)
+        }
         if currentHost?.kind == .account { fallBackToDefaultHost() }
         showToast("Signed out")
         await refreshAccount()

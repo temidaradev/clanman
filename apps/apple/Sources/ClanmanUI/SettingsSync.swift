@@ -75,6 +75,19 @@ public final class SettingsSync: ObservableObject {
         }
     }
 
+    /// Clears synced metadata on sign-out so a subsequent account sign-in adopts cleanly.
+    func reset() {
+        pushTask?.cancel()
+        pushTask = nil
+        let d = UserDefaults.standard
+        d.removeObject(forKey: Key.lastData)
+        d.removeObject(forKey: Key.appliedAt)
+        d.removeObject(forKey: Key.dirtyAt)
+        lastSyncedAt = nil
+        lastError = nil
+        baseline = Self.canonical(snapshot())
+    }
+
     /// Settings follow the account (signed in to Clanman Connect); otherwise they stay on
     /// this device (on macOS, shared with the other apps on this Mac through the daemon).
     public var isAccountSynced: Bool {

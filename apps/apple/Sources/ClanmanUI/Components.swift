@@ -240,11 +240,15 @@ public func agoText(_ date: Date, now: Date = Date()) -> String {
 }
 
 /// Self-updating short relative time label (ticks every 30s).
-public struct RelativeTimeText: View {
+public struct RelativeTimeText: View, Equatable {
     let date: Date
     @Environment(\.clanTheme) private var t
 
     public init(_ date: Date) { self.date = date }
+
+    public static func == (lhs: RelativeTimeText, rhs: RelativeTimeText) -> Bool {
+        lhs.date == rhs.date
+    }
 
     public var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { ctx in
@@ -253,7 +257,6 @@ public struct RelativeTimeText: View {
                 .foregroundStyle(t.textFaint)
                 .lineLimit(1)
         }
-        .help(date.formatted(date: .abbreviated, time: .shortened))
     }
 }
 

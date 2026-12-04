@@ -99,6 +99,10 @@ extension ClanmanViewModel {
         session.harness == "claude"
     }
 
+    var isSubagentFastPoll: Bool {
+        agentsTabVisible || openSubagent?.isRunning == true
+    }
+
     private var agentsTabVisible: Bool {
         showInspector && inspectorSection == .agents && selectedTab == .sessions
     }
@@ -121,8 +125,11 @@ extension ClanmanViewModel {
         if manual { subagentsLoading = true }
         defer { if manual { subagentsLoading = false } }
         guard let list = try? await boundAPI.listSubagents(sessionID: sessionID), boundAPI === api else { return }
-        if subagents[sessionID] != list { subagents[sessionID] = list }
-        if sessionID == selectedSessionID { subagentsFetchedAt = Date() }
+        let changed = subagents[sessionID] != list
+        if changed { subagents[sessionID] = list }
+        if sessionID == selectedSessionID && (manual || agentsTabVisible || changed) {
+            subagentsFetchedAt = Date()
+        }
     }
 
     /// Lists for every visible Claude session (runs on the ~30s diff-badge loop).

@@ -104,6 +104,9 @@ struct ShellSplit<Main: View, Panel: View>: View {
     private let minMain: Double = 220
     /// Divider thickness (the hairline sits in the middle; the rest is grab area).
     private let grip: CGFloat = 7
+    #if os(macOS)
+    @State private var cursorPushed = false
+    #endif
 
     init(dock: ShellPanelDock, isOpen: Bool,
          @ViewBuilder main: @escaping () -> Main, @ViewBuilder panel: @escaping () -> Panel) {
@@ -117,27 +120,18 @@ struct ShellSplit<Main: View, Panel: View>: View {
         GeometryReader { geo in
             let total = Double(dock == .bottom ? geo.size.height : geo.size.width)
             let size = clamp(liveSize ?? (dock == .bottom ? savedHeight : savedWidth), total: total)
-            if dock == .bottom {
-                VStack(spacing: 0) {
-                    main()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if isOpen {
-                        divider(total: total, current: size)
-                        panel()
-                            .frame(height: CGFloat(size))
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                }
-            } else {
-                HStack(spacing: 0) {
-                    main()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if isOpen {
-                        divider(total: total, current: size)
-                        panel()
-                            .frame(width: CGFloat(size))
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
+            let layout = dock == .bottom ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                main()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isOpen {
+                    divider(total: total, current: size)
+                    panel()
+                        .frame(
+                            width: dock == .right ? CGFloat(size) : nil,
+                            height: dock == .bottom ? CGFloat(size) : nil
+                        )
+                        .transition(.move(edge: dock == .bottom ? .bottom : .trailing).combined(with: .opacity))
                 }
             }
         }
@@ -161,10 +155,18 @@ struct ShellSplit<Main: View, Panel: View>: View {
         .contentShape(Rectangle())
         #if os(macOS)
         .onHover { inside in
-            if inside {
+            if inside && !cursorPushed {
                 (horizontal ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push()
-            } else {
+                cursorPushed = true
+            } else if !inside && cursorPushed {
                 NSCursor.pop()
+                cursorPushed = false
+            }
+        }
+        .onDisappear {
+            if cursorPushed {
+                NSCursor.pop()
+                cursorPushed = false
             }
         }
         #endif

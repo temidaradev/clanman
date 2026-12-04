@@ -126,7 +126,11 @@ struct ContinueOnSheet: View {
             }
         }
         .padding(20)
+        #if os(macOS)
         .frame(width: 460)
+        #else
+        .frame(maxWidth: 460)
+        #endif
         .background(t.surface)
         .presentationBackground(t.surface)
         .interactiveDismissDisabled(move != nil)

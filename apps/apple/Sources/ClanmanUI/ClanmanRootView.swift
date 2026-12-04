@@ -4,9 +4,9 @@ public struct ClanmanRootView: View {
     @StateObject private var vm = ClanmanViewModel.shared
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
-    @ObservedObject private var updater = AppUpdater.shared
     #else
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var compactColumn: NavigationSplitViewColumn = .sidebar
     #endif
 
     public init() {}
@@ -25,11 +25,7 @@ public struct ClanmanRootView: View {
             .focusedSceneObject(vm)
             .task { vm.startPolling() }
             #if os(macOS)
-            .task { updater.checkOnLaunch() }
-            .sheet(isPresented: $updater.showSheet) {
-                UpdateSheet(updater: updater)
-                    .environment(\.clanTheme, vm.theme)
-            }
+            .modifier(UpdateSheetModifier(theme: vm.theme))
             #else
             .onChange(of: horizontalSizeClass, initial: true) { _, size in
                 vm.isCompactLayout = size != .regular
@@ -113,7 +109,7 @@ public struct ClanmanRootView: View {
     #if !os(macOS)
     /// iPhone (and narrow iPad splits): stacked navigation with a sheet inspector.
     private var phoneLayout: some View {
-        NavigationSplitView {
+        NavigationSplitView(preferredCompactColumn: $compactColumn) {
             SidebarView(vm: vm)
                 .toolbar(.hidden, for: .navigationBar)
         } detail: {
@@ -123,6 +119,12 @@ public struct ClanmanRootView: View {
                     InspectorView(vm: vm)
                         .environment(\.clanTheme, vm.theme)
                 }
+        }
+        .onChange(of: vm.selectedSessionID) { _, newID in
+            if newID != nil { compactColumn = .detail }
+        }
+        .onChange(of: vm.selectedTab) { _, _ in
+            compactColumn = .detail
         }
         .sheet(isPresented: $vm.showNewSessionSheet) {
             NewSessionSheet(vm: vm)
@@ -161,6 +163,23 @@ public struct ClanmanRootView: View {
 }
 
 /// Switches the main column between pages.
+#if os(macOS)
+/// Isolates `AppUpdater` observation so download progress ticks never redraw `ClanmanRootView`.
+private struct UpdateSheetModifier: ViewModifier {
+    let theme: ClanmanTheme
+    @ObservedObject private var updater = AppUpdater.shared
+
+    func body(content: Content) -> some View {
+        content
+            .task { updater.checkOnLaunch() }
+            .sheet(isPresented: $updater.showSheet) {
+                UpdateSheet(updater: updater)
+                    .environment(\.clanTheme, theme)
+            }
+    }
+}
+#endif
+
 struct MainContentView: View {
     @ObservedObject var vm: ClanmanViewModel
 

@@ -21,6 +21,9 @@ final class PTYConnection: ObservableObject {
     weak var terminal: TerminalView?
     private var task: URLSessionWebSocketTask?
     private var loop: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
+    private var pendingBytes: [UInt8] = []
     private var size: (cols: Int, rows: Int)?
 
     init(url: URL) {
@@ -35,6 +38,11 @@ final class PTYConnection: ObservableObject {
     func stop() {
         loop?.cancel()
         loop = nil
+        pingTask?.cancel()
+        pingTask = nil
+        flushTask?.cancel()
+        flushTask = nil
+        pendingBytes.removeAll(keepingCapacity: false)
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
     }
@@ -46,7 +54,15 @@ final class PTYConnection: ObservableObject {
     }
 
     func send(_ bytes: ArraySlice<UInt8>) {
-        task?.send(.data(Data(bytes))) { _ in }
+        guard let ws = task else { return }
+        ws.send(.data(Data(bytes))) { [weak self, weak ws] err in
+            guard err != nil else { return }
+            Task { @MainActor in
+                if self?.task === ws {
+                    ws?.cancel(with: .abnormalClosure, reason: nil)
+                }
+            }
+        }
     }
 
     func resize(cols: Int, rows: Int) {
@@ -61,6 +77,29 @@ final class PTYConnection: ObservableObject {
         task.send(.string("{\"type\":\"resize\",\"cols\":\(size.cols),\"rows\":\(size.rows)}")) { _ in }
     }
 
+    /// Coalesces rapid bursts of terminal frames (~12ms) into one CoreText layout pass.
+    private func enqueueBytes(_ data: Data) {
+        pendingBytes.append(contentsOf: data)
+        if pendingBytes.count >= 65_536 {
+            flushNow()
+            return
+        }
+        guard flushTask == nil else { return }
+        flushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000)
+            self?.flushNow()
+        }
+    }
+
+    private func flushNow() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pendingBytes.isEmpty else { return }
+        let batch = pendingBytes
+        pendingBytes.removeAll(keepingCapacity: true)
+        terminal?.feed(byteArray: batch[...])
+    }
+
     private func run() async {
         var attempt = 0
         while !Task.isCancelled {
@@ -70,6 +109,20 @@ final class PTYConnection: ObservableObject {
             task = ws
             ws.resume()
             sendResize(on: ws)
+            pingTask?.cancel()
+            pingTask = Task { [weak ws] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard !Task.isCancelled, let ws else { break }
+                    let alive = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        ws.sendPing { err in cont.resume(returning: err == nil) }
+                    }
+                    if !alive {
+                        ws.cancel(with: .abnormalClosure, reason: nil)
+                        break
+                    }
+                }
+            }
             do {
                 while !Task.isCancelled {
                     let message = try await ws.receive()
@@ -79,10 +132,12 @@ final class PTYConnection: ObservableObject {
                     }
                     switch message {
                     case let .data(data):
-                        terminal?.feed(byteArray: ArraySlice([UInt8](data)))
+                        enqueueBytes(data)
                     case let .string(text):
                         // Control messages are JSON; anything else is terminal output.
-                        if !text.hasPrefix("{\"type\"") { terminal?.feed(text: text) }
+                        if !text.hasPrefix("{\"type\"") {
+                            enqueueBytes(Data(text.utf8))
+                        }
                     @unknown default:
                         break
                     }
@@ -90,6 +145,9 @@ final class PTYConnection: ObservableObject {
             } catch {
                 // Fall through to reconnect.
             }
+            flushNow()
+            pingTask?.cancel()
+            pingTask = nil
             ws.cancel(with: .goingAway, reason: nil)
             if Task.isCancelled { break }
             attempt += 1
@@ -105,6 +163,7 @@ final class PTYConnection: ObservableObject {
 struct RemoteTerminalView: View {
     let theme: ClanmanTheme
     @StateObject private var connection: PTYConnection
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(SettingsKey.terminalFontSize) private var fontSize = SettingsDefault.terminalFontSize
     @AppStorage(SettingsKey.terminalFontFamily) private var fontFamily = ""
     @AppStorage(SettingsKey.optionAsMeta) private var optionAsMeta = true
@@ -125,6 +184,11 @@ struct RemoteTerminalView: View {
             .overlay { overlay }
             .onAppear { connection.start() }
             .onDisappear { connection.stop() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, connection.state != .connected {
+                    connection.reconnectNow()
+                }
+            }
             .animation(.snappy(duration: 0.2), value: connection.state)
     }
 

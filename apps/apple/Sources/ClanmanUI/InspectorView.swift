@@ -241,9 +241,10 @@ struct PatchViewer: View {
     let onClose: () -> Void
     @Environment(\.clanTheme) private var t
     @State private var commentingIndex: Int?
-    @State private var commentText = ""
+    @State private var parsedLines: [NumberedPatchLine] = []
 
     var body: some View {
+        let commentsByLine = Dictionary(grouping: comments, by: \.line)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text")
@@ -262,27 +263,33 @@ struct PatchViewer: View {
             .frame(height: 34)
             .overlay(alignment: .bottom) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
 
-            if let patch {
-                let lines = NumberedPatchLine.parse(patch)
+            if patch != nil {
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                        ForEach(Array(parsedLines.enumerated()), id: \.offset) { index, line in
+                            let lineComments = line.number.flatMap { commentsByLine[$0] } ?? []
                             PatchLine(
                                 line: line.text,
                                 number: line.number,
-                                hasComment: line.number.map { n in comments.contains { $0.line == n } } ?? false,
+                                hasComment: !lineComments.isEmpty,
                                 onAdd: onComment == nil || line.number == nil ? nil : {
-                                    commentText = ""
                                     commentingIndex = index
                                 }
                             )
-                            if let n = line.number {
-                                ForEach(comments.filter { $0.line == n }) { c in
+                            if !lineComments.isEmpty {
+                                ForEach(lineComments) { c in
                                     commentNote(c)
                                 }
                             }
                             if commentingIndex == index, let n = line.number {
-                                commentEditor(line: n)
+                                PatchCommentEditor(
+                                    line: n,
+                                    onCommit: { text in
+                                        onComment?(n, text)
+                                        commentingIndex = nil
+                                    },
+                                    onCancel: { commentingIndex = nil }
+                                )
                             }
                         }
                     }
@@ -296,6 +303,9 @@ struct PatchViewer: View {
             }
         }
         .onChange(of: path) { _, _ in commentingIndex = nil }
+        .onChange(of: patch, initial: true) { _, newPatch in
+            parsedLines = newPatch.map { NumberedPatchLine.parse($0) } ?? []
+        }
     }
 
     private func commentNote(_ c: ReviewComment) -> some View {
@@ -312,36 +322,43 @@ struct PatchViewer: View {
         .padding(.vertical, 3)
         .frame(width: 320, alignment: .leading)
     }
+}
 
-    private func commentEditor(line: Int) -> some View {
+/// Isolated comment input so typing never re-evaluates `PatchViewer.body` or its diff lines.
+private struct PatchCommentEditor: View {
+    let line: Int
+    let onCommit: (String) -> Void
+    let onCancel: () -> Void
+    @Environment(\.clanTheme) private var t
+    @State private var commentText = ""
+
+    var body: some View {
         HStack(spacing: 6) {
             TextField("", text: $commentText, prompt: Text("Comment on line \(line)…").foregroundStyle(t.textFaint))
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(t.text)
                 .focusEffectDisabled()
-                .onSubmit { commit(line: line) }
-                .onKeyPress(.escape) { commentingIndex = nil; return .handled }
+                .onSubmit { submit() }
+                .onKeyPress(.escape) { onCancel(); return .handled }
                 .padding(.horizontal, 8)
                 .frame(height: 28)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(t.panel))
                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(t.accent))
                 .frame(width: 220)
-            Button("Add") { commit(line: line) }
+            Button("Add") { submit() }
                 .buttonStyle(ClanButtonStyle(.primary, height: 26))
                 .disabled(commentText.trimmingCharacters(in: .whitespaces).isEmpty)
-            IconButton("xmark", help: "Cancel") { commentingIndex = nil }
+            IconButton("xmark", help: "Cancel", action: onCancel)
         }
         .padding(.leading, 44)
         .padding(.vertical, 6)
     }
 
-    private func commit(line: Int) {
+    private func submit() {
         let text = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        onComment?(line, text)
-        commentText = ""
-        commentingIndex = nil
+        onCommit(text)
     }
 }
 

@@ -152,19 +152,32 @@ enum TerminalFonts {
         #endif
     }
 
-    /// Installed fixed-pitch font families, sorted.
+    private static let familiesLock = NSLock()
+    private static var cachedFamilies: [String]?
+
+    /// Installed fixed-pitch font families, sorted (cached after first scan).
     static func monospacedFamilies() -> [String] {
+        familiesLock.lock()
+        if let cached = cachedFamilies {
+            familiesLock.unlock()
+            return cached
+        }
+        familiesLock.unlock()
         #if os(macOS)
         let names = NSFontManager.shared.availableFontNames(with: .fixedPitchFontMask) ?? []
         let families = Set(names.compactMap { NSFont(name: $0, size: 12)?.familyName })
-        return families.filter { !$0.hasPrefix(".") }.sorted()
+        let result = families.filter { !$0.hasPrefix(".") }.sorted()
         #else
-        return UIFont.familyNames.filter { family in
+        let result = UIFont.familyNames.filter { family in
             guard let name = UIFont.fontNames(forFamilyName: family).first,
                   let font = UIFont(name: name, size: 12) else { return false }
             return font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace)
         }.sorted()
         #endif
+        familiesLock.lock()
+        cachedFamilies = result
+        familiesLock.unlock()
+        return result
     }
 }
 
@@ -198,7 +211,7 @@ enum Keychain {
         guard let value, let data = value.data(using: .utf8) else { return }
         var add = base
         add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(add as CFDictionary, nil)
     }
 }

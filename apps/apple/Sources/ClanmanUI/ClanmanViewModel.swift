@@ -109,6 +109,13 @@ public struct ReviewComment: Identifiable, Equatable {
     public var label: String { "\(path):\(line)" }
 }
 
+/// Draft restored into the composer after a failed send.
+public struct RestoredDraft: Equatable {
+    public let sessionID: String
+    public let text: String
+    public let nonce: Int
+}
+
 @MainActor
 public final class ClanmanViewModel: ObservableObject {
     /// One model per app: the main window(s) and the Settings window share it.
@@ -157,7 +164,15 @@ public final class ClanmanViewModel: ObservableObject {
     @Published public var orchestrations: [Orchestration] = []
     @Published public var selectedOrch: OrchestrationDetail?
 
-    @Published public var chatPrompt = ""
+    /// Non-published per-session composer drafts (the composer owns live `@State` text so
+    /// keystrokes never trigger `ClanmanViewModel.objectWillChange` across the app).
+    public var chatPrompt = ""
+    var sessionDrafts: [String: String] = [:]
+    @Published public var restoredDraft: RestoredDraft?
+    private var restoreDraftNonce = 0
+    /// In-memory per-session chat/diff caches for instant (0ms) session switching.
+    var chatCache: [String: SessionChatSnapshot] = [:]
+    var diffCache: [String: GitDiffSummary] = [:]
     @Published public var pendingPrompts: [PendingPrompt] = []
     /// Bumped whenever the user sends a prompt so the transcript scrolls to the bottom.
     @Published public var chatScrollRequest = 0
@@ -396,22 +411,22 @@ public final class ClanmanViewModel: ObservableObject {
             }
         }
         if subagentTask == nil {
-            // Ticks every second; fetches the selected session's subagents every ~4s while
-            // the Agents tab is visible and every ~15s otherwise.
+            // Refreshes the selected session's subagents every ~4s while the Agents tab is
+            // visible (or a running subagent is open) and every ~15s otherwise.
             subagentTask = Task { [weak self] in
                 while !Task.isCancelled {
                     await self?.subagentTick()
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    let fast = self?.isSubagentFastPoll == true
+                    try? await Task.sleep(nanoseconds: fast ? 4_000_000_000 : 8_000_000_000)
                 }
             }
         }
         if machinesTask == nil {
-            // Ticks every second; each other machine is refreshed every ~15s (backing off
-            // while it's unreachable). The bound machine rides on the main loop.
+            // Refreshes other machines every ~15s (backing off while unreachable).
             machinesTask = Task { [weak self] in
                 while !Task.isCancelled {
                     self?.machinesTick()
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
                 }
             }
         }
@@ -600,32 +615,88 @@ public final class ClanmanViewModel: ObservableObject {
             return
         }
         let boundAPI = api
-        let online = await boundAPI.health()
+        let captured = selectedSessionID
+
+        // Fetch sessions + active session chat & diff concurrently (eliminates serial waterfall).
+        async let sessionsReq: [ClanmanSession]? = try? boundAPI.listSessions()
+        async let chatReq: SessionChatSnapshot? = {
+            guard let captured else { return nil }
+            return try? await boundAPI.sessionChat(id: captured)
+        }()
+        async let diffReq: GitDiffSummary? = {
+            guard let captured else { return nil }
+            return try? await boundAPI.sessionDiff(id: captured)
+        }()
+
+        let list = await sessionsReq
         guard boundAPI === api else { return } // host switched mid-flight
+
+        let online: Bool
+        if list != nil {
+            online = true
+        } else {
+            online = await boundAPI.health()
+            guard boundAPI === api else { return }
+        }
         if daemonOnline != online { daemonOnline = online }
         if !didFirstRefresh { didFirstRefresh = true }
         noteHealth(online)
         guard online else { return }
 
-        if let list = try? await api.listSessions(), boundAPI === api {
+        if let list {
             seedLastViewed(for: list)
             processStatusTransitions(list)
             if list != sessions { sessions = list }
         }
+
+        if let captured, selectedSessionID == captured {
+            if let chat = await chatReq, boundAPI === api, selectedSessionID == captured {
+                cacheChat(chat)
+                if chat != activeChat { activeChat = chat }
+                reconcilePending(with: chat)
+                updateWorkingClock()
+                noteSubagentToolTurns(in: chat)
+            }
+            if let diff = await diffReq, boundAPI === api, selectedSessionID == captured {
+                cacheDiff(diff, for: captured)
+                if diff != activeDiff { activeDiff = diff }
+                let stat = DiffStat(insertions: diff.files.reduce(0) { $0 + $1.insertions },
+                                    deletions: diff.files.reduce(0) { $0 + $1.deletions })
+                if diffStats[captured] != stat { diffStats[captured] = stat }
+            }
+            // Only bump lastViewed when the session actually had newer activity (avoids
+            // thrashing UserDefaults + SettingsSync every 10 seconds while idle).
+            if selectedTab == .sessions, isAppActive,
+               let activity = selectedSession?.lastActivityDate {
+                let key = hostKey(captured)
+                let recorded = lastViewed[key]
+                if recorded == nil || activity > recorded! {
+                    markViewed(captured, at: activity)
+                }
+            }
+        }
+
         if lastStaticFetch.map({ Date().timeIntervalSince($0) > 15 }) ?? true {
             lastStaticFetch = Date()
-            if let hs = try? await boundAPI.listHarnesses(), boundAPI === api { harnesses = hs }
-            if let ps = try? await boundAPI.listProfiles(), boundAPI === api { profiles = ps }
-            if let cp = try? await boundAPI.cliproxyStatus(), boundAPI === api {
-                cliproxy = cp
+            async let hsReq = try? boundAPI.listHarnesses()
+            async let psReq = try? boundAPI.listProfiles()
+            async let cpReq = try? boundAPI.cliproxyStatus()
+            async let osReq = try? boundAPI.listOrchestrations()
+            let (hs, ps, cp, os) = await (hsReq, psReq, cpReq, osReq)
+            guard boundAPI === api else { return }
+            if let hs, hs != harnesses { harnesses = hs }
+            if let ps, ps != profiles { profiles = ps }
+            if let cp {
+                if cp != cliproxy { cliproxy = cp }
                 if !hydratedProxy {
                     proxyURL = cp.base_url
                     hydratedProxy = true
                 }
             }
-            if let os = try? await boundAPI.listOrchestrations(), boundAPI === api {
-                orchestrations = os
-                if let first = os.first, let detail = try? await boundAPI.getOrchestration(id: first.id), boundAPI === api {
+            if let os {
+                if os != orchestrations { orchestrations = os }
+                if let first = os.first, let detail = try? await boundAPI.getOrchestration(id: first.id),
+                   boundAPI === api, detail != selectedOrch {
                     selectedOrch = detail
                 }
             }
@@ -640,24 +711,42 @@ public final class ClanmanViewModel: ObservableObject {
         if selectedSessionID == nil, let first = Self.sidebarOrder(sessions).first {
             selectSession(first, switchTab: false)
         }
+    }
 
-        if let sid = selectedSessionID {
-            let captured = sid
-            if selectedTab == .sessions, isAppActive,
-               lastViewed[hostKey(captured)].map({ Date().timeIntervalSince($0) > 10 }) ?? true {
-                markViewed(captured)
-            }
-            if let chat = try? await boundAPI.sessionChat(id: captured), boundAPI === api, selectedSessionID == captured {
-                if chat != activeChat { activeChat = chat }
-                reconcilePending(with: chat)
-                updateWorkingClock()
-                noteSubagentToolTurns(in: chat)
-            }
-            if let diff = try? await boundAPI.sessionDiff(id: captured), boundAPI === api, selectedSessionID == captured {
-                if diff != activeDiff { activeDiff = diff }
-                diffStats[captured] = DiffStat(insertions: diff.files.reduce(0) { $0 + $1.insertions },
-                                               deletions: diff.files.reduce(0) { $0 + $1.deletions })
-            }
+    private func cacheChat(_ chat: SessionChatSnapshot) {
+        if chatCache.count >= 20, chatCache[chat.session_id] == nil, let victim = chatCache.keys.first {
+            chatCache.removeValue(forKey: victim)
+        }
+        chatCache[chat.session_id] = chat
+    }
+
+    private func cacheDiff(_ diff: GitDiffSummary, for sessionID: String) {
+        if diffCache.count >= 20, diffCache[sessionID] == nil, let victim = diffCache.keys.first {
+            diffCache.removeValue(forKey: victim)
+        }
+        diffCache[sessionID] = diff
+    }
+
+    /// Fast targeted fetch for just the newly selected session's chat and diff in parallel.
+    func refreshSelectedSession(_ sessionID: String) async {
+        let boundAPI = api
+        async let chatReq: SessionChatSnapshot? = try? boundAPI.sessionChat(id: sessionID)
+        async let diffReq: GitDiffSummary? = try? boundAPI.sessionDiff(id: sessionID)
+        let (chat, diff) = await (chatReq, diffReq)
+        guard boundAPI === api, selectedSessionID == sessionID else { return }
+        if let chat {
+            cacheChat(chat)
+            if chat != activeChat { activeChat = chat }
+            reconcilePending(with: chat)
+            updateWorkingClock()
+            noteSubagentToolTurns(in: chat)
+        }
+        if let diff {
+            cacheDiff(diff, for: sessionID)
+            if diff != activeDiff { activeDiff = diff }
+            let stat = DiffStat(insertions: diff.files.reduce(0) { $0 + $1.insertions },
+                                deletions: diff.files.reduce(0) { $0 + $1.deletions })
+            if diffStats[sessionID] != stat { diffStats[sessionID] = stat }
         }
     }
 
@@ -704,8 +793,8 @@ public final class ClanmanViewModel: ObservableObject {
         markViewed(session.id)
         if changed {
             showModelPicker = false
-            activeChat = nil
-            activeDiff = nil
+            activeChat = chatCache[session.id]
+            activeDiff = diffCache[session.id]
             selectedDiffFile = nil
             activeFilePatch = nil
             workingStartedAt = nil
@@ -717,22 +806,24 @@ public final class ClanmanViewModel: ObservableObject {
             } else {
                 displayMode = .terminal
             }
-            Task { await refreshAll() }
+            Task { await refreshSelectedSession(session.id) }
         }
     }
 
     /// Fetches the usage overview. `force` asks the daemon to recompute instead of serving its cache.
     public func refreshUsage(force: Bool = false) async {
         if usageLoading || currentHost == nil { return }
+        let boundAPI = api
         usageLoading = true
         lastUsageAttempt = Date()
         defer { usageLoading = false }
         do {
-            let u = try await api.usageOverview(refresh: force)
-            usage = u
+            let u = try await boundAPI.usageOverview(refresh: force)
+            guard boundAPI === api else { return }
+            if u != usage { usage = u }
             usageFetchedAt = Date()
         } catch {
-            if force { showToast("Couldn't refresh usage: \(error.localizedDescription)", error: true) }
+            if force, boundAPI === api { showToast("Couldn't refresh usage: \(error.localizedDescription)", error: true) }
         }
     }
 
@@ -743,10 +834,11 @@ public final class ClanmanViewModel: ObservableObject {
         if modelCatalogLoading { return }
         if !force, !modelCatalog.isEmpty, let at = modelCatalogFetchedAt, Date().timeIntervalSince(at) < 60 { return }
         guard daemonOnline || !didFirstRefresh else { return }
+        let boundAPI = api
         modelCatalogLoading = true
         defer { modelCatalogLoading = false }
-        if let catalog = try? await api.listModels() {
-            modelCatalog = catalog.groups
+        if let catalog = try? await boundAPI.listModels(), boundAPI === api {
+            if catalog.groups != modelCatalog { modelCatalog = catalog.groups }
             modelCatalogFetchedAt = Date()
         }
     }
@@ -796,7 +888,6 @@ public final class ClanmanViewModel: ObservableObject {
             applyMachineSessionUpdate(session, optimistic: optimistic, hostID: hid, fields: fields, failure: failure)
             return
         }
-        let previous = sessions
         if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i] = optimistic }
         let boundAPI = api
         Task {
@@ -807,7 +898,9 @@ public final class ClanmanViewModel: ObservableObject {
                 await refreshAll()
             } catch {
                 guard boundAPI === api else { return }
-                sessions = previous
+                if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                    sessions[i] = session
+                }
                 let busy = (error as NSError).code == 409
                 if let failure {
                     showToast("\(failure): \(error.localizedDescription)", error: true)
@@ -860,9 +953,10 @@ public final class ClanmanViewModel: ObservableObject {
 
     /// Synchronously takes the composer text (so double-submits are no-ops), shows it
     /// optimistically, and sends it in the background. Pending review comments are prepended.
-    public func submitChatPrompt() {
+    public func submitChatPrompt(_ rawText: String? = nil) {
         guard let sid = selectedSessionID else { return }
-        let trimmed = chatPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceText = rawText ?? chatPrompt
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let comments = visibleReviewComments
         let attachments = visibleComposerAttachments
         guard !trimmed.isEmpty || !comments.isEmpty || !attachments.isEmpty else { return }
@@ -877,6 +971,7 @@ public final class ClanmanViewModel: ObservableObject {
             reviewComments.removeAll { $0.sessionID == sid }
         }
         chatPrompt = ""
+        sessionDrafts[sid] = ""
         composerAttachments.removeAll { $0.sessionID == sid }
         let baseUserTurns = activeChat?.session_id == sid
             ? (activeChat?.turns.filter { $0.role == "user" }.count ?? 0)
@@ -896,12 +991,15 @@ public final class ClanmanViewModel: ObservableObject {
             let paths = try await uploadedPaths(for: attachments)
             try await client.sendPrompt(id: pending.sessionID, prompt: pending.text, attachments: paths)
             forgetUploads(attachments)
-            await refreshAll()
+            await refreshSelectedSession(pending.sessionID)
         } catch {
             pendingPrompts.removeAll { $0.id == pending.id }
             updateWorkingClock()
-            if selectedSessionID == pending.sessionID && chatPrompt.isEmpty {
-                chatPrompt = pending.text // give the text back so nothing is lost
+            if (sessionDrafts[pending.sessionID] ?? "").isEmpty {
+                sessionDrafts[pending.sessionID] = pending.text
+                chatPrompt = pending.text
+                restoreDraftNonce += 1
+                restoredDraft = RestoredDraft(sessionID: pending.sessionID, text: pending.text, nonce: restoreDraftNonce)
             }
             restoreAttachments(attachments)
             showToast("Couldn't send prompt: \(error.localizedDescription)", error: true)
@@ -1073,11 +1171,22 @@ public final class ClanmanViewModel: ObservableObject {
             try await target.api.killSession(id: session.id, removeWorktree: removeWorktree)
         } catch {
             showToast("Couldn't end \(session.name): \(error.localizedDescription)", error: true)
+            return
         }
+        chatCache.removeValue(forKey: session.id)
+        diffCache.removeValue(forKey: session.id)
+        sessionDrafts.removeValue(forKey: session.id)
+        for att in composerAttachments where att.sessionID == session.id {
+            attachmentTasks[att.id]?.cancel()
+            attachmentTasks.removeValue(forKey: att.id)
+        }
+        composerAttachments.removeAll { $0.sessionID == session.id }
         if selectedSessionID == session.id {
             selectedSessionID = nil
             activeChat = nil
             activeDiff = nil
+            selectedDiffFile = nil
+            activeFilePatch = nil
             closeSubagent()
         }
         await refreshAfterChange(onHost: target.hostID)
@@ -1086,10 +1195,15 @@ public final class ClanmanViewModel: ObservableObject {
     public func loadPatch(for path: String) async {
         guard let sid = selectedSessionID else { return }
         selectedDiffFile = path
+        activeFilePatch = nil
         let boundAPI = api
-        if let patch = try? await boundAPI.sessionFilePatch(id: sid, path: path), boundAPI === api,
-           selectedSessionID == sid, selectedDiffFile == path {
+        do {
+            let patch = try await boundAPI.sessionFilePatch(id: sid, path: path)
+            guard boundAPI === api, selectedSessionID == sid, selectedDiffFile == path else { return }
             activeFilePatch = patch
+        } catch {
+            guard boundAPI === api, selectedSessionID == sid, selectedDiffFile == path else { return }
+            activeFilePatch = GitFilePatch(path: path, patch: "Couldn't load patch: \(error.localizedDescription)")
         }
     }
 
@@ -1142,7 +1256,7 @@ public enum HarnessStyle {
         case "codex": return "chevron.left.forwardslash.chevron.right"
         case "agy": return "atom"
         case "autolith": return "cube"
-        case "opencode": return "curlybraces"
+        case "opencode", "open_code": return "curlybraces"
         default: return "terminal"
         }
     }
@@ -1153,7 +1267,7 @@ public enum HarnessStyle {
         case "codex": return "Codex"
         case "agy": return "Antigravity"
         case "autolith": return "Autolith"
-        case "opencode": return "OpenCode"
+        case "opencode", "open_code": return "OpenCode"
         default: return binary.capitalized
         }
     }

@@ -196,21 +196,22 @@ struct WorkingIndicator: View {
     private static let frameInterval = 0.12
 
     var body: some View {
+        let mirrored = settings.mirrorAgentStatus ? Self.split(activity) : nil
+        let cleanedAgentTip = settings.mirrorAgentStatus ? agentTip.flatMap(Self.cleanTip) : nil
         TimelineView(.periodic(from: startedAt, by: Self.frameInterval)) { ctx in
             let elapsed = max(0, ctx.date.timeIntervalSince(startedAt))
-            content(elapsed: elapsed)
+            content(elapsed: elapsed, mirrored: mirrored, cleanedAgentTip: cleanedAgentTip)
         }
     }
 
-    private func content(elapsed: TimeInterval) -> some View {
+    private func content(elapsed: TimeInterval, mirrored: (head: String, tail: String?)?, cleanedAgentTip: String?) -> some View {
+        let safeSeed = seed & Int.max
         let verbs = settings.effectiveVerbs
-        let verb = verbs[abs(seed) % verbs.count]
+        let verb = verbs[safeSeed % verbs.count]
         let tint = settings.colorToken.color(t)
         // Gentle 2s breathing for the verb text.
         let pulse = 0.78 + 0.22 * (0.5 + 0.5 * sin(elapsed * .pi))
         let tips = settings.tips
-        let mirrored = settings.mirrorAgentStatus ? Self.split(activity) : nil
-        let agentTip = settings.mirrorAgentStatus ? agentTip.flatMap(Self.cleanTip) : nil
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -239,10 +240,10 @@ struct WorkingIndicator: View {
                     }
                 }
             }
-            if let agentTip {
-                tipLine(agentTip)
+            if let cleanedAgentTip {
+                tipLine(cleanedAgentTip)
             } else if settings.showTips, !tips.isEmpty {
-                tipLine(tips[(abs(seed) + Int(elapsed / Double(max(1, settings.tipInterval)))) % tips.count])
+                tipLine(tips[(safeSeed + Int(elapsed / Double(max(1, settings.tipInterval)))) % tips.count])
             }
         }
         .accessibilityElement(children: .combine)
@@ -321,8 +322,7 @@ struct SpinnerGlyph: View {
                 Text(frames[Int(elapsed / 0.12) % frames.count])
                     .font(.system(size: size, weight: .semibold, design: .monospaced))
                     .foregroundStyle(color)
-                    .frame(minWidth: size + 2, alignment: .center)
-                    .fixedSize()
+                    .frame(width: size + 8, height: size + 2, alignment: .center)
             }
         }
     }
@@ -465,14 +465,20 @@ public struct ChatSettingsView: View {
                     "Verbs",
                     hint: "One per line. A random one is picked for each turn.",
                     text: $verbsText
-                ) { settings.verbs = WorkingIndicatorSettings.parseLines($0) }
+                ) {
+                    let parsed = WorkingIndicatorSettings.parseLines($0)
+                    if parsed != settings.verbs { settings.verbs = parsed }
+                }
 
                 if settings.showTips {
                     listEditor(
                         "Tips",
                         hint: "One per line. Rotates every \(settings.tipInterval) seconds.",
                         text: $tipsText
-                    ) { settings.tips = WorkingIndicatorSettings.parseLines($0) }
+                    ) {
+                        let parsed = WorkingIndicatorSettings.parseLines($0)
+                        if parsed != settings.tips { settings.tips = parsed }
+                    }
                 }
 
                 HStack {
@@ -537,7 +543,11 @@ public struct ChatSettingsView: View {
                 .frame(height: 130)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(t.panel))
                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(t.borderStrong))
-                .onChange(of: text.wrappedValue) { _, new in onCommit(new) }
+                .task(id: text.wrappedValue) {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard !Task.isCancelled else { return }
+                    onCommit(text.wrappedValue)
+                }
             Text(hint).font(.system(size: 11)).foregroundStyle(t.textFaint)
         }
     }

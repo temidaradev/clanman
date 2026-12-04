@@ -290,9 +290,12 @@ struct AttachButton: View {
         Menu {
             Button("Choose Files…", systemImage: "folder") { showImporter = true }
             Button("Photo Library…", systemImage: "photo.on.rectangle") { showPhotos = true }
-            if UIPasteboard.general.hasImages {
-                Button("Paste Image", systemImage: "doc.on.clipboard") {
-                    vm.addAttachments(PasteboardAttachments.readImages())
+            Button("Paste Image", systemImage: "doc.on.clipboard") {
+                let imgs = PasteboardAttachments.readImages()
+                if imgs.isEmpty {
+                    vm.showToast("No image on clipboard.")
+                } else {
+                    vm.addAttachments(imgs)
                 }
             }
         } label: { label }

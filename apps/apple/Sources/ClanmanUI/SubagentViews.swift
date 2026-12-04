@@ -131,7 +131,7 @@ struct AgentsPanel: View {
     private func header(_ session: ClanmanSession) -> some View {
         HStack(spacing: 6) {
             if let fetched = vm.subagentsFetchedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                TimelineView(.periodic(from: .now, by: 15)) { ctx in
                     Text("Updated \(agoText(fetched, now: ctx.date))")
                         .font(ClanFont.meta.monospacedDigit())
                         .foregroundStyle(t.textFaint)
