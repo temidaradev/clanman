@@ -83,6 +83,7 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
     var model by remember { mutableStateOf(defaults.newSessionModel) }
     var name by remember { mutableStateOf("") }
     var useWorktree by remember { mutableStateOf(false) }
+    var skipPermissions by remember { mutableStateOf(false) }
     var branch by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -244,6 +245,10 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                     }
                     ClanSwitch(useWorktree, { useWorktree = it })
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Dangerously skip permissions", modifier = Modifier.weight(1f), color = c.text, style = ClanType.body)
+                    ClanSwitch(skipPermissions, { skipPermissions = it })
+                }
                 if (useWorktree) {
                     ClanTextField(value = branch, onValueChange = { branch = it }, placeholder = "Branch (optional)", mono = true)
                 }
@@ -280,6 +285,7 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
                                 profileId = profile,
                                 modelOverride = model.trim().ifBlank { null },
                                 useWorktree = useWorktree,
+                                skipPermissions = skipPermissions,
                                 worktreeBranch = branch.trim().ifBlank { null }.takeIf { useWorktree },
                                 initialPrompt = prompt.trim().ifBlank { null },
                             )

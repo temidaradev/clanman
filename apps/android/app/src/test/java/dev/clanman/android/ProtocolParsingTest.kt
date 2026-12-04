@@ -62,12 +62,12 @@ class ProtocolParsingTest {
     }
 
     @Test
-    fun encodesCreateRequestWithWorktreeFlag() {
+    fun encodesCreateRequestWithSessionOptions() {
         val json = ClanJson.encodeToString(
             CreateSessionRequest.serializer(),
             CreateSessionRequest(workspacePath = "/p/app", harness = "claude"),
         )
-        assertEquals("""{"workspace_path":"/p/app","harness":"claude","use_worktree":false}""", json)
+        assertEquals("""{"workspace_path":"/p/app","harness":"claude","use_worktree":false,"skip_permissions":false}""", json)
     }
 
     @Test

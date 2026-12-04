@@ -314,6 +314,9 @@ struct NewSessionSheet: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(t.panel))
+            Toggle("Dangerously skip permissions", isOn: $vm.newSkipPermissions)
+                .toggleStyle(.switch)
+                .tint(t.accent)
         }
     }
 

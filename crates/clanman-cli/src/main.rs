@@ -49,6 +49,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         worktree: bool,
+        /// Skip harness permission prompts for this session
+        #[arg(long)]
+        skip_permissions: bool,
         #[arg(long)]
         branch: Option<String>,
         #[arg(long)]
@@ -231,6 +234,7 @@ async fn main() -> Result<()> {
             profile,
             model,
             worktree,
+            skip_permissions,
             branch,
             prompt,
             attach,
@@ -244,6 +248,7 @@ async fn main() -> Result<()> {
                     model_override: model,
                     use_worktree: worktree,
                     worktree_branch: branch,
+                    skip_permissions: Some(skip_permissions),
                     initial_prompt: prompt,
                     resume_conversation: None,
                 })

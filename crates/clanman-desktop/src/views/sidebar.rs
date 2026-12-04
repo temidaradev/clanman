@@ -1030,6 +1030,7 @@ impl ClanmanApp {
     }
 
     pub fn open_new_session(&mut self, cx: &mut Context<Self>) {
+        self.new_sess_skip_permissions = false;
         self.show_new_session_panel = true;
         self.launch_error = None;
         // Focus moves to the dialog on the next render (which has the window), so

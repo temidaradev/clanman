@@ -663,6 +663,7 @@ public final class ClanmanAPI: @unchecked Sendable {
         profileId: String,
         modelOverride: String?,
         useWorktree: Bool,
+        skipPermissions: Bool = false,
         initialPrompt: String? = nil
     ) async throws -> ClanmanSession {
         var body: [String: Any] = [
@@ -670,6 +671,7 @@ public final class ClanmanAPI: @unchecked Sendable {
             "harness": harness,
             "profile_id": profileId,
             "use_worktree": useWorktree,
+            "skip_permissions": skipPermissions,
         ]
         if let name, !name.isEmpty { body["name"] = name }
         if let modelOverride, !modelOverride.isEmpty { body["model_override"] = modelOverride }

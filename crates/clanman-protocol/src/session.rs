@@ -62,6 +62,8 @@ pub struct Session {
     pub harness: HarnessKind,
     pub profile_id: Option<String>,
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: Option<bool>,
     pub status: SessionStatus,
     pub created_at: DateTime<Utc>,
     pub last_activity_at: DateTime<Utc>,
@@ -80,6 +82,8 @@ pub struct CreateSessionRequest {
     pub harness: HarnessKind,
     pub profile_id: Option<String>,
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: Option<bool>,
     #[serde(default)]
     pub use_worktree: bool,
     pub worktree_branch: Option<String>,

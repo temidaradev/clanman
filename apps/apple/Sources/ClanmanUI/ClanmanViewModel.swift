@@ -187,6 +187,7 @@ public final class ClanmanViewModel: ObservableObject {
     @Published public var newModel = ""
     @Published public var newInitialPrompt = ""
     @Published public var newWorktree = false
+    @Published public var newSkipPermissions = false
     @Published public var launchError: String?
 
     // CLIProxy form
@@ -543,6 +544,7 @@ public final class ClanmanViewModel: ObservableObject {
             newHarness = first.binary
         }
         launchError = nil
+        newSkipPermissions = false
         showNewSessionSheet = true
     }
 
@@ -1036,6 +1038,7 @@ public final class ClanmanViewModel: ObservableObject {
                 profileId: newProfile,
                 modelOverride: newModel,
                 useWorktree: newWorktree,
+                skipPermissions: newSkipPermissions,
                 initialPrompt: newInitialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             let defaults = UserDefaults.standard

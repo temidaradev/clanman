@@ -421,7 +421,11 @@ pub async fn run(
     profile: Option<&ProviderProfile>,
     prompt: &str,
 ) -> Result<()> {
-    let (bin, args) = acp_launch(dangerously_skip_permissions(profile));
+    let (bin, args) = acp_launch(
+        session
+            .skip_permissions
+            .unwrap_or_else(|| dangerously_skip_permissions(profile)),
+    );
     let cwd = session
         .worktree_path
         .as_deref()

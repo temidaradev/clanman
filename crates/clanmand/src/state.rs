@@ -84,6 +84,8 @@ impl DaemonState {
         orch_ctx: Option<OrchestrationLaunchCtx>,
         forced_session_id: Option<Uuid>,
     ) -> Result<Session> {
+        self.harnesses
+            .validate_skip_permissions(&req.harness, req.skip_permissions)?;
         let id = forced_session_id.unwrap_or_else(Uuid::new_v4);
         let short = &id.simple().to_string()[..8];
         let name = req
@@ -131,6 +133,7 @@ impl DaemonState {
             req.model_override.as_deref(),
             orch_ctx,
             req.resume_conversation.as_deref(),
+            req.skip_permissions,
         );
         // Pass auth token so agents running `clanman orch ...` authenticate automatically.
         env_vars.insert("CLANMAN_AUTH_TOKEN".into(), self.auth_token.clone());
@@ -155,6 +158,7 @@ impl DaemonState {
             last_activity_at: now,
             pinned: false,
             archived: false,
+            skip_permissions: req.skip_permissions,
         };
 
         self.store.upsert_session(&session)?;
@@ -378,6 +382,7 @@ impl DaemonState {
             last_activity_at: now,
             pinned: false,
             archived: false,
+            skip_permissions: None,
         };
         self.store.upsert_session(&session)?;
         self.emit(DaemonEvent::SessionCreated {
@@ -439,6 +444,7 @@ impl DaemonState {
             last_activity_at: now,
             pinned: false,
             archived: false,
+            skip_permissions: None,
         };
         self.store.upsert_session(&session)?;
         if matches!(session.harness, HarnessKind::Claude) {

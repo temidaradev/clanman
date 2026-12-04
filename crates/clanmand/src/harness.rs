@@ -14,6 +14,8 @@ struct CustomHarnessConfig {
     #[serde(default)]
     default_args: Vec<String>,
     #[serde(default)]
+    skip_permissions_args: Vec<String>,
+    #[serde(default)]
     extra_env: BTreeMap<String, String>,
 }
 
@@ -88,7 +90,25 @@ impl HarnessRegistry {
         }
     }
 
+    pub fn validate_skip_permissions(
+        &self,
+        harness: &HarnessKind,
+        skip_permissions: Option<bool>,
+    ) -> anyhow::Result<()> {
+        if skip_permissions == Some(true)
+            && let HarnessKind::Custom(name) = harness
+            && !self
+                .custom
+                .iter()
+                .any(|config| &config.name == name && !config.skip_permissions_args.is_empty())
+        {
+            anyhow::bail!("Configure skip_permissions_args for custom harness {name} first");
+        }
+        Ok(())
+    }
+
     /// Build the shell command and environment map for launching a harness inside tmux.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_launch(
         &self,
         session_id: Uuid,
@@ -97,6 +117,7 @@ impl HarnessRegistry {
         model_override: Option<&str>,
         orchestration_ctx: Option<OrchestrationLaunchCtx>,
         resume_conversation: Option<&str>,
+        skip_permissions: Option<bool>,
     ) -> (String, BTreeMap<String, String>) {
         let mut env = BTreeMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
@@ -129,7 +150,8 @@ impl HarnessRegistry {
                 args.extend(crate::agy::tui_args(
                     log_path.as_deref(),
                     resume_conversation,
-                    crate::agy::dangerously_skip_permissions(profile),
+                    skip_permissions
+                        .unwrap_or_else(|| crate::agy::dangerously_skip_permissions(profile)),
                 ));
                 (bin, args)
             }
@@ -161,6 +183,23 @@ impl HarnessRegistry {
                 }
             }
         };
+
+        if skip_permissions == Some(true) {
+            match harness {
+                HarnessKind::Claude => args.push("--dangerously-skip-permissions".into()),
+                HarnessKind::Codex => {
+                    args.splice(0..0, ["--ask-for-approval".into(), "never".into()]);
+                }
+                HarnessKind::Autolith => args.extend(["--permissions".into(), "full".into()]),
+                HarnessKind::OpenCode => args.push("--auto".into()),
+                HarnessKind::Custom(name) => {
+                    if let Some(config) = self.custom.iter().find(|config| &config.name == name) {
+                        args.extend(config.skip_permissions_args.iter().cloned());
+                    }
+                }
+                HarnessKind::Agy => {}
+            }
+        }
 
         // Inject subscription / CLIProxyAPI environment variables
         let mut effective_model = model_override.map(ToString::to_string);
@@ -379,6 +418,33 @@ mod tests {
     }
 
     #[test]
+    fn permissions_opt_in_applies_to_every_builtin_harness() {
+        let registry = HarnessRegistry { custom: Vec::new() };
+        let profile = profile_with_skip("1");
+
+        for (harness, flag) in [
+            (HarnessKind::Agy, "--dangerously-skip-permissions"),
+            (HarnessKind::Claude, "--dangerously-skip-permissions"),
+            (HarnessKind::Codex, "--ask-for-approval never"),
+            (HarnessKind::Autolith, "--permissions full"),
+            (HarnessKind::OpenCode, "--auto"),
+        ] {
+            for enabled in [false, true] {
+                let (command, _) = registry.build_launch(
+                    Uuid::new_v4(),
+                    &harness,
+                    Some(&profile),
+                    None,
+                    None,
+                    None,
+                    Some(enabled),
+                );
+                assert_eq!(command.contains(flag), enabled, "{command}");
+            }
+        }
+    }
+
+    #[test]
     fn agy_tui_launch_respects_opt_in_skip_permissions() {
         let registry = HarnessRegistry { custom: Vec::new() };
         let session_id = Uuid::new_v4();
@@ -388,6 +454,7 @@ mod tests {
             session_id,
             &HarnessKind::Agy,
             Some(&off_profile),
+            None,
             None,
             None,
             None,
@@ -405,6 +472,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             opt_in_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
@@ -415,6 +483,7 @@ mod tests {
             session_id,
             &HarnessKind::Codex,
             Some(&on_profile),
+            None,
             None,
             None,
             None,

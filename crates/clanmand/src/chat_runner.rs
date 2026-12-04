@@ -257,7 +257,11 @@ async fn run_claude_turn(
         .arg("stream-json")
         .arg("--verbose")
         .arg("--permission-mode")
-        .arg("acceptEdits");
+        .arg(if session.skip_permissions == Some(true) {
+            "bypassPermissions"
+        } else {
+            "acceptEdits"
+        });
 
     if let Some(id) = resume_id {
         cmd.arg("--resume").arg(id);

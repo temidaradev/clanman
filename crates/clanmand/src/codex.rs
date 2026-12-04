@@ -559,7 +559,16 @@ pub async fn run(
     }
 
     let mut process = HarnessProcess::spawn(command, false).context("Start Codex app-server")?;
-    let result = run_thread(&mut process.rpc, state, session.id, cwd, model, prompt).await;
+    let result = run_thread(
+        &mut process.rpc,
+        state,
+        session.id,
+        cwd,
+        model,
+        prompt,
+        session.skip_permissions == Some(true),
+    )
+    .await;
     state.chat.input.clear(session.id);
     process.finish(result).await
 }
@@ -571,6 +580,7 @@ async fn run_thread(
     cwd: &str,
     model: Option<&str>,
     prompt: &str,
+    skip_permissions: bool,
 ) -> Result<()> {
     rpc.setup(
         "initialize",
@@ -582,6 +592,9 @@ async fn run_thread(
     .await?;
     rpc.send(json!({"method": "initialized"})).await?;
     let mut params = json!({"cwd": cwd, "model": model});
+    if skip_permissions {
+        params["approvalPolicy"] = json!("never");
+    }
     let method = if let Some(id) = state.store.get_provider_session_id(session) {
         params["threadId"] = json!(id);
         "thread/resume"
@@ -1018,6 +1031,7 @@ mod tests {
                 last_activity_at: now,
                 pinned: false,
                 archived: false,
+                skip_permissions: None,
             })
             .unwrap();
 
@@ -1067,7 +1081,15 @@ mod tests {
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
-                run_thread(&mut process.rpc, &state, id, cwd, None, "Check status"),
+                run_thread(
+                    &mut process.rpc,
+                    &state,
+                    id,
+                    cwd,
+                    None,
+                    "Check status",
+                    false
+                ),
                 answer
             )
         })

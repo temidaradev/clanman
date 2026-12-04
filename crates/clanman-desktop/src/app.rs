@@ -218,6 +218,7 @@ pub struct ClanmanApp {
     pub new_sess_harness: HarnessKind,
     pub new_sess_profile_id: String,
     pub new_sess_worktree: bool,
+    pub new_sess_skip_permissions: bool,
     pub input_workspace: Entity<TextInput>,
     pub input_session_name: Entity<TextInput>,
     pub input_model_override: Entity<TextInput>,
@@ -404,6 +405,7 @@ impl ClanmanApp {
             new_sess_harness: HarnessKind::Claude,
             new_sess_profile_id: "native".into(),
             new_sess_worktree: false,
+            new_sess_skip_permissions: false,
             input_workspace,
             input_session_name,
             input_model_override,
@@ -1633,6 +1635,7 @@ impl ClanmanApp {
             model_override,
             use_worktree: self.new_sess_worktree,
             worktree_branch: None,
+            skip_permissions: Some(self.new_sess_skip_permissions),
             initial_prompt: None,
             resume_conversation: None,
         };

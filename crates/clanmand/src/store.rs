@@ -46,6 +46,7 @@ impl Store {
             for sql in [
                 "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE sessions ADD COLUMN skip_permissions INTEGER",
             ] {
                 let _ = conn.execute(sql, []);
             }
@@ -221,8 +222,8 @@ impl Store {
             INSERT INTO sessions (
                 id, name, tmux_session, workspace_path, worktree_path, branch,
                 harness, profile_id, model_override, status_json, created_at, last_activity_at,
-                pinned, archived
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                pinned, archived, skip_permissions
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 worktree_path = excluded.worktree_path,
@@ -230,6 +231,7 @@ impl Store {
                 harness = excluded.harness,
                 pinned = excluded.pinned,
                 archived = excluded.archived,
+                skip_permissions = excluded.skip_permissions,
                 profile_id = excluded.profile_id,
                 model_override = excluded.model_override,
                 status_json = excluded.status_json,
@@ -250,6 +252,7 @@ impl Store {
                 s.last_activity_at.to_rfc3339(),
                 s.pinned,
                 s.archived,
+                s.skip_permissions,
             ],
         )?;
         Ok(())
@@ -277,7 +280,7 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at, pinned, archived
+            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at, pinned, archived, skip_permissions
              FROM sessions ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -305,6 +308,7 @@ impl Store {
                     .unwrap_or_else(|_| Utc::now()),
                 pinned: r.get(12)?,
                 archived: r.get(13)?,
+                skip_permissions: r.get(14)?,
             })
         })?;
         let mut out = Vec::new();

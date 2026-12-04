@@ -440,6 +440,18 @@ impl ClanmanApp {
                                             ),
                                         ),
                                     ),
+                            )
+                            .child(
+                                ui::switch(
+                                    "skip-permissions-check",
+                                    self.new_sess_skip_permissions,
+                                    "Dangerously skip permissions",
+                                    &t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.new_sess_skip_permissions = !this.new_sess_skip_permissions;
+                                    cx.notify();
+                                })),
                             ),
                     )
                     // Footer

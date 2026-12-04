@@ -204,6 +204,7 @@ data class CreateSessionRequest(
     @SerialName("model_override") val modelOverride: String? = null,
     @EncodeDefault @SerialName("use_worktree") val useWorktree: Boolean = false,
     @SerialName("worktree_branch") val worktreeBranch: String? = null,
+    @EncodeDefault @SerialName("skip_permissions") val skipPermissions: Boolean = false,
     @SerialName("initial_prompt") val initialPrompt: String? = null,
 )
 

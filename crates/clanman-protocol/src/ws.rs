@@ -74,6 +74,7 @@ mod tests {
             last_activity_at: Utc::now(),
             pinned: false,
             archived: false,
+            skip_permissions: None,
         };
         let ev = DaemonEvent::SessionCreated { session };
         let json = serde_json::to_string(&ev).unwrap();

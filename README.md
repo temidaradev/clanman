@@ -45,7 +45,11 @@ Use an Antigravity CLI with `agy acp` support or a Codex CLI with `codex app-ser
 
 On NixOS, Clanman's flake package and development shell provide the loader for Google's generic Linux `agy` binary. When running a standalone daemon build, set `CLANMAN_AGY_LOADER` to your compatible glibc dynamic loader if the binary fails with a `stub-ld` error.
 
-Antigravity sessions keep normal approval prompts by default (both tmux TUI and `agy acp`). To explicitly opt into auto-approving tool permission requests, start `clanmand` with `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS=1` (or set it in a provider profile's `extra_env`), which passes `--dangerously-skip-permissions` to `agy` and `agy acp`.
+In **New Session**, turn on **Dangerously skip permissions** to use the selected agent's approval bypass for that session. This works with any provider profile and defaults to off. The CLI equivalent is `clanman new --skip-permissions`. Codex keeps its sandbox policy, and OpenCode V1 still enforces explicit denials.
+
+Custom harnesses can declare `skip_permissions_args` in their entry in `~/.config/clanman/harnesses.toml`. Clanman appends those arguments only when the option is on.
+
+Older clients that omit the session preference can still opt in to Antigravity auto-approval through `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS` in the daemon environment or a provider profile's `extra_env`.
 
 ## Use it from another computer
 

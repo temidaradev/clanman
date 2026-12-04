@@ -276,6 +276,7 @@ pub async fn import(
                 model_override: e.model_override.clone(),
                 use_worktree: false,
                 worktree_branch: None,
+                skip_permissions: None,
                 initial_prompt: None,
                 resume_conversation: resume,
             },
