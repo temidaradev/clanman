@@ -293,6 +293,12 @@ async fn oauth_authorize_page(
     } else {
         "Sign in with your existing Clanman account."
     };
+    let display_name_field = if st.allow_signup {
+        r#"  <label>Display name <span class="faint">(new accounts)</span></label>
+  <input type="text" name="name" autocomplete="name" />"#
+    } else {
+        ""
+    };
     Html(page(
         "Connect a device",
         &format!(
@@ -300,12 +306,11 @@ async fn oauth_authorize_page(
 <div class="code">{code}</div>
 <form method="post" action="/oauth/approve">
   <input type="hidden" name="user_code" value="{code}" />
-  <label>Username</label>
+  <label>Email or username</label>
   <input type="text" name="email" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus />
   <label>Password</label>
   <input type="password" name="password" autocomplete="current-password" minlength="8" required />
-  <label>Display name <span class="faint">(new accounts)</span></label>
-  <input type="text" name="name" autocomplete="name" />
+{display_name_field}
   <button type="submit">Connect device</button>
   <p class="faint">{signup_hint}</p>
 </form>"#,
@@ -333,13 +338,25 @@ async fn oauth_approve(
     if email.is_empty() || form.password.len() < 8 {
         return Html(page(
             "Try again",
-            "<p>Enter a username and a password of at least 8 characters.</p>",
+            "<p>Enter your email or username and a password of at least 8 characters.</p>",
         ));
     }
 
     let account = {
         let mut data = st.data.write().unwrap();
-        match data.accounts.get(&account_id) {
+        let matched_key = if data.accounts.contains_key(&account_id) {
+            Some(account_id.clone())
+        } else {
+            let mut matches = data.accounts.iter().filter(|(_, stored)| {
+                stored.account.email.eq_ignore_ascii_case(&email)
+                    || stored.account.name.eq_ignore_ascii_case(&email)
+            });
+            match (matches.next(), matches.next()) {
+                (Some((k, _)), None) => Some(k.clone()),
+                _ => None,
+            }
+        };
+        match matched_key.and_then(|k| data.accounts.get(&k)) {
             Some(existing) => {
                 let ok = PasswordHash::new(&existing.password_hash)
                     .map(|h| {
@@ -360,8 +377,11 @@ async fn oauth_approve(
             None => {
                 if !st.allow_signup {
                     return Html(page(
-                        "Sign-up disabled",
-                        "<p>This sync server doesn't accept new accounts.</p>",
+                        "Account not found",
+                        &format!(
+                            "<p>No existing account matches <strong>{}</strong>, and new sign-ups are disabled on this server. Go back and check your email or username.</p>",
+                            html_escape(&email)
+                        ),
                     ));
                 }
                 // 16 random bytes from the OS RNG (via UUIDv4) as the argon2 salt.
