@@ -319,6 +319,13 @@ public struct CliProxyStatus: Codable {
     public let error: String?
 }
 
+public struct UsageLimitWindow: Codable, Identifiable {
+    public var id: String { label }
+    public let label: String
+    public let used_percent: Double
+    public let resets_in: String?
+}
+
 public struct ProviderUsage: Codable, Identifiable {
     public var id: String { provider }
     public let provider: String
@@ -330,6 +337,8 @@ public struct ProviderUsage: Codable, Identifiable {
     public let cost_usd: Double
     public let used_percent: Double?
     public let resets_in: String?
+    public let plan: String?
+    public let limits: [UsageLimitWindow]?
     public let limit_note: String
 }
 

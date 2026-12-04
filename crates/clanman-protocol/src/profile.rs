@@ -85,6 +85,18 @@ pub struct CliProxyAutoConfigResponse {
     pub message: String,
 }
 
+/// One live subscription quota window (e.g. 5-hour or weekly cap).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageLimitWindow {
+    /// Short label, e.g. "5-hour", "Weekly", "Gemini · 5h", "Gemini · Weekly".
+    pub label: String,
+    /// Percentage of the window consumed (0.0..=100.0).
+    pub used_percent: f64,
+    /// Bare countdown until reset ("4h 52m", "6d 9h"), when active.
+    #[serde(default)]
+    pub resets_in: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderUsage {
     pub provider: String,
@@ -98,6 +110,12 @@ pub struct ProviderUsage {
     pub used_percent: Option<f64>,
     #[serde(default)]
     pub resets_in: Option<String>,
+    /// Subscription plan / tier when known (e.g. "Plus", "Pro", "Max").
+    #[serde(default)]
+    pub plan: Option<String>,
+    /// Live subscription quota windows (5-hour, weekly, model buckets, etc.).
+    #[serde(default)]
+    pub limits: Vec<UsageLimitWindow>,
     pub limit_note: String,
 }
 

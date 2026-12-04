@@ -434,16 +434,17 @@ struct UsagePanel: View {
                     let inactive = u.providers.filter { !Self.hasActivity($0) }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
-                            totals(u)
-                                .padding(.horizontal, 14)
-                                .padding(.top, 14)
-                                .padding(.bottom, 18)
                             if !active.isEmpty {
-                                SectionLabel("Providers")
+                                SectionLabel("Limits & activity")
                                     .padding(.horizontal, 14)
+                                    .padding(.top, 10)
                                     .padding(.bottom, 4)
                                 ForEach(active) { p in providerRow(p, dimmed: false) }
                             }
+                            totals(u)
+                                .padding(.horizontal, 14)
+                                .padding(.top, 14)
+                                .padding(.bottom, 12)
                             if !inactive.isEmpty {
                                 inactiveDisclosure(count: inactive.count)
                                     .padding(.top, active.isEmpty ? 0 : 10)
@@ -480,7 +481,7 @@ struct UsagePanel: View {
 
     static func hasActivity(_ p: ProviderUsage) -> Bool {
         p.sessions_count > 0 || p.turns_count > 0 || p.input_tokens > 0 || p.output_tokens > 0
-            || p.cost_usd > 0 || p.used_percent != nil
+            || p.cost_usd > 0 || p.used_percent != nil || !(p.limits ?? []).isEmpty
     }
 
     private var header: some View {
@@ -519,11 +520,12 @@ struct UsagePanel: View {
     }
 
     private func totals(_ u: UsageOverview) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let totalTurns = u.providers.filter { $0.provider != "cliproxy" }.reduce(0) { $0 + $1.turns_count }
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 stat("Input", formatTokens(u.total_input_tokens))
                 stat("Output", formatTokens(u.total_output_tokens))
-                stat("Cost", formatCost(u.total_cost_usd))
+                stat("Turns", formatTokens(totalTurns))
             }
             Text("Last 24h across active providers")
                 .font(.system(size: 11))
@@ -547,6 +549,7 @@ struct UsagePanel: View {
     @ViewBuilder
     private func providerRow(_ p: ProviderUsage, dimmed: Bool) -> some View {
         let pct = p.used_percent.map { min(max($0, 0), 100) }
+        let windows = p.limits ?? []
         let isOpen = expanded.contains(p.id)
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -561,14 +564,21 @@ struct UsagePanel: View {
                         .font(ClanFont.body)
                         .foregroundStyle(t.text)
                         .lineLimit(1)
+                    if let plan = p.plan, !plan.isEmpty {
+                        Badge(plan, color: t.textMuted)
+                    }
                     Spacer(minLength: 8)
-                    if let pct {
+                    if !windows.isEmpty {
+                        let left = max(0, 100 - Int((pct ?? windows[0].used_percent).rounded()))
+                        Text("\(left)% left")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(pct.map { $0 >= 60 ? barColor($0) : t.textMuted } ?? t.textMuted)
+                    } else if let pct {
                         CapsuleProgress(value: pct / 100, color: barColor(pct), height: 4)
                             .frame(width: 56)
-                        Text("\(Int(pct.rounded()))%")
+                        Text("\(max(0, 100 - Int(pct.rounded())))% left")
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(pct >= 60 ? barColor(pct) : t.textMuted)
-                            .frame(minWidth: 32, alignment: .trailing)
                     } else if p.input_tokens + p.output_tokens > 0 {
                         Text(formatTokens(p.input_tokens + p.output_tokens) + " tok")
                             .font(.system(size: 12).monospacedDigit())
@@ -589,6 +599,35 @@ struct UsagePanel: View {
             }
             .buttonStyle(.plain)
 
+            if !windows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(windows) { w in
+                        let used = min(max(w.used_percent, 0), 100)
+                        let left = max(0, 100 - Int(used.rounded()))
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(w.label)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(t.textMuted)
+                                Spacer(minLength: 4)
+                                if let r = w.resets_in.map(resetDuration), !r.isEmpty {
+                                    Text("resets in \(r)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(t.textFaint)
+                                }
+                                Text("\(left)% left")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(used >= 60 ? barColor(used) : t.text)
+                            }
+                            CapsuleProgress(value: used / 100, color: barColor(used), height: 4)
+                        }
+                    }
+                }
+                .padding(.leading, 36)
+                .padding(.trailing, 12)
+                .padding(.bottom, 8)
+            }
+
             if isOpen {
                 providerDetails(p)
                     .padding(.leading, 36)
@@ -606,16 +645,18 @@ struct UsagePanel: View {
             if p.input_tokens > 0 || p.output_tokens > 0 {
                 detail("Tokens", "↓ \(formatTokens(p.input_tokens))  ↑ \(formatTokens(p.output_tokens))")
             }
-            if p.cost_usd > 0 { detail("Cost", formatCost(p.cost_usd)) }
-            if let resets = p.resets_in.map(resetDuration), !resets.isEmpty {
-                detail("Resets in", resets)
-            }
-            if !p.limit_note.isEmpty {
-                Text(p.limit_note)
-                    .font(.system(size: 11))
-                    .foregroundStyle(t.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
+            if p.cost_usd > 0 && p.plan == nil { detail("Cost", formatCost(p.cost_usd)) }
+            if (p.limits ?? []).isEmpty {
+                if let resets = p.resets_in.map(resetDuration), !resets.isEmpty {
+                    detail("Resets in", resets)
+                }
+                if !p.limit_note.isEmpty {
+                    Text(p.limit_note)
+                        .font(.system(size: 11))
+                        .foregroundStyle(t.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
             }
         }
     }

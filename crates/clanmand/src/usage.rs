@@ -1,16 +1,19 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use clanman_protocol::{ProviderUsage, UsageOverview};
+use clanman_protocol::{ProviderUsage, UsageLimitWindow, UsageOverview};
+use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+use tokio::process::Command;
 
 use crate::state::DaemonState;
 
 const USAGE_WINDOW_SECS: i64 = 86_400;
+const CLAUDE_USAGE_CACHE_KV: &str = "claude_oauth_usage_cache_v1";
 
-/// Aggregate real, up-to-date 24h usage & live rate-limit quotas across Codex, Claude,
+/// Aggregate live subscription quota limits & real 24h usage across Codex, Claude,
 /// Antigravity, Autolith, OpenCode, and CLIProxyAPI.
 pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
     let now = Utc::now();
@@ -23,7 +26,25 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         .unwrap_or_default();
     let sessions = state.store.list_sessions().unwrap_or_default();
     let harnesses = state.harnesses.list();
-    let cp_status = state.cliproxy.status().await;
+
+    let http = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok();
+
+    let agy_installed = harnesses
+        .iter()
+        .find(|h| h.kind.as_str() == "agy")
+        .map(|h| h.available)
+        .unwrap_or(false);
+
+    // Fetch live subscription quotas & CLIProxy status concurrently so `/api/v1/usage` stays fast.
+    let (cp_status, codex_live, claude_live, agy_live) = tokio::join!(
+        state.cliproxy.status(),
+        fetch_codex_live_quota(http.as_ref(), now),
+        fetch_claude_live_quota(http.as_ref(), state, now),
+        fetch_agy_live_quota(agy_installed, now),
+    );
     let cp_usage = if cp_status.running {
         state.cliproxy.fetch_usage(window).await
     } else {
@@ -32,8 +53,7 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
 
     let mut providers = Vec::new();
 
-    // 1. OpenAI Codex — real live rate limits (5h + 7d, expiry-aware) + real 24h tokens from
-    // ~/.codex/sessions/**/*.jsonl merged with Clanman's 24h DB totals.
+    // 1. OpenAI Codex — LIVE ChatGPT subscription quota (5h + 7d) with JSONL fallback + 24h tokens.
     let (cx_db_turns, cx_db_in, cx_db_out, cx_db_cost) =
         db_24h.get("codex").copied().unwrap_or_default();
     let cx_sessions = sessions
@@ -41,21 +61,25 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         .filter(|s| s.harness.as_str() == "codex")
         .count() as u64;
     let cx_file = sum_recent_codex_usage(cutoff_utc);
-    let (cx_used, cx_resets, cx_note) = match read_latest_codex_rate_limits(now) {
-        Some(rl) => format_codex_limits(&rl, now),
+    let codex_quota = codex_live.or_else(|| {
+        read_latest_codex_rate_limits().map(|rl| build_codex_quota_summary(None, &rl, now))
+    });
+    let (cx_plan, cx_limits, cx_used, cx_resets, cx_note) = match codex_quota {
+        Some(q) => (q.plan, q.limits, q.headline_used, q.headline_reset, q.note),
         None => (
+            None,
+            Vec::new(),
             None,
             None,
             if cx_file.turns > 0 {
                 format!(
-                    "Last 24h: {} turns · {} in ({} cached) · {} out",
+                    "Last 24h: {} turns · {} in · {} out",
                     cx_file.turns,
                     format_compact_num(cx_file.input_tokens),
-                    format_compact_num(cx_file.cached_input_tokens),
                     format_compact_num(cx_file.output_tokens),
                 )
             } else {
-                "No recent Codex rate-limit data yet".into()
+                "No Codex subscription quota data yet".into()
             },
         ),
     };
@@ -69,12 +93,12 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         cost_usd: cx_db_cost,
         used_percent: cx_used,
         resets_in: cx_resets,
+        plan: cx_plan,
+        limits: cx_limits,
         limit_note: cx_note,
     });
 
-    // 2. Claude Code — real deduplicated last-24h tokens & estimated cost from
-    // ~/.claude/projects/**/*.jsonl (filtered by entry timestamp, deduped by message.id)
-    // combined with 24h SQLite delta totals.
+    // 2. Claude Code — LIVE OAuth subscription limits (5h + 7d) + deduplicated 24h tokens.
     let (cl_db_turns, cl_db_in, cl_db_out, cl_db_cost) =
         db_24h.get("claude").copied().unwrap_or_default();
     let cl_sessions = sessions
@@ -86,7 +110,10 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
     let cl_out = cl_db_out.max(cl_file.output_tokens);
     let cl_turns = cl_db_turns.max(cl_file.turns);
     let cl_cost = cl_db_cost.max(cl_file.estimated_cost_usd);
-    let claude_note = if cl_file.turns > 0 {
+
+    let claude_note = if !claude_live.note.is_empty() {
+        claude_live.note.clone()
+    } else if cl_file.turns > 0 {
         format!(
             "Last 24h: {} uncached · {} cache write · {} cache read",
             format_compact_num(cl_file.uncached_input_tokens),
@@ -106,13 +133,15 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         input_tokens: cl_in,
         output_tokens: cl_out,
         cost_usd: cl_cost,
-        used_percent: None,
-        resets_in: None,
+        used_percent: claude_live.headline_used,
+        resets_in: claude_live.headline_reset,
+        plan: claude_live.plan,
+        limits: claude_live.limits,
         limit_note: claude_note,
     });
 
-    // 3. Antigravity (agy) — real 24h token & turn stats from
-    // ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl + 24h DB totals.
+    // 3. Antigravity (agy) — LIVE `agy usage --json` quota buckets (Gemini + Claude/GPT 5h & Weekly)
+    // + real 24h token & turn stats from local transcripts.
     let (agy_db_turns, agy_db_in, agy_db_out, agy_db_cost) =
         db_24h.get("agy").copied().unwrap_or_default();
     let agy_sessions = sessions
@@ -121,18 +150,24 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         .count() as u64;
     let agy_file = sum_recent_agy_usage(cutoff_utc);
     let agy_local_total = count_dir_entries(".gemini/antigravity-cli/brain");
-    let agy_note = if agy_file.turns > 0 {
-        format!(
-            "Last 24h: {} turns · {} uncached · {} cache read · {} conversations",
-            agy_file.turns,
-            format_compact_num(agy_file.uncached_input_tokens),
-            format_compact_num(agy_file.cache_read_tokens),
-            agy_file.active_conversations.max(agy_local_total),
-        )
-    } else if agy_local_total > 0 {
-        format!("{agy_local_total} conversations · no activity in the last 24h")
-    } else {
-        "No Antigravity activity in the last 24h".into()
+    let (agy_plan, agy_limits, agy_used, agy_resets, agy_note) = match agy_live {
+        Some(q) => (q.plan, q.limits, q.headline_used, q.headline_reset, q.note),
+        None => {
+            let note = if agy_file.turns > 0 {
+                format!(
+                    "Last 24h: {} turns · {} uncached · {} cache read · {} conversations",
+                    agy_file.turns,
+                    format_compact_num(agy_file.uncached_input_tokens),
+                    format_compact_num(agy_file.cache_read_tokens),
+                    agy_file.active_conversations.max(agy_local_total),
+                )
+            } else if agy_local_total > 0 {
+                format!("{agy_local_total} conversations · no activity in the last 24h")
+            } else {
+                "No Antigravity activity in the last 24h".into()
+            };
+            (None, Vec::new(), None, None, note)
+        }
     };
     providers.push(ProviderUsage {
         provider: "agy".into(),
@@ -142,8 +177,10 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         input_tokens: agy_db_in.max(agy_file.total_input_tokens()),
         output_tokens: agy_db_out.max(agy_file.output_tokens),
         cost_usd: agy_db_cost,
-        used_percent: None,
-        resets_in: None,
+        used_percent: agy_used,
+        resets_in: agy_resets,
+        plan: agy_plan,
+        limits: agy_limits,
         limit_note: agy_note,
     });
 
@@ -173,6 +210,8 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
             cost_usd: cost,
             used_percent: None,
             resets_in: None,
+            plan: None,
+            limits: Vec::new(),
             limit_note: note,
         });
     }
@@ -223,12 +262,13 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
         cost_usd: cp_db_cost,
         used_percent: None,
         resets_in: None,
+        plan: None,
+        limits: Vec::new(),
         limit_note: cp_note,
     });
 
     // Avoid double-counting CLIProxyAPI DB fallback tokens that were also recorded under the
-    // underlying harness provider. Only add CLIProxyAPI tokens to grand totals when sourced
-    // directly from the proxy's own management endpoint.
+    // underlying harness provider.
     let cp_from_mgmt = cp_usage
         .as_ref()
         .map(|u| u.management_accessible)
@@ -259,8 +299,8 @@ pub async fn collect_usage_overview(state: &DaemonState) -> UsageOverview {
 }
 
 /// How long a computed overview is served from cache. Short enough to stay fresh while
-/// preventing redundant disk scans from concurrent polling clients.
-const USAGE_CACHE_TTL: Duration = Duration::from_secs(10);
+/// avoiding redundant network/CLI calls from concurrent polling clients.
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(20);
 
 /// Cached usage snapshot shared by all API clients.
 #[derive(Default)]
@@ -293,7 +333,58 @@ impl UsageCache {
     }
 }
 
-// ---- Codex rate limits & 24h tokens ---------------------------------------------------------
+// ---- Shared quota summary -------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct QuotaSummary {
+    plan: Option<String>,
+    limits: Vec<UsageLimitWindow>,
+    headline_used: Option<f64>,
+    headline_reset: Option<String>,
+    note: String,
+}
+
+fn format_plan_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut chars = s.chars();
+    let first = chars.next()?.to_uppercase().to_string();
+    Some(format!("{first}{}", chars.as_str().to_lowercase()))
+}
+
+fn summarize_limits_note(limits: &[UsageLimitWindow]) -> String {
+    limits
+        .iter()
+        .map(|w| match &w.resets_in {
+            Some(r) => format!("{}: {:.0}% used (resets in {r})", w.label, w.used_percent),
+            None => format!("{}: {:.0}% used", w.label, w.used_percent),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Pick the tightest (highest utilization) limit window as the collapsed row headline,
+/// preferring the first window on ties.
+fn pick_headline(limits: &[UsageLimitWindow]) -> (Option<f64>, Option<String>) {
+    let Some(best) = limits.iter().max_by(|a, b| {
+        a.used_percent
+            .partial_cmp(&b.used_percent)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) else {
+        return (None, None);
+    };
+    // If all windows are 0%, prefer the first window so primary (e.g. 5h) leads.
+    if best.used_percent <= 0.0
+        && let Some(first) = limits.first()
+    {
+        return (Some(first.used_percent), first.resets_in.clone());
+    }
+    (Some(best.used_percent), best.resets_in.clone())
+}
+
+// ---- Codex live quota + JSONL fallback + 24h tokens ----------------------------------------
 
 #[derive(Debug, Clone)]
 struct CodexLimitWindow {
@@ -314,6 +405,107 @@ struct CodexRecentUsage {
     input_tokens: u64,
     cached_input_tokens: u64,
     output_tokens: u64,
+}
+
+async fn fetch_codex_live_quota(http: Option<&Client>, now: DateTime<Utc>) -> Option<QuotaSummary> {
+    let http = http?;
+    let auth_path = dirs::home_dir()?.join(".codex").join("auth.json");
+    let raw = std::fs::read_to_string(auth_path).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let tokens = doc.get("tokens")?;
+    let access_token = tokens.get("access_token")?.as_str()?;
+    let account_id = tokens
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let mut req = http
+        .get("https://chatgpt.com/backend-api/wham/usage")
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("User-Agent", "codex-cli");
+    if !account_id.is_empty() {
+        req = req.header("ChatGPT-Account-Id", account_id);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    parse_codex_wham_usage(&json, now)
+}
+
+fn parse_codex_wham_usage(json: &Value, now: DateTime<Utc>) -> Option<QuotaSummary> {
+    let plan = json
+        .get("plan_type")
+        .and_then(|v| v.as_str())
+        .and_then(format_plan_name);
+    let rl = json.get("rate_limit")?;
+    let parse_win = |v: &Value, default_secs: u64| -> Option<CodexLimitWindow> {
+        let used = v.get("used_percent")?.as_f64()?;
+        let secs = v
+            .get("limit_window_seconds")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(default_secs);
+        let resets_at = v.get("reset_at").and_then(|x| x.as_i64()).unwrap_or(0);
+        Some(CodexLimitWindow {
+            used_percent: used,
+            window_minutes: (secs / 60).max(1),
+            resets_at,
+        })
+    };
+    let primary = rl
+        .get("primary_window")
+        .and_then(|w| parse_win(w, 18_000))?;
+    let secondary = rl
+        .get("secondary_window")
+        .and_then(|w| parse_win(w, 604_800));
+    Some(build_codex_quota_summary(
+        plan,
+        &CodexRateLimits { primary, secondary },
+        now,
+    ))
+}
+
+fn build_codex_quota_summary(
+    plan: Option<String>,
+    rl: &CodexRateLimits,
+    now: DateTime<Utc>,
+) -> QuotaSummary {
+    let now_secs = now.timestamp();
+    let to_window = |w: &CodexLimitWindow| -> UsageLimitWindow {
+        let expired = w.resets_at > 0 && w.resets_at <= now_secs;
+        let used = if expired {
+            0.0
+        } else {
+            w.used_percent.clamp(0.0, 100.0)
+        };
+        let resets_in = if expired {
+            None
+        } else {
+            let s = format_reset_countdown_at(w.resets_at, now);
+            s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
+        };
+        let label = format_window_label(w.window_minutes);
+        UsageLimitWindow {
+            label,
+            used_percent: used,
+            resets_in,
+        }
+    };
+
+    let mut limits = vec![to_window(&rl.primary)];
+    if let Some(sec) = &rl.secondary {
+        limits.push(to_window(sec));
+    }
+    let (headline_used, headline_reset) = pick_headline(&limits);
+    let note = summarize_limits_note(&limits);
+    QuotaSummary {
+        plan,
+        limits,
+        headline_used,
+        headline_reset,
+        note,
+    }
 }
 
 fn parse_codex_window(v: &Value, default_window_mins: u64) -> Option<CodexLimitWindow> {
@@ -355,76 +547,7 @@ fn parse_codex_rate_limits_from_str(raw: &str) -> Option<CodexRateLimits> {
     None
 }
 
-fn format_codex_limits(
-    rl: &CodexRateLimits,
-    now: DateTime<Utc>,
-) -> (Option<f64>, Option<String>, String) {
-    let now_secs = now.timestamp();
-    let primary_expired = rl.primary.resets_at > 0 && rl.primary.resets_at <= now_secs;
-    let primary_used = if primary_expired {
-        0.0
-    } else {
-        rl.primary.used_percent.clamp(0.0, 100.0)
-    };
-    let primary_label = format_window_minutes(rl.primary.window_minutes);
-    let primary_reset = if primary_expired {
-        None
-    } else {
-        let s = format_reset_countdown_at(rl.primary.resets_at, now);
-        s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
-    };
-
-    let mut parts = Vec::new();
-    if primary_expired {
-        parts.push(format!("{primary_label} window reset (0% used)"));
-    } else if let Some(ref r) = primary_reset {
-        parts.push(format!(
-            "{primary_label}: {:.0}% used (resets in {r})",
-            primary_used
-        ));
-    } else {
-        parts.push(format!("{primary_label}: {:.0}% used", primary_used));
-    }
-
-    let mut displayed_pct = primary_used;
-    let mut displayed_reset = primary_reset;
-
-    if let Some(sec) = &rl.secondary {
-        let sec_expired = sec.resets_at > 0 && sec.resets_at <= now_secs;
-        let sec_used = if sec_expired {
-            0.0
-        } else {
-            sec.used_percent.clamp(0.0, 100.0)
-        };
-        let sec_label = format_window_minutes(sec.window_minutes);
-        let sec_reset = if sec_expired {
-            None
-        } else {
-            let s = format_reset_countdown_at(sec.resets_at, now);
-            s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
-        };
-        if sec_expired {
-            parts.push(format!("{sec_label} window reset"));
-        } else if let Some(ref r) = sec_reset {
-            parts.push(format!(
-                "{sec_label}: {:.0}% used (resets in {r})",
-                sec_used
-            ));
-        } else {
-            parts.push(format!("{sec_label}: {:.0}% used", sec_used));
-        }
-        // If the short 5h window already reset but the 7d weekly window is still active and
-        // non-zero, surface the active weekly percentage & reset timer.
-        if primary_expired && sec_used > 0.0 {
-            displayed_pct = sec_used;
-            displayed_reset = sec_reset;
-        }
-    }
-
-    (Some(displayed_pct), displayed_reset, parts.join(" · "))
-}
-
-fn read_latest_codex_rate_limits(_now: DateTime<Utc>) -> Option<CodexRateLimits> {
+fn read_latest_codex_rate_limits() -> Option<CodexRateLimits> {
     let root = dirs::home_dir()?.join(".codex").join("sessions");
     if !root.is_dir() {
         return None;
@@ -532,7 +655,166 @@ fn sum_recent_codex_usage(cutoff: DateTime<Utc>) -> CodexRecentUsage {
     total
 }
 
-// ---- Claude Code 24h deduplicated usage & cost ----------------------------------------------
+// ---- Claude Code live OAuth quota + 24h deduplicated tokens ---------------------------------
+
+struct ClaudeOAuthCreds {
+    access_token: String,
+    expires_at_ms: i64,
+    plan: Option<String>,
+}
+
+fn read_claude_oauth_creds() -> Option<ClaudeOAuthCreds> {
+    let raw = dirs::home_dir()
+        .map(|h| h.join(".claude").join(".credentials.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .or_else(read_claude_keychain_creds)?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let oauth = doc.get("claudeAiOauth")?;
+    let access_token = oauth.get("accessToken")?.as_str()?.to_owned();
+    let expires_at_ms = oauth.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+    let plan = oauth
+        .get("subscriptionType")
+        .and_then(|v| v.as_str())
+        .and_then(format_plan_name);
+    Some(ClaudeOAuthCreds {
+        access_token,
+        expires_at_ms,
+        plan,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_keychain_creds() -> Option<String> {
+    let out = std::process::Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_claude_keychain_creds() -> Option<String> {
+    None
+}
+
+async fn fetch_claude_live_quota(
+    http: Option<&Client>,
+    state: &DaemonState,
+    now: DateTime<Utc>,
+) -> QuotaSummary {
+    let Some(creds) = read_claude_oauth_creds() else {
+        return QuotaSummary::default();
+    };
+    let now_ms = now.timestamp_millis();
+    let token_valid = creds.expires_at_ms == 0 || creds.expires_at_ms > now_ms + 15_000;
+
+    if token_valid
+        && let Some(http) = http
+        && let Ok(resp) = http
+            .get("https://api.anthropic.com/api/oauth/usage")
+            .header("Authorization", format!("Bearer {}", creds.access_token))
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("User-Agent", "claude-code/2.1")
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<Value>().await
+        && let Some(summary) = parse_claude_oauth_usage(&json, creds.plan.clone(), now)
+    {
+        if let Ok(serialized) = serde_json::to_string(&json) {
+            let _ = state.store.set_kv(CLAUDE_USAGE_CACHE_KV, &serialized);
+        }
+        return summary;
+    }
+
+    // Fall back to the last cached Claude OAuth quota snapshot (with live expiry checks)
+    // so unexpired windows stay visible between Claude OAuth token refreshes.
+    if let Some(cached_raw) = state.store.get_kv(CLAUDE_USAGE_CACHE_KV)
+        && let Ok(json) = serde_json::from_str::<Value>(&cached_raw)
+        && let Some(mut summary) = parse_claude_oauth_usage(&json, creds.plan.clone(), now)
+    {
+        if !token_valid {
+            summary.note = format!("{} · run a Claude turn to refresh token", summary.note);
+        }
+        return summary;
+    }
+
+    let plan_label = creds.plan.as_deref().unwrap_or("Subscription");
+    let note = if token_valid {
+        format!("Claude {plan_label} · quota endpoint unavailable")
+    } else {
+        format!("Claude {plan_label} · run a Claude turn to refresh live limits")
+    };
+    QuotaSummary {
+        plan: creds.plan,
+        limits: Vec::new(),
+        headline_used: None,
+        headline_reset: None,
+        note,
+    }
+}
+
+fn parse_claude_oauth_usage(
+    json: &Value,
+    plan: Option<String>,
+    now: DateTime<Utc>,
+) -> Option<QuotaSummary> {
+    let mut limits = Vec::new();
+    let specs = [
+        ("five_hour", "5-hour"),
+        ("seven_day", "Weekly"),
+        ("seven_day_sonnet", "Weekly · Sonnet"),
+        ("seven_day_opus", "Weekly · Opus"),
+    ];
+    for (key, label) in specs {
+        let Some(obj) = json.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(util) = obj.get("utilization").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let reset_dt = obj
+            .get("resets_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let expired = reset_dt.is_some_and(|dt| dt <= now);
+        let used_percent = if expired { 0.0 } else { util.clamp(0.0, 100.0) };
+        let resets_in = if expired {
+            None
+        } else {
+            reset_dt.and_then(|dt| {
+                let s = format_reset_countdown_at(dt.timestamp(), now);
+                s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
+            })
+        };
+        limits.push(UsageLimitWindow {
+            label: label.into(),
+            used_percent,
+            resets_in,
+        });
+    }
+    if limits.is_empty() {
+        return None;
+    }
+    let (headline_used, headline_reset) = pick_headline(&limits);
+    let note = summarize_limits_note(&limits);
+    Some(QuotaSummary {
+        plan,
+        limits,
+        headline_used,
+        headline_reset,
+        note,
+    })
+}
 
 #[derive(Debug, Default)]
 struct ClaudeRecentUsage {
@@ -561,8 +843,6 @@ struct ClaudeMessageSample {
     output: u64,
 }
 
-/// Approximate per-million-token pricing (USD) for Claude models (uncached in, cache write,
-/// cache read, output) when estimating API-equivalent cost from local JSONL transcripts.
 fn claude_model_rates_per_m(model: &str) -> (f64, f64, f64, f64) {
     let m = model.to_ascii_lowercase();
     if m.contains("haiku") {
@@ -570,7 +850,6 @@ fn claude_model_rates_per_m(model: &str) -> (f64, f64, f64, f64) {
     } else if m.contains("sonnet") {
         (3.00, 3.75, 0.30, 15.00)
     } else {
-        // Opus family (4.x / 5.x default)
         (15.00, 18.75, 1.50, 75.00)
     }
 }
@@ -597,8 +876,6 @@ fn parse_claude_usage_from_str(
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        // Require a real entry timestamp inside the 24h window so resuming an old session
-        // doesn't pull weeks-old turns into "Last 24h".
         let Some(ts) = parse_entry_timestamp(&val) else {
             continue;
         };
@@ -692,7 +969,126 @@ fn sum_recent_claude_usage(cutoff: DateTime<Utc>) -> ClaudeRecentUsage {
     out
 }
 
-// ---- Antigravity (agy) 24h usage ------------------------------------------------------------
+// ---- Antigravity (agy) live quota + 24h usage -----------------------------------------------
+
+async fn fetch_agy_live_quota(installed: bool, now: DateTime<Utc>) -> Option<QuotaSummary> {
+    if !installed {
+        return None;
+    }
+    let (bin, mut args) = crate::agy::launch();
+    args.push("usage".into());
+    args.push("--json".into());
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).ok()?;
+    parse_agy_usage_json(&json, now)
+}
+
+fn short_agy_group_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        "Gemini".into()
+    } else if lower.contains("claude") && lower.contains("gpt") {
+        "Claude/GPT".into()
+    } else {
+        name.trim_end_matches(" Models")
+            .trim_end_matches(" models")
+            .trim()
+            .to_owned()
+    }
+}
+
+fn parse_agy_usage_json(json: &Value, now: DateTime<Utc>) -> Option<QuotaSummary> {
+    let groups = json
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())?;
+
+    let mut limits = Vec::new();
+    for group in groups {
+        let gname = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(short_agy_group_name)
+            .unwrap_or_else(|| "Quota".into());
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        // Order 5h before weekly within each group for consistency with Codex & Claude.
+        let mut ordered: Vec<&Value> = buckets.iter().collect();
+        ordered.sort_by_key(|b| {
+            let win = b.get("window").and_then(|v| v.as_str()).unwrap_or("");
+            if win == "5h" { 0 } else { 1 }
+        });
+        for bucket in ordered {
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let win = bucket.get("window").and_then(|v| v.as_str()).unwrap_or("");
+            let win_label = match win {
+                "5h" => "5h",
+                "weekly" => "Weekly",
+                other if !other.is_empty() => other,
+                _ => bucket
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Limit"),
+            };
+            let reset_dt = bucket
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .filter(|dt| dt.timestamp() > 86_400); // ignore 1970-01-01 sentinel
+            let expired = reset_dt.is_some_and(|dt| dt <= now);
+            let used_percent = if expired {
+                0.0
+            } else {
+                ((1.0 - remaining) * 100.0).clamp(0.0, 100.0)
+            };
+            let resets_in = if expired {
+                None
+            } else {
+                reset_dt.and_then(|dt| {
+                    let s = format_reset_countdown_at(dt.timestamp(), now);
+                    s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
+                })
+            };
+            limits.push(UsageLimitWindow {
+                label: format!("{gname} · {win_label}"),
+                used_percent,
+                resets_in,
+            });
+        }
+    }
+
+    if limits.is_empty() {
+        return None;
+    }
+    let (headline_used, headline_reset) = pick_headline(&limits);
+    let note = summarize_limits_note(&limits);
+    Some(QuotaSummary {
+        plan: None,
+        limits,
+        headline_used,
+        headline_reset,
+        note,
+    })
+}
 
 #[derive(Debug, Default)]
 struct AgyRecentUsage {
@@ -833,13 +1229,13 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
     }
 }
 
-fn format_window_minutes(mins: u64) -> String {
-    if mins >= 1440 && mins.is_multiple_of(1440) {
-        format!("{}d", mins / 1440)
-    } else if mins >= 60 && mins.is_multiple_of(60) {
-        format!("{}h", mins / 60)
-    } else {
-        format!("{mins}m")
+fn format_window_label(mins: u64) -> String {
+    match mins {
+        300 => "5-hour".into(),
+        10_080 => "Weekly".into(),
+        m if m >= 1440 && m.is_multiple_of(1440) => format!("{}d", m / 1440),
+        m if m >= 60 && m.is_multiple_of(60) => format!("{}h", m / 60),
+        m => format!("{m}m"),
     }
 }
 
@@ -857,7 +1253,6 @@ fn format_reset_countdown_at(epoch_secs: i64, now: DateTime<Utc>) -> String {
     let days = diff / 86_400;
     let hours = (diff % 86_400) / 3600;
     let mins = (diff % 3600) / 60;
-    // Bare duration; UIs and the note add their own "resets in" wording.
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
@@ -896,10 +1291,8 @@ mod tests {
             .with_timezone(&Utc);
         let cutoff = now - ChronoDuration::hours(24);
         let jsonl = concat!(
-            // Old entry (3 days ago) — must be ignored even if file mtime is fresh.
             r#"{"timestamp":"2026-12-01T08:00:00Z","message":{"id":"msg_old","model":"claude-opus-4-6","usage":{"input_tokens":500,"cache_read_input_tokens":50000,"output_tokens":900}}}"#,
             "\n",
-            // Two streaming chunks for the same message ID — must be deduplicated, keeping max.
             r#"{"timestamp":"2026-12-04T11:00:00Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":50}}}"#,
             "\n",
             r#"{"timestamp":"2026-12-04T11:00:02Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":250}}}"#,
@@ -928,7 +1321,7 @@ mod tests {
             primary: CodexLimitWindow {
                 used_percent: 42.0,
                 window_minutes: 300,
-                resets_at: now.timestamp() - 60, // already expired
+                resets_at: now.timestamp() - 60,
             },
             secondary: Some(CodexLimitWindow {
                 used_percent: 18.0,
@@ -936,11 +1329,92 @@ mod tests {
                 resets_at: now.timestamp() + 86_400 * 3,
             }),
         };
-        let (pct, reset, note) = format_codex_limits(&rl, now);
-        assert_eq!(pct, Some(18.0));
-        assert_eq!(reset.as_deref(), Some("3d 0h"));
-        assert!(note.contains("5h window reset"));
-        assert!(note.contains("7d: 18% used"));
+        let q = build_codex_quota_summary(Some("Plus".into()), &rl, now);
+        assert_eq!(q.plan.as_deref(), Some("Plus"));
+        assert_eq!(q.limits.len(), 2);
+        assert_eq!(q.limits[0].used_percent, 0.0);
+        assert_eq!(q.limits[1].used_percent, 18.0);
+        assert_eq!(q.headline_used, Some(18.0));
+        assert_eq!(q.headline_reset.as_deref(), Some("3d 0h"));
+    }
+
+    #[test]
+    fn codex_wham_parses_live_windows_and_plan() {
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let json = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 11, "limit_window_seconds": 18000, "reset_at": now.timestamp() + 14400 },
+                "secondary_window": { "used_percent": 8, "limit_window_seconds": 604800, "reset_at": now.timestamp() + 583200 }
+            }
+        });
+        let q = parse_codex_wham_usage(&json, now).unwrap();
+        assert_eq!(q.plan.as_deref(), Some("Plus"));
+        assert_eq!(q.limits.len(), 2);
+        assert_eq!(q.limits[0].label, "5-hour");
+        assert_eq!(q.limits[0].used_percent, 11.0);
+        assert_eq!(q.limits[1].label, "Weekly");
+        assert_eq!(q.limits[1].used_percent, 8.0);
+        assert_eq!(q.headline_used, Some(11.0));
+    }
+
+    #[test]
+    fn claude_oauth_parses_five_hour_and_weekly() {
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let json = serde_json::json!({
+            "five_hour": { "utilization": 34.5, "resets_at": "2026-12-04T15:30:00Z" },
+            "seven_day": { "utilization": 12.0, "resets_at": "2026-12-09T12:00:00Z" }
+        });
+        let q = parse_claude_oauth_usage(&json, Some("Pro".into()), now).unwrap();
+        assert_eq!(q.plan.as_deref(), Some("Pro"));
+        assert_eq!(q.limits.len(), 2);
+        assert_eq!(q.limits[0].label, "5-hour");
+        assert_eq!(q.limits[0].used_percent, 34.5);
+        assert_eq!(q.limits[0].resets_in.as_deref(), Some("3h 30m"));
+        assert_eq!(q.headline_used, Some(34.5));
+    }
+
+    #[test]
+    fn agy_usage_json_parses_buckets_and_ignores_epoch_resets() {
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:45:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let json = serde_json::json!({
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                { "window": "weekly", "remaining_fraction": 0.82, "reset_time": "2026-12-10T22:18:02Z" },
+                                { "window": "5h", "remaining_fraction": 0.98, "reset_time": "2026-12-04T17:37:03Z" }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                { "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                                { "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let q = parse_agy_usage_json(&json, now).unwrap();
+        assert_eq!(q.limits.len(), 4);
+        assert_eq!(q.limits[0].label, "Gemini · 5h");
+        assert!((q.limits[0].used_percent - 2.0).abs() < 0.01);
+        assert_eq!(q.limits[1].label, "Gemini · Weekly");
+        assert!((q.limits[1].used_percent - 18.0).abs() < 0.01);
+        assert_eq!(q.limits[2].label, "Claude/GPT · 5h");
+        assert_eq!(q.limits[2].resets_in, None);
+        assert!((q.headline_used.unwrap() - 18.0).abs() < 0.01);
     }
 
     #[test]
@@ -952,7 +1426,6 @@ mod tests {
         let jsonl = concat!(
             r#"{"timestamp":"2026-12-04T10:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":100}}}}"#,
             "\n",
-            // Identical repeated total — must not double-count.
             r#"{"timestamp":"2026-12-04T10:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":100}}}}"#,
             "\n",
             r#"{"timestamp":"2026-12-04T10:05:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":140}}}}"#,

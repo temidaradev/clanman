@@ -321,6 +321,13 @@ data class GitFilePatch(val path: String, val patch: String = "")
 // ---------------------------------------------------------------- Usage
 
 @Serializable
+data class UsageLimitWindow(
+    val label: String = "",
+    @SerialName("used_percent") val usedPercent: Double = 0.0,
+    @SerialName("resets_in") val resetsIn: String? = null,
+)
+
+@Serializable
 data class ProviderUsage(
     val provider: String,
     val label: String = "",
@@ -331,9 +338,11 @@ data class ProviderUsage(
     @SerialName("cost_usd") val costUsd: Double = 0.0,
     @SerialName("used_percent") val usedPercent: Double? = null,
     @SerialName("resets_in") val resetsIn: String? = null,
+    val plan: String? = null,
+    val limits: List<UsageLimitWindow> = emptyList(),
     @SerialName("limit_note") val limitNote: String = "",
 ) {
-    val hasActivity get() = sessionsCount > 0 || inputTokens + outputTokens > 0 || usedPercent != null
+    val hasActivity get() = sessionsCount > 0 || inputTokens + outputTokens > 0 || usedPercent != null || limits.isNotEmpty()
 }
 
 @Serializable

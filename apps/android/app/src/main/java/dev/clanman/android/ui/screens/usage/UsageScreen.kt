@@ -43,8 +43,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.clanman.android.data.model.ProviderUsage
+import dev.clanman.android.data.model.UsageLimitWindow
 import dev.clanman.android.data.model.UsageOverview
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.components.Badge
+import dev.clanman.android.ui.components.BadgeTone
 import dev.clanman.android.ui.components.ClanCard
 import dev.clanman.android.ui.components.EmptyState
 import dev.clanman.android.ui.components.SectionLabel
@@ -121,11 +124,14 @@ fun UsageScreen(repo: ClanmanRepository, embedded: Boolean = false) {
                         }
                     }
                     else -> {
-                        item("totals") { Totals(u) }
                         val active = u.providers.filter { it.hasActivity }
                         val inactive = u.providers.filterNot { it.hasActivity }
-                        item("providers-h") { SectionLabel("Providers", Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp)) }
+                        item("providers-h") { SectionLabel("Limits & activity", Modifier.padding(start = 4.dp, top = 6.dp, bottom = 8.dp)) }
                         itemsIndexed(active, key = { i, _ -> "p-$i" }) { _, p -> ProviderRow(p) }
+                        item("totals") {
+                            Spacer(Modifier.height(14.dp))
+                            Totals(u)
+                        }
                         if (inactive.isNotEmpty()) {
                             item("inactive-h") {
                                 Row(
@@ -170,11 +176,12 @@ fun UsageScreen(repo: ClanmanRepository, embedded: Boolean = false) {
 @Composable
 private fun Totals(u: UsageOverview) {
     val c = Clan.colors
+    val totalTurns = u.providers.filter { it.provider != "cliproxy" }.sumOf { it.turnsCount }
     ClanCard {
         Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
             Stat("Input", formatTokens(u.totalInputTokens))
             Stat("Output", formatTokens(u.totalOutputTokens))
-            Stat("Cost", formatCost(u.totalCostUsd), highlight = true)
+            Stat("Turns", formatTokens(totalTurns), highlight = true)
         }
         Spacer(Modifier.height(4.dp))
         Text("Last 24h · ${u.providers.count { it.hasActivity }} active providers", color = c.textFaint, fontSize = 11.sp)
@@ -213,16 +220,23 @@ private fun ProviderRow(p: ProviderUsage) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(harnessIcon(providerHarness(p.provider)), null, tint = c.textMuted, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(10.dp))
-            Text(p.label.ifBlank { p.provider }, color = c.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(p.label.ifBlank { p.provider }, color = c.text, fontSize = 14.sp)
+            p.plan?.takeIf { it.isNotBlank() }?.let { plan ->
+                Spacer(Modifier.width(6.dp))
+                Badge(plan, BadgeTone.Neutral)
+            }
+            Spacer(Modifier.weight(1f))
             val pct = p.usedPercent
             val totalToks = p.inputTokens + p.outputTokens
-            if (pct != null) {
+            if (p.limits.isNotEmpty()) {
+                val left = (100.0 - (pct ?: p.limits.first().usedPercent)).coerceIn(0.0, 100.0).toInt()
+                Text("$left% left", color = c.textMuted, style = ClanType.monoStyle(12))
+            } else if (pct != null) {
                 ProgressBar(pct, Modifier.width(80.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("${pct.toInt()}%", color = c.textMuted, style = ClanType.monoStyle(12))
+                Text("${(100.0 - pct).coerceIn(0.0, 100.0).toInt()}% left", color = c.textMuted, style = ClanType.monoStyle(12))
             } else {
                 val summary = when {
-                    p.costUsd > 0 -> formatCost(p.costUsd)
                     totalToks > 0 -> formatTokens(totalToks)
                     p.sessionsCount > 0 -> "${p.sessionsCount} session" + if (p.sessionsCount == 1L) "" else "s"
                     else -> "—"
@@ -240,16 +254,43 @@ private fun ProviderRow(p: ProviderUsage) {
                 modifier = Modifier.size(16.dp).rotate(chevronAngle),
             )
         }
+        if (p.limits.isNotEmpty()) {
+            Column(
+                Modifier.padding(start = 26.dp, end = 4.dp, top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                p.limits.forEach { win -> LimitBarRow(win) }
+            }
+        }
         if (expanded) {
             Column(Modifier.padding(start = 26.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Detail("Sessions", "${p.sessionsCount}")
                 Detail("Turns", "${p.turnsCount}")
                 Detail("Tokens", "${formatTokens(p.inputTokens)} in · ${formatTokens(p.outputTokens)} out")
-                Detail("Cost", formatCost(p.costUsd))
-                p.resetsIn?.let { Detail("Resets", it) }
-                if (p.limitNote.isNotBlank()) Text(p.limitNote, color = c.textFaint, fontSize = 12.sp)
+                if (p.costUsd > 0 && p.plan == null) Detail("Cost", formatCost(p.costUsd))
+                if (p.limits.isEmpty()) {
+                    p.resetsIn?.let { Detail("Resets", it) }
+                    if (p.limitNote.isNotBlank()) Text(p.limitNote, color = c.textFaint, fontSize = 12.sp)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun LimitBarRow(w: UsageLimitWindow) {
+    val c = Clan.colors
+    val left = (100.0 - w.usedPercent).coerceIn(0.0, 100.0).toInt()
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(w.label, color = c.textMuted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            w.resetsIn?.takeIf { it.isNotBlank() }?.let { r ->
+                Text("resets in $r", color = c.textFaint, fontSize = 11.sp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text("$left% left", color = c.text, style = ClanType.monoStyle(11))
+        }
+        ProgressBar(w.usedPercent, Modifier.fillMaxWidth())
     }
 }
 

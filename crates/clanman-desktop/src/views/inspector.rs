@@ -457,6 +457,12 @@ impl ClanmanApp {
 
     fn render_usage_cards(&self, usage: &clanman_protocol::UsageOverview) -> impl IntoElement {
         let t = self.theme.palette();
+        let total_turns: u64 = usage
+            .providers
+            .iter()
+            .filter(|p| p.provider != "cliproxy")
+            .map(|p| p.turns_count)
+            .sum();
         div()
             .id("usage-scroll")
             .flex_1()
@@ -466,6 +472,159 @@ impl ClanmanApp {
             .flex()
             .flex_col()
             .gap_2()
+            .children(usage.providers.iter().map(|p| {
+                let pct = p.used_percent.map(|v| v.clamp(0.0, 100.0) as f32);
+                let bar_color = |v: f32| {
+                    if v >= 85.0 {
+                        t.red()
+                    } else if v >= 60.0 {
+                        t.yellow()
+                    } else {
+                        t.green()
+                    }
+                };
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(t.surface())
+                    .border_1()
+                    .border_color(t.border_card())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text())
+                                            .child(p.label.clone()),
+                                    )
+                                    .when_some(p.plan.clone(), |el, plan| {
+                                        el.child(ui::badge(plan, t.text_muted(), &t))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(t.text_faint()).child(format!(
+                                "{} sessions · {} turns",
+                                p.sessions_count, p.turns_count
+                            ))),
+                    )
+                    .when(!p.limits.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(p.limits.iter().map(|w| {
+                                    let v = w.used_percent.clamp(0.0, 100.0) as f32;
+                                    let left = (100.0 - v).max(0.0);
+                                    let col = bar_color(v);
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(t.text_muted())
+                                                        .child(w.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .when_some(w.resets_in.clone(), |el, r| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(t.text_faint())
+                                                                    .child(format!(
+                                                                        "resets in {r}"
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .font_family(ui::mono())
+                                                                .text_color(col)
+                                                                .child(format!("{left:.0}% left")),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(ui::progress_bar(v / 100.0, col, &t))
+                                })),
+                        )
+                    })
+                    .when(p.limits.is_empty(), |el| {
+                        el.when_some(pct, |el, v| {
+                            let col = bar_color(v);
+                            let left = (100.0 - v).max(0.0);
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(ui::progress_bar(v / 100.0, col, &t))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(col)
+                                                    .child(format!("{left:.0}% left")),
+                                            )
+                                            .when_some(p.resets_in.clone(), |el, r| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(t.text_faint())
+                                                        .child(format!("resets in {r}")),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
+                    })
+                    .when(p.input_tokens + p.output_tokens > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap_3()
+                                .font_family(ui::mono())
+                                .text_xs()
+                                .text_color(t.text_muted())
+                                .child(format!("↓ {}", compact_num(p.input_tokens)))
+                                .child(format!("↑ {}", compact_num(p.output_tokens)))
+                                .when(p.cost_usd > 0.0 && p.plan.is_none(), |el| {
+                                    el.child(format!("${:.2}", p.cost_usd))
+                                }),
+                        )
+                    })
+                    .when(p.limits.is_empty() && !p.limit_note.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_faint())
+                                .child(p.limit_note.clone()),
+                        )
+                    })
+            }))
             // Totals (last 24h)
             .child(
                 div()
@@ -484,7 +643,7 @@ impl ClanmanApp {
                             .child(div().w_px().bg(t.border_hairline()))
                             .child(stat("Output", compact_num(usage.total_output_tokens), &t))
                             .child(div().w_px().bg(t.border_hairline()))
-                            .child(stat("Cost", format!("${:.2}", usage.total_cost_usd), &t)),
+                            .child(stat("Turns", compact_num(total_turns), &t)),
                     )
                     .child(
                         div()
@@ -493,89 +652,6 @@ impl ClanmanApp {
                             .child("Last 24h across active providers"),
                     ),
             )
-            .children(usage.providers.iter().map(|p| {
-                let pct = p.used_percent.map(|v| v.clamp(0.0, 100.0) as f32);
-                let bar_col = match pct {
-                    Some(v) if v >= 85.0 => t.red(),
-                    Some(v) if v >= 60.0 => t.yellow(),
-                    _ => t.green(),
-                };
-                div()
-                    .p_3()
-                    .rounded(px(10.0))
-                    .bg(t.surface())
-                    .border_1()
-                    .border_color(t.border_card())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text())
-                                    .child(p.label.clone()),
-                            )
-                            .child(div().text_xs().text_color(t.text_faint()).child(format!(
-                                "{} sessions · {} turns",
-                                p.sessions_count, p.turns_count
-                            ))),
-                    )
-                    .when_some(pct, |el, v| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(ui::progress_bar(v / 100.0, bar_col, &t))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(bar_col)
-                                                .child(format!("{v:.0}% used")),
-                                        )
-                                        .when_some(p.resets_in.clone(), |el, r| {
-                                            el.child(
-                                                div()
-                                                    .text_color(t.text_faint())
-                                                    .child(format!("resets in {r}")),
-                                            )
-                                        }),
-                                ),
-                        )
-                    })
-                    .when(
-                        p.input_tokens + p.output_tokens > 0 || p.cost_usd > 0.0,
-                        |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .gap_3()
-                                    .font_family(ui::mono())
-                                    .text_xs()
-                                    .text_color(t.text_muted())
-                                    .child(format!("↓ {}", compact_num(p.input_tokens)))
-                                    .child(format!("↑ {}", compact_num(p.output_tokens)))
-                                    .child(format!("${:.2}", p.cost_usd)),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.text_faint())
-                            .child(p.limit_note.clone()),
-                    )
-            }))
             .into_any_element()
     }
 
