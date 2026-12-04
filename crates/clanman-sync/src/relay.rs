@@ -59,16 +59,32 @@ impl Tunnel {
 
 #[derive(Default)]
 pub struct Relay {
-    tunnels: Mutex<HashMap<String, Arc<Tunnel>>>,
+    /// Keyed by `(account_id, host_id)` so one account can never hijack another's tunnel.
+    tunnels: Mutex<HashMap<(String, String), Arc<Tunnel>>>,
 }
 
 impl Relay {
-    pub fn is_connected(&self, host_id: &str) -> bool {
-        self.tunnels.lock().unwrap().contains_key(host_id)
+    pub fn is_connected(&self, account_id: &str, host_id: &str) -> bool {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .contains_key(&(account_id.to_string(), host_id.to_string()))
     }
 
-    fn get(&self, host_id: &str) -> Option<Arc<Tunnel>> {
-        self.tunnels.lock().unwrap().get(host_id).cloned()
+    pub fn is_any_connected(&self, host_id: &str) -> bool {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(_, h)| h == host_id)
+    }
+
+    fn get(&self, account_id: &str, host_id: &str) -> Option<Arc<Tunnel>> {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .get(&(account_id.to_string(), host_id.to_string()))
+            .cloned()
     }
 }
 
@@ -108,17 +124,18 @@ async fn run_tunnel(st: Arc<SyncState>, account_id: String, host_id: String, soc
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     let tunnel = Arc::new(Tunnel {
-        account_id,
+        account_id: account_id.clone(),
         tx,
         next_id: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
         streams: Mutex::new(HashMap::new()),
     });
+    let key = (account_id.clone(), host_id.clone());
     st.relay
         .tunnels
         .lock()
         .unwrap()
-        .insert(host_id.clone(), tunnel.clone());
+        .insert(key.clone(), tunnel.clone());
     info!("relay: {host_id} connected");
 
     let writer = tokio::spawn(async move {
@@ -175,12 +192,12 @@ async fn run_tunnel(st: Arc<SyncState>, account_id: String, host_id: String, soc
     writer.abort();
     // Only drop the registration if a newer tunnel hasn't replaced this one.
     let mut tunnels = st.relay.tunnels.lock().unwrap();
-    if tunnels
-        .get(&host_id)
-        .is_some_and(|t| Arc::ptr_eq(t, &tunnel))
-    {
-        tunnels.remove(&host_id);
+    if tunnels.get(&key).is_some_and(|t| Arc::ptr_eq(t, &tunnel)) {
+        tunnels.remove(&key);
     }
+    drop(tunnels);
+    // Drop pending HTTP waiters immediately so callers get 502 instead of hanging 60s.
+    tunnel.pending.lock().unwrap().clear();
     for (_, s) in tunnel.streams.lock().unwrap().drain() {
         let _ = s.send(StreamMsg::Close);
     }
@@ -196,15 +213,15 @@ pub async fn forward(
     req: Request,
 ) -> Response {
     let path = format!("/{rest}");
-    let Some(tunnel) = st.relay.get(&host_id) else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            "machine is not connected to the relay",
-        )
-            .into_response();
-    };
-    // Liveness probes need no auth (they reveal only that the tunnel is up).
+    // Liveness probes need no auth (they reveal only that a tunnel for this host is up).
     if path == "/api/v1/health" {
+        if !st.relay.is_any_connected(&host_id) {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "machine is not connected to the relay",
+            )
+                .into_response();
+        }
         return Json(serde_json::json!({ "ok": true, "service": "clanmand", "via": "relay" }))
             .into_response();
     }
@@ -218,10 +235,17 @@ pub async fn forward(
                 .map(str::to_string)
         })
     });
-    let account = token.as_deref().and_then(|t| st.account_for_token(t));
-    if account.as_ref().map(|a| a.id.as_str()) != Some(tunnel.account_id.as_str()) {
+    let Some(account) = token.as_deref().and_then(|t| st.account_for_token(t)) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
+    let Some(tunnel) = st.relay.get(&account.id, &host_id) else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "machine is not connected to the relay",
+        )
+            .into_response();
+    };
+    debug_assert_eq!(tunnel.account_id, account.id);
 
     let is_upgrade = parts
         .headers
@@ -236,7 +260,7 @@ pub async fn forward(
         return ws.on_upgrade(move |socket| bridge_ws(tunnel, path, query, socket));
     }
 
-    let body = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+    let body = match axum::body::to_bytes(body, 96 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
     };

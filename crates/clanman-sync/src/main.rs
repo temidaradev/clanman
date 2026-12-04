@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -64,6 +64,7 @@ struct SyncState {
     public_url: Option<String>,
     allow_signup: bool,
     state_path: PathBuf,
+    save_lock: Mutex<()>,
     pending: RwLock<HashMap<String, PendingAuth>>,
     data: RwLock<Persisted>,
     /// Outbound tunnels from machines, for reaching them without Tailscale.
@@ -72,12 +73,31 @@ struct SyncState {
 
 impl SyncState {
     fn save(&self) {
-        let data = self.data.read().unwrap();
-        let Ok(json) = serde_json::to_vec_pretty(&*data) else {
-            return;
+        let _guard = self.save_lock.lock().unwrap();
+        let json = {
+            let data = self.data.read().unwrap();
+            let Ok(json) = serde_json::to_vec_pretty(&*data) else {
+                return;
+            };
+            json
         };
         let tmp = self.state_path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&json)?;
+            let _ = f.sync_all();
+            Ok(())
+        })()
+        .is_ok();
+        if write_ok {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -145,6 +165,7 @@ async fn main() -> Result<()> {
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true),
         state_path,
+        save_lock: Mutex::new(()),
         pending: RwLock::new(HashMap::new()),
         data: RwLock::new(data),
         relay: relay::Relay::default(),
@@ -201,6 +222,13 @@ async fn oauth_start(
         let mut pending = st.pending.write().unwrap();
         let now = Utc::now();
         pending.retain(|_, p| p.expires_at > now);
+        if pending.len() >= 1024 {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "too many pending sign-in requests; try again shortly" })),
+            )
+                .into_response();
+        }
         pending.insert(
             device_code.clone(),
             PendingAuth {
@@ -220,6 +248,7 @@ async fn oauth_start(
         verification_url,
         expires_at,
     })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -232,12 +261,20 @@ async fn oauth_poll(
     Json(req): Json<PollReq>,
 ) -> impl IntoResponse {
     let mut pending = st.pending.write().unwrap();
+    let now = Utc::now();
     let Some(p) = pending.get(&req.device_code) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "unknown or expired device code" })),
         );
     };
+    if p.expires_at <= now {
+        pending.remove(&req.device_code);
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown or expired device code" })),
+        );
+    }
     let resp = OAuthPollResponse {
         completed: p.approved_token.is_some(),
         access_token: p.approved_token.clone(),
@@ -275,12 +312,13 @@ async fn oauth_authorize_page(
     Query(q): Query<AuthorizeQuery>,
 ) -> impl IntoResponse {
     let code = q.code.unwrap_or_default();
+    let now = Utc::now();
     let hostname = st
         .pending
         .read()
         .unwrap()
         .values()
-        .find(|p| p.user_code == code)
+        .find(|p| p.user_code == code && p.expires_at > now)
         .map(|p| p.hostname.clone());
     let Some(hostname) = hostname else {
         return Html(page(
@@ -342,8 +380,9 @@ async fn oauth_approve(
         ));
     }
 
-    let account = {
-        let mut data = st.data.write().unwrap();
+    // Look up existing account under a brief read lock so Argon2 never blocks the global lock.
+    let existing = {
+        let data = st.data.read().unwrap();
         let matched_key = if data.accounts.contains_key(&account_id) {
             Some(account_id.clone())
         } else {
@@ -356,63 +395,80 @@ async fn oauth_approve(
                 _ => None,
             }
         };
-        match matched_key.and_then(|k| data.accounts.get(&k)) {
-            Some(existing) => {
-                let ok = PasswordHash::new(&existing.password_hash)
-                    .map(|h| {
-                        Argon2::default()
-                            .verify_password(form.password.as_bytes(), &h)
-                            .is_ok()
-                    })
-                    .unwrap_or(false);
-                if !ok {
-                    warn!("failed sign-in for {email}");
-                    return Html(page(
-                        "Wrong password",
-                        "<p>That password doesn't match this account. Go back and try again.</p>",
-                    ));
-                }
-                existing.account.clone()
+        matched_key
+            .and_then(|k| data.accounts.get(&k))
+            .map(|stored| (stored.account.clone(), stored.password_hash.clone()))
+    };
+
+    let account = match existing {
+        Some((existing_account, stored_hash)) => {
+            let pw = form.password.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                PasswordHash::new(&stored_hash)
+                    .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if !ok {
+                warn!("failed sign-in for {email}");
+                return Html(page(
+                    "Wrong password",
+                    "<p>That password doesn't match this account. Go back and try again.</p>",
+                ));
             }
-            None => {
-                if !st.allow_signup {
-                    return Html(page(
-                        "Account not found",
-                        &format!(
-                            "<p>No existing account matches <strong>{}</strong>, and new sign-ups are disabled on this server. Go back and check your email or username.</p>",
-                            html_escape(&email)
-                        ),
-                    ));
-                }
-                // 16 random bytes from the OS RNG (via UUIDv4) as the argon2 salt.
-                let Ok(salt) = SaltString::encode_b64(Uuid::new_v4().as_bytes()) else {
-                    return Html(page("Error", "<p>Could not create the account.</p>"));
-                };
-                let Ok(hash) = Argon2::default().hash_password(form.password.as_bytes(), &salt)
-                else {
-                    return Html(page("Error", "<p>Could not create the account.</p>"));
-                };
-                let name = if form.name.trim().is_empty() {
-                    email.split('@').next().unwrap_or("Clanman").to_string()
-                } else {
-                    form.name.trim().to_string()
-                };
-                let account = SyncAccount {
-                    id: account_id.clone(),
-                    email: email.clone(),
-                    name,
-                    provider: "clanman-sync".into(),
-                };
-                data.accounts.insert(
-                    account_id.clone(),
-                    StoredAccount {
-                        account: account.clone(),
-                        password_hash: hash.to_string(),
-                    },
-                );
-                info!("created account {email}");
-                account
+            existing_account
+        }
+        None => {
+            if !st.allow_signup {
+                return Html(page(
+                    "Account not found",
+                    &format!(
+                        "<p>No existing account matches <strong>{}</strong>, and new sign-ups are disabled on this server. Go back and check your email or username.</p>",
+                        html_escape(&email)
+                    ),
+                ));
             }
+            let pw = form.password.clone();
+            let hash_res = tokio::task::spawn_blocking(move || -> Result<String, ()> {
+                let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes()).map_err(|_| ())?;
+                let hash = Argon2::default()
+                    .hash_password(pw.as_bytes(), &salt)
+                    .map_err(|_| ())?;
+                Ok(hash.to_string())
+            })
+            .await
+            .unwrap_or(Err(()));
+            let Ok(password_hash) = hash_res else {
+                return Html(page("Error", "<p>Could not create the account.</p>"));
+            };
+            let name = if form.name.trim().is_empty() {
+                email.split('@').next().unwrap_or("Clanman").to_string()
+            } else {
+                form.name.trim().to_string()
+            };
+            let account = SyncAccount {
+                id: account_id.clone(),
+                email: email.clone(),
+                name,
+                provider: "clanman-sync".into(),
+            };
+            let mut data = st.data.write().unwrap();
+            if data.accounts.contains_key(&account_id) {
+                return Html(page(
+                    "Try again",
+                    "<p>That account was just created. Go back and sign in.</p>",
+                ));
+            }
+            data.accounts.insert(
+                account_id.clone(),
+                StoredAccount {
+                    account: account.clone(),
+                    password_hash,
+                },
+            );
+            info!("created account {email}");
+            account
         }
     };
 
@@ -495,7 +551,7 @@ async fn list_devices(State(st): State<Arc<SyncState>>, headers: HeaderMap) -> i
     // that route last so direct LAN/Tailscale routes win when they work.
     let base = st.base_url(&headers);
     for d in &mut devices {
-        if st.relay.is_connected(&d.host_id) {
+        if st.relay.is_connected(&account.id, &d.host_id) {
             d.endpoints.push(format!("{base}/relay/{}", d.host_id));
         }
     }
