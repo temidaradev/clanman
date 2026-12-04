@@ -83,27 +83,88 @@ pub fn spawn_structured_turn(
     Ok(())
 }
 
+/// True for harnesses whose live tmux TUI feeds structured transcripts to Chat.
+pub fn uses_live_tui(harness: &HarnessKind) -> bool {
+    matches!(
+        harness,
+        HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy
+    )
+}
+
+/// Deliver a chat prompt straight into a live Claude / Codex / Antigravity tmux TUI.
+/// Returns `Ok(true)` if delivered to tmux, `Ok(false)` if the tmux pane is not alive
+/// (caller should fall back to headless streaming/RPC), or `Err` if the TUI is blocked
+/// on a terminal prompt or not ready yet.
+pub async fn send_to_live_tmux(
+    state: &DaemonState,
+    session: &Session,
+    prompt: &str,
+) -> Result<bool> {
+    if !uses_live_tui(&session.harness) || !state.tmux.pane_alive(&session.tmux_session).await {
+        return Ok(false);
+    }
+    let pane = state.tmux.capture_pane(&session.tmux_session, 0).await?;
+    if crate::chat_input::terminal_input(&pane).is_some() {
+        return Err(anyhow!(
+            "{} is waiting for terminal input. Answer the pending prompt in chat first.",
+            session.harness.display_name()
+        ));
+    }
+    if !tui_input_ready(&pane) {
+        return Err(anyhow!(
+            "{} is still starting up or waiting for terminal input. Check Terminal or try again in a moment.",
+            session.harness.display_name()
+        ));
+    }
+    state
+        .tmux
+        .paste_and_submit(&session.tmux_session, prompt)
+        .await?;
+    Ok(true)
+}
+
+/// Wait for a freshly-spawned tmux TUI to show its composer and submit an initial prompt.
+pub fn spawn_initial_prompt(
+    tmux: crate::tmux::TmuxManager,
+    tmux_session: String,
+    harness: HarnessKind,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        if uses_live_tui(&harness) {
+            for _ in 0..60 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if !tmux.pane_alive(&tmux_session).await {
+                    return;
+                }
+                if let Ok(pane) = tmux.capture_pane(&tmux_session, 0).await {
+                    if crate::chat_input::terminal_input(&pane).is_some() {
+                        // A startup trust/auth dialog is open; let the user answer it in chat.
+                        return;
+                    }
+                    if tui_input_ready(&pane) {
+                        let _ = tmux.paste_and_submit(&tmux_session, &prompt).await;
+                        return;
+                    }
+                }
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let _ = tmux.paste_and_submit(&tmux_session, &prompt).await;
+        }
+    });
+}
+
 async fn run_turn(
     state: &Arc<DaemonState>,
     session: &Session,
     profile: Option<&ProviderProfile>,
     prompt: &str,
 ) -> Result<()> {
-    // Use Claude's live conversation while its TUI is running. Its transcript
-    // feeds chat, so a separate headless turn would race the interactive one.
-    if matches!(session.harness, HarnessKind::Claude)
-        && state.tmux.pane_alive(&session.tmux_session).await
-    {
-        let pane = state.tmux.capture_pane(&session.tmux_session, 0).await?;
-        if !tui_input_ready(&pane) || crate::chat_input::terminal_input(&pane).is_some() {
-            return Err(anyhow!(
-                "Claude is waiting for terminal input. Check the prompt in chat."
-            ));
-        }
-        return state
-            .tmux
-            .paste_and_submit(&session.tmux_session, prompt)
-            .await;
+    // Use the harness's live tmux TUI while it is running so Chat and Terminal
+    // share the same conversation instead of racing a separate headless process.
+    if send_to_live_tmux(state, session, prompt).await? {
+        return Ok(());
     }
 
     state
@@ -675,13 +736,18 @@ pub struct TuiActivity {
     pub tip: Option<String>,
 }
 
-/// Parse a captured pane. Claude Code and Codex both print "esc to interrupt"
-/// while a turn runs; Claude also shows `✶ Verb… (time · tokens)` and a tip.
+/// Parse a captured pane. Claude Code and Codex print "esc to interrupt" while a
+/// turn runs, and Antigravity (agy) prints "esc to cancel" with a braille spinner.
 pub fn parse_tui_activity(pane: &str) -> TuiActivity {
     let lines: Vec<&str> = pane.lines().map(str::trim).collect();
-    let busy = lines
-        .iter()
-        .any(|l| l.to_ascii_lowercase().contains("esc to interrupt"));
+    let busy = lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("esc to interrupt")
+            || (lower.contains("esc to cancel")
+                && !lower.contains("enter to confirm")
+                && !lower.contains("enter to select")
+                && !lower.contains("enter confirm"))
+    });
     if !busy {
         return TuiActivity::default();
     }
@@ -691,9 +757,26 @@ pub fn parse_tui_activity(pane: &str) -> TuiActivity {
         let rest = chars.as_str().trim();
         let is_spinner = !glyph.is_alphanumeric()
             && !glyph.is_whitespace()
-            && !matches!(glyph, '⎿' | '│' | '─' | '❯' | '>' | '⏵' | '⏺' | '◯' | '●');
-        (is_spinner && rest.contains('…') && rest.starts_with(|c: char| c.is_alphabetic()))
-            .then(|| rest.to_string())
+            && !matches!(
+                glyph,
+                '⎿' | '│' | '─' | '❯' | '›' | '>' | '⏵' | '⏺' | '◯' | '●' | '┃'
+            );
+        if !is_spinner || !rest.starts_with(|c: char| c.is_alphabetic()) {
+            return None;
+        }
+        if rest.contains('…') || rest.contains("...") {
+            return Some(rest.to_string());
+        }
+        if rest.to_ascii_lowercase().contains("esc to interrupt") {
+            let cleaned = rest
+                .replace(" • esc to interrupt", "")
+                .replace(" · esc to interrupt", "");
+            let cleaned = cleaned.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+        None
     });
     let tip = lines
         .iter()
@@ -707,19 +790,31 @@ pub fn parse_tui_activity(pane: &str) -> TuiActivity {
     }
 }
 
-/// Claude Code's prompt box is a `❯` line framed by two horizontal rules. Menus
-/// (trust dialog, permission prompts) also use `❯` as a cursor, but without the
-/// rules, so this tells "ready for a message" apart from "a dialog is open".
+/// Claude Code (`❯`), Codex (`›`), and Antigravity (`>`) each render their composer
+/// box framed by two horizontal rules (`───`). Menus (trust dialogs, permission
+/// prompts) also use those cursor glyphs, but without the composer box rules (or
+/// with numbered menu items), so this tells "ready for a message" apart from dialogs.
 pub fn tui_input_ready(pane: &str) -> bool {
     let lines: Vec<&str> = pane
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let is_rule = |l: &str| l.starts_with('─') && l.chars().all(|c| c == '─');
-    lines
-        .windows(3)
-        .any(|w| is_rule(w[0]) && w[1].starts_with('❯') && is_rule(w[2]))
+    let is_rule = |l: &str| l.chars().count() >= 3 && l.chars().all(|c| c == '─');
+    for i in 0..lines.len().saturating_sub(2) {
+        if !is_rule(lines[i]) {
+            continue;
+        }
+        let first = lines[i + 1];
+        if !first.starts_with(['❯', '›', '>']) || crate::chat_input::is_menu_row(first) {
+            continue;
+        }
+        let max_bottom = (i + 10).min(lines.len().saturating_sub(1));
+        if ((i + 2)..=max_bottom).any(|j| is_rule(lines[j])) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve a workspace to the real directory Claude Code sees as its cwd:
@@ -800,8 +895,33 @@ mod tests {
     fn detects_prompt_box_vs_dialog() {
         let prompt = "output\n\u{2500}\u{2500}\u{2500}\n\u{276f}\u{a0}\n\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on\n";
         assert!(tui_input_ready(prompt));
+        let codex = "output\n\u{2500}\u{2500}\u{2500}\u{2500}\n\u{203a} Ask Codex to do anything\n\u{2500}\u{2500}\u{2500}\u{2500}\n  GPT-6.2-Sol\n";
+        assert!(tui_input_ready(codex));
+        let agy = "output\n\u{2500}\u{2500}\u{2500}\u{2500}\n> Auto mode: edits & safe commands auto-approved\n\u{2500}\u{2500}\u{2500}\u{2500}\n? for shortcuts\n";
+        assert!(tui_input_ready(agy));
+        let multiline = "\u{2500}\u{2500}\u{2500}\u{2500}\n> first line\nsecond line\n\u{2500}\u{2500}\u{2500}\u{2500}\n";
+        assert!(tui_input_ready(multiline));
         let trust = "\u{2500}\u{2500}\u{2500}\n Accessing workspace:\n Security guide\n \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm\n";
         assert!(!tui_input_ready(trust));
+        let agy_trust = "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n";
+        assert!(!tui_input_ready(agy_trust));
+    }
+
+    #[test]
+    fn parses_codex_and_agy_tui_status() {
+        let codex = "• Working (2s • esc to interrupt)\n────\n› Ask Codex\n────\n";
+        let a = parse_tui_activity(codex);
+        assert!(a.busy);
+        assert_eq!(a.activity.as_deref(), Some("Working (2s)"));
+
+        let agy =
+            "> Reply with PONG\n⣯  Generating...\n────\n>\n────\nesc to cancel     auto · Gemini\n";
+        let a = parse_tui_activity(agy);
+        assert!(a.busy);
+        assert_eq!(a.activity.as_deref(), Some("Generating..."));
+
+        let dialog = "Press enter to confirm or esc to cancel\n";
+        assert_eq!(parse_tui_activity(dialog), TuiActivity::default());
     }
 
     #[test]

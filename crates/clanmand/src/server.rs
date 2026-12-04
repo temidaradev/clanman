@@ -358,10 +358,10 @@ async fn send_prompt(
             Json(serde_json::json!({ "error": "session not found" })),
         );
     };
-    if matches!(
-        session.status,
-        clanman_protocol::SessionStatus::NeedsAttention { .. }
-    ) || (!st.chat.is_working(id)
+    let pane_alive = st.tmux.pane_alive(&session.tmux_session).await;
+    let has_pending_rpc = st.chat.input.status(id).is_some();
+    let has_pending_terminal = !st.chat.is_working(id)
+        && pane_alive
         && st
             .tmux
             .capture_pane(&session.tmux_session, 0)
@@ -369,7 +369,14 @@ async fn send_prompt(
             .ok()
             .as_deref()
             .and_then(crate::chat_input::terminal_input)
-            .is_some())
+            .is_some();
+    if has_pending_rpc
+        || has_pending_terminal
+        || (!pane_alive
+            && matches!(
+                session.status,
+                clanman_protocol::SessionStatus::NeedsAttention { .. }
+            ))
     {
         return (
             StatusCode::CONFLICT,
@@ -396,6 +403,43 @@ async fn send_prompt(
             Json(serde_json::json!({ "error": "prompt cannot be empty" })),
         );
     }
+
+    if crate::chat_runner::uses_live_tui(&session.harness) && pane_alive {
+        if st.chat.is_working(id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Agent is already processing a turn for this session."
+                })),
+            );
+        }
+        return match crate::chat_runner::send_to_live_tmux(&st, &session, &prompt).await {
+            Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+            Ok(false) => {
+                let profile = session
+                    .profile_id
+                    .as_deref()
+                    .and_then(|pid| st.store.get_profile(pid).ok().flatten());
+                match crate::chat_runner::spawn_structured_turn(
+                    st.clone(),
+                    session,
+                    profile,
+                    prompt,
+                ) {
+                    Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    ),
+                }
+            }
+            Err(e) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            ),
+        };
+    }
+
     let profile = session
         .profile_id
         .as_deref()
@@ -487,27 +531,57 @@ async fn session_chat(
     let session = st.store.get_session(id).ok().flatten();
     let mut turns = st.store.list_chat_turns(id).unwrap_or_default();
 
-    if let Some(s) = &session
-        && matches!(s.harness, clanman_protocol::HarnessKind::Claude)
-    {
+    let pane_alive = match &session {
+        Some(s) => st.tmux.pane_alive(&s.tmux_session).await,
+        None => false,
+    };
+    let pane = match &session {
+        Some(s) => st
+            .tmux
+            .capture_pane(&s.tmux_session, 30)
+            .await
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if let Some(s) = &session {
         let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
-        let prov_id = st.store.get_provider_session_id(id);
-        if let Some(jsonl_turns) =
-            crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
-            && jsonl_turns.len() >= turns.len()
-        {
-            turns = jsonl_turns;
+        match s.harness {
+            clanman_protocol::HarnessKind::Claude => {
+                let prov_id = st.store.get_provider_session_id(id);
+                if let Some(jsonl_turns) =
+                    crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
+                    && (pane_alive || jsonl_turns.len() >= turns.len())
+                {
+                    turns = jsonl_turns;
+                }
+            }
+            clanman_protocol::HarnessKind::Codex => {
+                if let Some(codex_turns) =
+                    crate::codex::load_live_history(&st, s, dir, pane_alive, &pane).await
+                    && (pane_alive || codex_turns.len() >= turns.len())
+                {
+                    turns = codex_turns;
+                }
+            }
+            clanman_protocol::HarnessKind::Agy => {
+                if let Some(agy_turns) =
+                    crate::agy::load_live_history(&st, s, dir, pane_alive, &pane).await
+                    && (pane_alive || agy_turns.len() >= turns.len())
+                {
+                    turns = agy_turns;
+                }
+            }
+            _ => {}
         }
     }
 
     // Work driven from the tmux TUI never goes through the chat runner, so also
-    // read the pane: busy agents show an "esc to interrupt" line.
-    let tui = match &session {
-        Some(s) => match st.tmux.capture_pane(&s.tmux_session, 30).await {
-            Ok(pane) => crate::chat_runner::parse_tui_activity(&pane),
-            Err(_) => Default::default(),
-        },
-        None => Default::default(),
+    // read the pane: busy agents show an "esc to interrupt" / "esc to cancel" line.
+    let tui = if pane_alive {
+        crate::chat_runner::parse_tui_activity(&pane)
+    } else {
+        Default::default()
     };
     let snap = clanman_protocol::SessionChatSnapshot {
         session_id: id,

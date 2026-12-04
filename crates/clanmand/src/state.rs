@@ -124,7 +124,6 @@ impl DaemonState {
             None => None,
         };
 
-        let in_orchestration = orch_ctx.is_some();
         let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
             id,
             &req.harness,
@@ -175,21 +174,12 @@ impl DaemonState {
         });
 
         if let Some(prompt) = req.initial_prompt.filter(|p| !p.trim().is_empty()) {
-            if !in_orchestration && matches!(session.harness, HarnessKind::Agy | HarnessKind::Codex)
-            {
-                crate::chat_runner::spawn_structured_turn(
-                    self.clone(),
-                    session.clone(),
-                    profile,
-                    prompt,
-                )?;
-                return Ok(session);
-            }
-            let tmux = self.tmux.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                let _ = tmux.send_keys(&tmux_session, &prompt, true).await;
-            });
+            crate::chat_runner::spawn_initial_prompt(
+                self.tmux.clone(),
+                tmux_session,
+                session.harness.clone(),
+                prompt,
+            );
         }
 
         Ok(session)
@@ -232,6 +222,7 @@ impl DaemonState {
             let _ = self.tmux.kill_session(&Self::shell_tmux_name(id)).await;
             self.tmux.kill_session(&session.tmux_session).await?;
             self.chat.cancel(id);
+            crate::agy::cleanup_session_log(id);
             if remove_worktree && let Some(wt) = &session.worktree_path {
                 let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;
             }

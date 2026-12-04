@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
-use clanman_protocol::{ChatInputChoice, ChatRole, ProviderBackend, ProviderProfile, Session};
+use clanman_protocol::{
+    ChatInputChoice, ChatRole, ChatTurn, ProviderBackend, ProviderProfile, Session,
+};
+use rusqlite::OpenFlags;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -10,6 +14,507 @@ use uuid::Uuid;
 use crate::harness::resolve_binary;
 use crate::state::DaemonState;
 use crate::stdio_rpc::{HarnessProcess, StdioRpc};
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
+}
+
+fn latest_state_db(home: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u64>()
+                .ok()?;
+            path.is_file().then_some((version, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+fn find_rollout_file_recursive(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_rollout_file_recursive(&path, suffix) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(suffix))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn rollout_path_for_thread(thread_id: &str) -> Option<PathBuf> {
+    if thread_id.is_empty()
+        || !thread_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let home = codex_home()?;
+    if let Some(db) = latest_state_db(&home)
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok(path) = conn.query_row(
+            "SELECT rollout_path FROM threads WHERE id = ?1",
+            rusqlite::params![thread_id],
+            |r| r.get::<_, String>(0),
+        )
+    {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_rollout_file_recursive(&home.join("sessions"), &format!("-{thread_id}.jsonl"))
+}
+
+fn thread_is_headless_clanman(thread_id: &str) -> bool {
+    let Some(home) = codex_home() else {
+        return false;
+    };
+    if let Some(db) = latest_state_db(&home)
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok(originator) = conn.query_row(
+            "SELECT COALESCE(originator, '') FROM threads WHERE id = ?1",
+            rusqlite::params![thread_id],
+            |r| r.get::<_, String>(0),
+        )
+    {
+        return originator == "clanman";
+    }
+    false
+}
+
+/// Extract conversation signals from a Codex tmux pane:
+/// 1. User prompt lines (`› ...`) printed above the bottom composer box.
+/// 2. The optional thread title/name shown in the 3rd+ segment of the footer line.
+fn extract_codex_pane_signals(pane: &str) -> (Vec<String>, Option<String>) {
+    let lines: Vec<&str> = pane.lines().map(str::trim).collect();
+    let is_rule = |l: &str| l.chars().count() >= 4 && l.chars().all(|c| c == '─');
+    let composer = (0..lines.len()).rev().find_map(|i| {
+        if is_rule(lines[i]) && i + 2 < lines.len() && lines[i + 1].starts_with('›') {
+            let bottom = (i + 2..lines.len().min(i + 11)).find(|&j| is_rule(lines[j]))?;
+            Some((i, bottom))
+        } else {
+            None
+        }
+    });
+    let (top, bottom) = composer.unwrap_or((lines.len(), lines.len()));
+    let prompts = lines[..top]
+        .iter()
+        .filter_map(|line| {
+            let text = line.strip_prefix('›')?.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .collect();
+    let footer_title = lines
+        .get(bottom + 1..)
+        .into_iter()
+        .flatten()
+        .find_map(|line| {
+            let mut parts = line.split(" · ");
+            let _model = parts.next()?;
+            let _path = parts.next()?;
+            let rest = parts.collect::<Vec<_>>().join(" · ");
+            let trimmed = rest.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+    (prompts, footer_title)
+}
+
+fn prompt_matches_text(pane_prompt: &str, candidate: &str) -> bool {
+    let first = candidate.lines().next().unwrap_or("").trim();
+    if first.is_empty() || pane_prompt.is_empty() {
+        return false;
+    }
+    if pane_prompt == first {
+        return true;
+    }
+    let min_len = pane_prompt.chars().count().min(first.chars().count());
+    min_len >= 6 && (first.starts_with(pane_prompt) || pane_prompt.starts_with(first))
+}
+
+fn discover_live_thread_id(
+    cwd: &str,
+    created_at: i64,
+    pane_history: &str,
+    claimed: &HashSet<String>,
+) -> Option<String> {
+    let (prompts, footer_title) = extract_codex_pane_signals(pane_history);
+    if prompts.is_empty() && footer_title.is_none() {
+        return None;
+    }
+    let home = codex_home()?;
+    let canonical = crate::chat_runner::canonical_dir(cwd);
+    let db = latest_state_db(&home)?;
+    let conn = rusqlite::Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(name, ''), COALESCE(title, ''), COALESCE(first_user_message, ''), \
+             rollout_path, created_at, updated_at \
+             FROM threads \
+             WHERE archived = 0 AND cwd = ?1 AND COALESCE(originator, '') != 'clanman' \
+             ORDER BY updated_at DESC LIMIT 40",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![canonical], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })
+        .ok()?;
+
+    let mut best: Option<(u8, bool, i64, String)> = None;
+    for row in rows.flatten() {
+        let (id, name, title, first_msg, rollout_path, thread_created, updated_at) = row;
+        if claimed.contains(&id) {
+            continue;
+        }
+        let mut score = 0u8;
+        if let Some(ft) = &footer_title {
+            if !name.is_empty() && ft == &name {
+                score = score.max(4);
+            } else if prompt_matches_text(ft, &title) || prompt_matches_text(ft, &first_msg) {
+                score = score.max(3);
+            }
+        }
+        if prompts.iter().any(|p| prompt_matches_text(p, &first_msg)) {
+            score = score.max(3);
+        }
+        if score == 0
+            && !prompts.is_empty()
+            && let Ok(raw) = std::fs::read_to_string(&rollout_path)
+        {
+            let turns = parse_codex_rollout(&raw);
+            if turns
+                .iter()
+                .rev()
+                .filter(|t| t.role == ChatRole::User)
+                .take(8)
+                .any(|t| prompts.iter().any(|p| prompt_matches_text(p, &t.content)))
+            {
+                score = 2;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        let recent_for_session = thread_created >= created_at - 5;
+        let candidate = (score, recent_for_session, updated_at, id);
+        if best
+            .as_ref()
+            .is_none_or(|cur| (candidate.0, candidate.1, candidate.2) > (cur.0, cur.1, cur.2))
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, id)| id)
+}
+
+/// Load structured conversation history directly from Codex's live rollout JSONL.
+pub async fn load_live_history(
+    state: &DaemonState,
+    session: &Session,
+    dir: &str,
+    pane_alive: bool,
+    pane: &str,
+) -> Option<Vec<ChatTurn>> {
+    let mut thread_id = state.store.get_provider_session_id(session.id);
+
+    if pane_alive {
+        let needs_discovery = match thread_id.as_deref() {
+            None => true,
+            Some(id) => thread_is_headless_clanman(id) || rollout_path_for_thread(id).is_none(),
+        };
+        if needs_discovery {
+            let full_pane = if pane.lines().count() < 40 {
+                state
+                    .tmux
+                    .capture_pane(&session.tmux_session, 200)
+                    .await
+                    .unwrap_or_else(|_| pane.to_owned())
+            } else {
+                pane.to_owned()
+            };
+            let claimed = state.store.list_other_provider_session_ids(session.id);
+            if let Some(discovered) =
+                discover_live_thread_id(dir, session.created_at.timestamp(), &full_pane, &claimed)
+            {
+                if thread_id.as_deref() != Some(discovered.as_str()) {
+                    let _ = state.store.set_provider_session_id(session.id, &discovered);
+                }
+                thread_id = Some(discovered);
+            } else if thread_id.as_deref().is_some_and(thread_is_headless_clanman) {
+                // Don't display a stale headless thread while the live tmux TUI hasn't started one.
+                return None;
+            }
+        }
+    }
+
+    let path = rollout_path_for_thread(thread_id.as_deref()?)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let turns = parse_codex_rollout(&raw);
+    if turns.is_empty() { None } else { Some(turns) }
+}
+
+fn format_codex_command(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.trim().to_owned();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    if parts.len() == 3
+        && matches!(parts[1], "-c" | "-lc")
+        && (parts[0].ends_with("sh") || parts[0].ends_with("bash") || parts[0].ends_with("zsh"))
+    {
+        return parts[2].trim().to_owned();
+    }
+    parts.join(" ")
+}
+
+fn join_content_texts(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Parse a Codex session rollout JSONL (supporting both modern `item_completed`
+/// and legacy `event_msg` / `response_item` formats) into Clanman chat turns.
+pub fn parse_codex_rollout(raw: &str) -> Vec<ChatTurn> {
+    let entries: Vec<Value> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let has_item_completed = entries.iter().any(|val| {
+        val.get("type").and_then(Value::as_str) == Some("event_msg")
+            && val
+                .get("payload")
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                == Some("item_completed")
+    });
+
+    let mut turns = Vec::new();
+    if has_item_completed {
+        for val in &entries {
+            if val.get("type").and_then(Value::as_str) != Some("event_msg") {
+                continue;
+            }
+            let payload = &val["payload"];
+            if payload.get("type").and_then(Value::as_str) != Some("item_completed") {
+                continue;
+            }
+            let item = &payload["item"];
+            match item.get("type").and_then(Value::as_str) {
+                Some("UserMessage") => {
+                    let text = join_content_texts(&item["content"]);
+                    if !text.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::User,
+                            title: None,
+                            content: text,
+                        });
+                    }
+                }
+                Some("AgentMessage") => {
+                    let text = join_content_texts(&item["content"]);
+                    if !text.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Assistant,
+                            title: None,
+                            content: text,
+                        });
+                    }
+                }
+                Some("Reasoning") => {
+                    let text = ["summary_text", "raw_content", "summary", "content"]
+                        .iter()
+                        .flat_map(|k| item[*k].as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Thinking,
+                            title: Some("Reasoning".into()),
+                            content: text,
+                        });
+                    }
+                }
+                Some("CommandExecution") => {
+                    let cmd = format_codex_command(&item["command"]);
+                    if !cmd.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Tool,
+                            title: Some("Shell".into()),
+                            content: cmd,
+                        });
+                    }
+                }
+                Some("FileChange") => {
+                    let paths = item["changes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.get("path").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !paths.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Tool,
+                            title: Some("Edit".into()),
+                            content: paths,
+                        });
+                    }
+                }
+                Some("McpToolCall" | "DynamicToolCall") => {
+                    let tool = item["tool"].as_str().unwrap_or("").trim();
+                    if !tool.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Tool,
+                            title: Some("Tool".into()),
+                            content: tool.to_owned(),
+                        });
+                    }
+                }
+                Some("Extension") => {
+                    let kind = item["kind"].as_str().unwrap_or("Tool");
+                    let content = item["query"]
+                        .as_str()
+                        .or_else(|| item["action"]["url"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !content.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Tool,
+                            title: Some(kind.to_owned()),
+                            content: content.to_owned(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        return turns;
+    }
+
+    // Legacy rollout format (pre-paginated `event_msg` + `response_item`).
+    for val in &entries {
+        let entry_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = &val["payload"];
+        let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        match (entry_type, ptype) {
+            ("event_msg", "user_message") => {
+                if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                    let t = msg.trim();
+                    if !t.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::User,
+                            title: None,
+                            content: t.to_owned(),
+                        });
+                    }
+                }
+            }
+            ("event_msg", "agent_message") => {
+                if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                    let t = msg.trim();
+                    if !t.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Assistant,
+                            title: None,
+                            content: t.to_owned(),
+                        });
+                    }
+                }
+            }
+            ("event_msg", "agent_reasoning") => {
+                if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Thinking,
+                            title: Some("Reasoning".into()),
+                            content: t.to_owned(),
+                        });
+                    }
+                }
+            }
+            ("response_item", "custom_tool_call" | "function_call") => {
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool");
+                let raw_arg = payload
+                    .get("input")
+                    .or_else(|| payload.get("arguments"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let summary = if raw_arg.len() > 160 {
+                    format!("{}…", raw_arg.chars().take(160).collect::<String>())
+                } else {
+                    raw_arg.to_owned()
+                };
+                if !summary.is_empty() {
+                    turns.push(ChatTurn {
+                        role: ChatRole::Tool,
+                        title: Some(name.to_owned()),
+                        content: summary,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
 
 pub async fn run(
     state: &std::sync::Arc<DaemonState>,
@@ -577,5 +1082,69 @@ mod tests {
             state.store.list_chat_turns(id).unwrap()[0].content,
             "Command declined."
         );
+    }
+
+    #[test]
+    fn parses_modern_and_legacy_codex_rollouts() {
+        let modern = concat!(
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Check git status"}]}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","summary_text":["Inspecting workspace"]}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["/bin/zsh","-lc","git status"]}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Working tree is clean."}]}}}"#,
+            "\n",
+        );
+        let turns = parse_codex_rollout(modern);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].role, ChatRole::User);
+        assert_eq!(turns[0].content, "Check git status");
+        assert_eq!(turns[1].role, ChatRole::Thinking);
+        assert_eq!(turns[1].content, "Inspecting workspace");
+        assert_eq!(turns[2].role, ChatRole::Tool);
+        assert_eq!(turns[2].title.as_deref(), Some("Shell"));
+        assert_eq!(turns[2].content, "git status");
+        assert_eq!(turns[3].role, ChatRole::Assistant);
+        assert_eq!(turns[3].content, "Working tree is clean.");
+
+        let legacy = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"hi there"}}"#,
+            "\n",
+        );
+        let legacy_turns = parse_codex_rollout(legacy);
+        assert_eq!(legacy_turns.len(), 2);
+        assert_eq!(legacy_turns[0].role, ChatRole::User);
+        assert_eq!(legacy_turns[0].content, "hello");
+        assert_eq!(legacy_turns[1].role, ChatRole::Assistant);
+        assert_eq!(legacy_turns[1].content, "hi there");
+    }
+
+    #[test]
+    fn extracts_codex_pane_signals_without_matching_blank_composer() {
+        let blank = concat!(
+            "  >_ OpenAI Codex (v0.174.0)\n",
+            "────────────────────────────────────────\n",
+            "› Ask Codex to do anything\n",
+            "────────────────────────────────────────\n",
+            "  GPT-6.2-Sol low · /tmp/demo\n",
+        );
+        let (prompts, title) = extract_codex_pane_signals(blank);
+        assert!(prompts.is_empty());
+        assert!(title.is_none());
+
+        let active = concat!(
+            "› Reply with only the word PONG\n",
+            "• PONG\n",
+            "────────────────────────────────────────\n",
+            "› Ask Codex to do anything\n",
+            "────────────────────────────────────────\n",
+            "  GPT-6.2-Sol low · /tmp/demo · Reply PONG\n",
+        );
+        let (prompts, title) = extract_codex_pane_signals(active);
+        assert_eq!(prompts, vec!["Reply with only the word PONG"]);
+        assert_eq!(title.as_deref(), Some("Reply PONG"));
     }
 }

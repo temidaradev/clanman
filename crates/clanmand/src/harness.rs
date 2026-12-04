@@ -118,13 +118,19 @@ impl HarnessRegistry {
                 resolve_binary("codex")
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "codex".into()),
-                Vec::new(),
+                match resume_conversation {
+                    Some(conv) => vec!["resume".into(), conv.to_string()],
+                    None => Vec::new(),
+                },
             ),
             HarnessKind::Agy => {
                 let (bin, mut args) = crate::agy::launch();
-                if let Some(id) = resume_conversation {
-                    args.extend(["--conversation".into(), id.to_owned()]);
-                }
+                let log_path = crate::agy::prepare_session_log_path(session_id);
+                args.extend(crate::agy::tui_args(
+                    log_path.as_deref(),
+                    resume_conversation,
+                    crate::agy::dangerously_skip_permissions(profile),
+                ));
                 (bin, args)
             }
             HarnessKind::Autolith => (
@@ -350,5 +356,72 @@ pub(crate) fn shell_escape(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_with_skip(value: &str) -> ProviderProfile {
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_ENV.into(),
+            value.into(),
+        );
+        ProviderProfile {
+            id: "test".into(),
+            name: "Test".into(),
+            description: None,
+            backend: ProviderBackend::Native,
+            extra_env,
+        }
+    }
+
+    #[test]
+    fn agy_tui_launch_respects_opt_in_skip_permissions() {
+        let registry = HarnessRegistry { custom: Vec::new() };
+        let session_id = Uuid::new_v4();
+
+        let off_profile = profile_with_skip("0");
+        let (default_cmd, _) = registry.build_launch(
+            session_id,
+            &HarnessKind::Agy,
+            Some(&off_profile),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !default_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
+            "unexpected flag in default agy command: {default_cmd}"
+        );
+
+        let on_profile = profile_with_skip("1");
+        let (opt_in_cmd, _) = registry.build_launch(
+            session_id,
+            &HarnessKind::Agy,
+            Some(&on_profile),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            opt_in_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
+            "expected flag in opt-in agy command: {opt_in_cmd}"
+        );
+
+        let (codex_cmd, _) = registry.build_launch(
+            session_id,
+            &HarnessKind::Codex,
+            Some(&on_profile),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !codex_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
+            "codex launch must not receive agy flag: {codex_cmd}"
+        );
     }
 }

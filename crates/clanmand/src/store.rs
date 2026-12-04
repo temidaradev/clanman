@@ -411,6 +411,25 @@ impl Store {
         Ok(())
     }
 
+    /// All provider conversation/thread IDs currently bound to sessions other than `exclude_session`.
+    pub fn list_other_provider_session_ids(
+        &self,
+        exclude_session: Uuid,
+    ) -> std::collections::HashSet<String> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn
+            .prepare("SELECT provider_session_id FROM session_provider_ids WHERE session_id != ?1")
+        else {
+            return Default::default();
+        };
+        let Ok(rows) = stmt.query_map(params![exclude_session.to_string()], |r| {
+            r.get::<_, String>(0)
+        }) else {
+            return Default::default();
+        };
+        rows.flatten().collect()
+    }
+
     // ---- Usage Tracking ----
 
     pub fn record_usage(

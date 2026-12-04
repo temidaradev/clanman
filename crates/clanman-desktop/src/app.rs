@@ -1407,8 +1407,14 @@ impl ClanmanApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(Ok(())) => app.fetch_chat_for_session(session_id, cx),
-                    Ok(Err(e)) => app.set_banner(format!("Send prompt failed: {e}"), true),
-                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                    Ok(Err(e)) => {
+                        app.sync_working(false, cx);
+                        app.set_banner(format!("Send prompt failed: {e}"), true);
+                    }
+                    Err(e) => {
+                        app.sync_working(false, cx);
+                        app.set_banner(format!("Task error: {e}"), true);
+                    }
                 }
                 cx.notify();
             });

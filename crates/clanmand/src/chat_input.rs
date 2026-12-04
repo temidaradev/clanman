@@ -227,6 +227,82 @@ fn menu_row(line: &str) -> Option<(&str, &str, bool)> {
         .then_some((number, label, selected))
 }
 
+pub(crate) fn is_menu_row(line: &str) -> bool {
+    menu_row(line).is_some()
+}
+
+struct UnnumberedMenu {
+    rows: Vec<(String, String, bool)>,
+    snippet: String,
+}
+
+fn unnumbered_cursor_menu(pane: &str) -> Option<UnnumberedMenu> {
+    // Split the tail of the pane into paragraphs (contiguous non-empty lines).
+    let mut paragraphs: Vec<Vec<String>> = Vec::new();
+    let mut current = Vec::new();
+    for raw in pane.lines() {
+        let cleaned = raw
+            .trim_matches(|c: char| c.is_whitespace() || "│┃║╭╮╰╯─═".contains(c))
+            .to_owned();
+        if cleaned.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(cleaned);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    let start_para = paragraphs.len().saturating_sub(8);
+    for idx in (start_para..paragraphs.len()).rev() {
+        let block = &paragraphs[idx];
+        if block.len() < 2 || block.len() > 10 {
+            continue;
+        }
+        let cursor_indices: Vec<usize> = block
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let mut chars = line.chars();
+                let first = chars.next()?;
+                let rest = chars.as_str();
+                (matches!(first, '❯' | '›' | '>' | '➤' | '▸')
+                    && rest.starts_with(char::is_whitespace)
+                    && !rest.trim().is_empty())
+                .then_some(i)
+            })
+            .collect();
+        if cursor_indices.len() != 1 {
+            continue;
+        }
+        let rows: Vec<(String, String, bool)> = block
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let selected = i == cursor_indices[0];
+                let label = if selected {
+                    line.trim_start_matches(['❯', '›', '>', '➤', '▸'])
+                        .trim()
+                        .to_owned()
+                } else {
+                    line.trim().to_owned()
+                };
+                ((i + 1).to_string(), label, selected)
+            })
+            .collect();
+        let snippet_start = idx.saturating_sub(3);
+        let snippet = paragraphs[snippet_start..=idx]
+            .iter()
+            .flat_map(|p| p.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(UnnumberedMenu { rows, snippet });
+    }
+    None
+}
+
 pub fn terminal_input(pane: &str) -> Option<TerminalInput> {
     let lines: Vec<_> = pane
         .lines()
@@ -243,12 +319,16 @@ pub fn terminal_input(pane: &str) -> Option<TerminalInput> {
     let has_cursor = rows.iter().any(|(_, (_, _, selected))| *selected);
     let menu_instructions = lower.contains("select an option")
         || lower.contains("enter to select")
+        || lower.contains("enter to confirm")
+        || lower.contains("enter confirm")
+        || lower.contains("↑/↓ navigate")
         || lower.contains("arrow keys")
         || lower.contains("choose an option");
     let last = recent.last()?.to_ascii_lowercase();
     let idle_composer = last == ">"
         || last == "❯"
         || last == "›"
+        || last.starts_with("> ")
         || last.starts_with("❯ ")
         || last.starts_with("› ");
     let choice = |id: &str, label: &str| ChatInputChoice {
@@ -267,7 +347,11 @@ pub fn terminal_input(pane: &str) -> Option<TerminalInput> {
         && rows.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0)
     {
         selected = rows.iter().position(|(_, (_, _, active))| *active);
-        if selected.is_none() && (lower.contains("arrow keys") || lower.contains("enter to select"))
+        if selected.is_none()
+            && (lower.contains("arrow keys")
+                || lower.contains("enter to select")
+                || lower.contains("enter to confirm")
+                || lower.contains("↑/↓ navigate"))
         {
             selected = Some(0);
         }
@@ -287,6 +371,31 @@ pub fn terminal_input(pane: &str) -> Option<TerminalInput> {
             choices.push(choice("submit", "Submit selection"));
         }
         snippet = recent[rows[0].0.saturating_sub(5)..].join("\n");
+        reason = "Choose an option";
+    } else if menu_instructions
+        && !crate::chat_runner::tui_input_ready(pane)
+        && let Some(UnnumberedMenu {
+            rows: menu_rows,
+            snippet: menu_snippet,
+        }) = unnumbered_cursor_menu(pane)
+    {
+        selected = menu_rows.iter().position(|(_, _, active)| *active);
+        multiselect = selected.is_some()
+            && (lower.contains("space to select") || lower.contains("space to toggle"));
+        choices = menu_rows
+            .iter()
+            .map(|(id, label, _)| {
+                if multiselect {
+                    choice(id, &format!("Toggle {label}"))
+                } else {
+                    choice(id, label)
+                }
+            })
+            .collect();
+        if multiselect {
+            choices.push(choice("submit", "Submit selection"));
+        }
+        snippet = menu_snippet;
         reason = "Choose an option";
     } else if !idle_composer
         && ["[y/n]", "(y/n)", "[yes/no]", "(yes/no)"]
@@ -355,6 +464,39 @@ mod tests {
         assert_eq!(prompt.selected, Some(0));
         assert_eq!(prompt.input.choices[1].label, "No, exit");
         assert!(terminal_input("1. First point\n2. Second point\n❯\n").is_none());
+    }
+
+    #[test]
+    fn detects_agy_unnumbered_trust_dialog_without_false_positive_on_idle_composer() {
+        let trust = concat!(
+            "Do you trust the contents of this project?\n\n",
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n\n",
+            "> Yes, I trust this folder\n",
+            "  No, exit\n\n",
+            "  ↑/↓ Navigate · enter Confirm\n",
+            "                                              auto · Gemini 4 Neon · high\n",
+        );
+        let prompt = terminal_input(trust).unwrap();
+        assert_eq!(prompt.selected, Some(0));
+        assert_eq!(prompt.input.choices.len(), 2);
+        assert_eq!(prompt.input.choices[0].label, "Yes, I trust this folder");
+        assert_eq!(prompt.input.choices[1].label, "No, exit");
+
+        let idle_agy = concat!(
+            "────────────────────────────────────────\n",
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n",
+            "────────────────────────────────────────\n",
+            "? for shortcuts                         auto · Gemini 4 Neon · high\n",
+        );
+        assert!(terminal_input(idle_agy).is_none());
+
+        let idle_codex = concat!(
+            "────────────────────────────────────────\n",
+            "› Ask Codex to do anything\n",
+            "────────────────────────────────────────\n",
+            "  GPT-6.2-Sol low · /tmp/demo\n",
+        );
+        assert!(terminal_input(idle_codex).is_none());
     }
 
     #[test]

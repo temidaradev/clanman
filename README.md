@@ -45,6 +45,8 @@ Use an Antigravity CLI with `agy acp` support or a Codex CLI with `codex app-ser
 
 On NixOS, Clanman's flake package and development shell provide the loader for Google's generic Linux `agy` binary. When running a standalone daemon build, set `CLANMAN_AGY_LOADER` to your compatible glibc dynamic loader if the binary fails with a `stub-ld` error.
 
+Antigravity sessions keep normal approval prompts by default (both tmux TUI and `agy acp`). To explicitly opt into auto-approving tool permission requests, start `clanmand` with `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS=1` (or set it in a provider profile's `extra_env`), which passes `--dangerously-skip-permissions` to `agy` and `agy acp`.
+
 ## Use it from another computer
 
 Sign in on each machine with Clanman Connect, then switch machines from the sidebar. Every session (chat, terminal, diffs) works remotely over Tailscale or LAN. Setup: [`docs/remote.md`](docs/remote.md).

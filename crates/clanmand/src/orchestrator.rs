@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use chrono::Utc;
 use clanman_protocol::{
     AgentMessage, AgentRole, CreateOrchestrationRequest, CreateSessionRequest, DaemonEvent,
-    HarnessKind, Orchestration, OrchestrationDetail, OrchestrationNode, OrchestrationStatus,
+    Orchestration, OrchestrationDetail, OrchestrationNode, OrchestrationStatus,
     SendAgentMessageRequest, Session, SpawnAgentRequest,
 };
 use std::sync::Arc;
@@ -200,28 +200,12 @@ impl DaemonState {
             req.god_harness.as_str(),
         );
 
-        let profile = chief_session
-            .profile_id
-            .as_deref()
-            .and_then(|pid| self.store.get_profile(pid).ok().flatten());
-        if matches!(
-            chief_session.harness,
-            HarnessKind::Claude | HarnessKind::Codex
-        ) {
-            let _ = crate::chat_runner::spawn_structured_turn(
-                self.clone(),
-                chief_session.clone(),
-                profile,
-                chief_prompt,
-            );
-        } else {
-            let tmux = self.tmux.clone();
-            let tmux_name = chief_session.tmux_session.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                let _ = tmux.send_keys(&tmux_name, &chief_prompt, true).await;
-            });
-        }
+        crate::chat_runner::spawn_initial_prompt(
+            self.tmux.clone(),
+            chief_session.tmux_session.clone(),
+            chief_session.harness.clone(),
+            chief_prompt,
+        );
 
         Ok(OrchestrationDetail {
             orchestration,
@@ -306,25 +290,12 @@ impl DaemonState {
         });
 
         // Kick off the spawned Agent/Subagent immediately!
-        let profile = session
-            .profile_id
-            .as_deref()
-            .and_then(|pid| self.store.get_profile(pid).ok().flatten());
-        if matches!(session.harness, HarnessKind::Claude | HarnessKind::Codex) {
-            let _ = crate::chat_runner::spawn_structured_turn(
-                self.clone(),
-                session.clone(),
-                profile,
-                child_prompt,
-            );
-        } else {
-            let tmux = self.tmux.clone();
-            let tmux_name = session.tmux_session.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                let _ = tmux.send_keys(&tmux_name, &child_prompt, true).await;
-            });
-        }
+        crate::chat_runner::spawn_initial_prompt(
+            self.tmux.clone(),
+            session.tmux_session.clone(),
+            session.harness.clone(),
+            child_prompt,
+        );
 
         Ok((node, session))
     }

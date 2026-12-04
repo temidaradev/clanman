@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
-use clanman_protocol::{ChatInputChoice, ChatRole, ProviderProfile, Session};
+use clanman_protocol::{ChatInputChoice, ChatRole, ChatTurn, ProviderProfile, Session};
+use rusqlite::OpenFlags;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -11,6 +13,375 @@ use uuid::Uuid;
 use crate::harness::resolve_binary;
 use crate::state::DaemonState;
 use crate::stdio_rpc::{HarnessProcess, StdioRpc, rpc_result};
+
+pub fn session_log_path(session_id: Uuid) -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman")
+        .join("agy-logs")
+        .join(format!("{session_id}.log"))
+}
+
+pub fn prepare_session_log_path(session_id: Uuid) -> Option<PathBuf> {
+    let path = session_log_path(session_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    Some(path)
+}
+
+pub fn cleanup_session_log(session_id: Uuid) {
+    let _ = std::fs::remove_file(session_log_path(session_id));
+}
+
+fn agy_data_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-cli"))
+}
+
+pub fn transcript_path(conversation_id: &str) -> Option<PathBuf> {
+    if conversation_id.is_empty()
+        || !conversation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let path = agy_data_dir()?
+        .join("brain")
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    path.is_file().then_some(path)
+}
+
+/// Extract the latest active conversation UUID from a per-session `agy --log-file` log.
+pub fn conversation_id_from_log(raw: &str) -> Option<String> {
+    const MARKERS: [&str; 5] = [
+        "Sending user message to conversation ",
+        "Forwarding user message to conversation ",
+        "Streaming conversation ",
+        "Created conversation ",
+        "for conversation ",
+    ];
+    for line in raw.lines().rev() {
+        for marker in MARKERS {
+            if let Some((_, rest)) = line.split_once(marker) {
+                let token = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .next()
+                    .unwrap_or("");
+                if Uuid::parse_str(token).is_ok() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_agy_pane_prompts(pane: &str) -> Vec<String> {
+    let lines: Vec<&str> = pane.lines().map(str::trim).collect();
+    let is_rule = |l: &str| l.chars().count() >= 4 && l.chars().all(|c| c == '─');
+    // Stop before the bottom composer box so we don't match its placeholder text.
+    let composer_top = (0..lines.len())
+        .rev()
+        .find(|&i| {
+            is_rule(lines[i])
+                && i + 2 < lines.len()
+                && lines[i + 1].starts_with('>')
+                && (i + 2..lines.len().min(i + 11)).any(|j| is_rule(lines[j]))
+        })
+        .unwrap_or(lines.len());
+    lines[..composer_top]
+        .iter()
+        .filter_map(|line| {
+            let text = line.strip_prefix("> ")?.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .collect()
+}
+
+/// Fallback for pre-existing Agy tmux sessions launched without `--log-file`:
+/// match an unclaimed conversation in `conversation_summaries.db` for the same
+/// workspace whose user prompt is visible in the tmux pane.
+fn discover_conversation_id_from_db(
+    cwd: &str,
+    pane: &str,
+    claimed: &HashSet<String>,
+) -> Option<String> {
+    let pane_prompts = extract_agy_pane_prompts(pane);
+    if pane_prompts.is_empty() {
+        return None;
+    }
+    let db_path = agy_data_dir()?.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT conversation_id, workspace_uris FROM conversation_summaries \
+             ORDER BY last_modified_time DESC LIMIT 40",
+        )
+        .ok()?;
+    let canonical = crate::chat_runner::canonical_dir(cwd);
+    let uri_needle = format!("file://{canonical}");
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for row in rows.flatten() {
+        let (conv_id, uris) = row;
+        if claimed.contains(&conv_id) || !uris.contains(&uri_needle) {
+            continue;
+        }
+        let Some(path) = transcript_path(&conv_id) else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let turns = parse_agy_transcript(&raw);
+        let matches_pane = turns.iter().any(|t| {
+            if t.role != ChatRole::User {
+                return false;
+            }
+            let first_line = t.content.lines().next().unwrap_or("").trim();
+            !first_line.is_empty()
+                && pane_prompts.iter().any(|p| {
+                    p == first_line || first_line.starts_with(p) || p.starts_with(first_line)
+                })
+        });
+        if matches_pane {
+            return Some(conv_id);
+        }
+    }
+    None
+}
+
+/// Load structured conversation history directly from Antigravity's live JSONL transcript.
+pub async fn load_live_history(
+    state: &DaemonState,
+    session: &Session,
+    dir: &str,
+    pane_alive: bool,
+    pane: &str,
+) -> Option<Vec<ChatTurn>> {
+    let mut conv_id = state.store.get_provider_session_id(session.id);
+
+    if pane_alive {
+        let log_path = session_log_path(session.id);
+        if log_path.is_file() {
+            // Per-session log file is the exact source of truth for this tmux pane.
+            if let Ok(raw) = std::fs::read_to_string(&log_path)
+                && let Some(active) = conversation_id_from_log(&raw)
+            {
+                if conv_id.as_deref() != Some(active.as_str()) {
+                    let _ = state.store.set_provider_session_id(session.id, &active);
+                }
+                conv_id = Some(active);
+            } else if conv_id.is_none() {
+                return None;
+            }
+        } else {
+            // Pre-existing tmux pane without `--log-file`: look up matching live conversation.
+            let full_pane = if pane.lines().count() < 40 {
+                state
+                    .tmux
+                    .capture_pane(&session.tmux_session, 200)
+                    .await
+                    .unwrap_or_else(|_| pane.to_owned())
+            } else {
+                pane.to_owned()
+            };
+            let claimed = state.store.list_other_provider_session_ids(session.id);
+            let discovered = discover_conversation_id_from_db(dir, &full_pane, &claimed)?;
+            if conv_id.as_deref() != Some(discovered.as_str()) {
+                let _ = state.store.set_provider_session_id(session.id, &discovered);
+            }
+            conv_id = Some(discovered);
+        }
+    }
+
+    let path = transcript_path(conv_id.as_deref()?)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let turns = parse_agy_transcript(&raw);
+    if turns.is_empty() { None } else { Some(turns) }
+}
+
+fn unwrap_user_request(raw: &str) -> String {
+    if let Some((_, after_open)) = raw.split_once("<USER_REQUEST>")
+        && let Some((inner, _)) = after_open.split_once("</USER_REQUEST>")
+    {
+        return inner.trim().to_owned();
+    }
+    raw.trim().to_owned()
+}
+
+fn unwrap_json_string(val: &Value) -> Option<String> {
+    let s = val.as_str()?;
+    let trimmed = s.trim();
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+    {
+        return Some(parsed);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn format_agy_tool_args(args: Option<&Value>) -> String {
+    let Some(obj) = args.and_then(Value::as_object) else {
+        return String::new();
+    };
+    for key in [
+        "toolSummary",
+        "CommandLine",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "Query",
+        "query",
+        "Description",
+        "url",
+    ] {
+        if let Some(val) = obj.get(key).and_then(unwrap_json_string)
+            && !val.trim().is_empty()
+        {
+            return val.trim().to_owned();
+        }
+    }
+    let compact = serde_json::to_string(obj).unwrap_or_default();
+    if compact.len() > 160 {
+        format!("{}…", compact.chars().take(160).collect::<String>())
+    } else {
+        compact
+    }
+}
+
+/// Parse an Antigravity CLI `transcript.jsonl` into structured Clanman chat turns.
+pub fn parse_agy_transcript(raw: &str) -> Vec<ChatTurn> {
+    let mut turns = Vec::new();
+    for line in raw.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let source = val.get("source").and_then(Value::as_str).unwrap_or("");
+        match step_type {
+            "USER_INPUT" if source == "USER_EXPLICIT" || source.is_empty() => {
+                if let Some(raw_content) = val.get("content").and_then(Value::as_str) {
+                    let content = unwrap_user_request(raw_content);
+                    if !content.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::User,
+                            title: None,
+                            content,
+                        });
+                    }
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(thinking) = val.get("thinking").and_then(Value::as_str) {
+                    let t = thinking.trim();
+                    if !t.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Thinking,
+                            title: Some("Thinking".into()),
+                            content: t.to_owned(),
+                        });
+                    }
+                }
+                if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let name = call.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                        let summary = format_agy_tool_args(call.get("args"));
+                        turns.push(ChatTurn {
+                            role: ChatRole::Tool,
+                            title: Some(name.to_owned()),
+                            content: summary,
+                        });
+                    }
+                }
+                if let Some(content) = val.get("content").and_then(Value::as_str) {
+                    let t = content.trim();
+                    if !t.is_empty() {
+                        turns.push(ChatTurn {
+                            role: ChatRole::Assistant,
+                            title: None,
+                            content: t.to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+pub const DANGEROUSLY_SKIP_PERMISSIONS_ENV: &str = "CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS";
+pub const DANGEROUSLY_SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
+
+pub fn parse_env_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Opt-in check for passing `--dangerously-skip-permissions` to `agy` (TUI and ACP).
+/// Normal approval prompts remain the default unless `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS`
+/// is explicitly enabled (either on the profile's `extra_env` or in `clanmand`'s environment).
+pub fn dangerously_skip_permissions(profile: Option<&ProviderProfile>) -> bool {
+    if let Some(val) = profile.and_then(|p| p.extra_env.get(DANGEROUSLY_SKIP_PERMISSIONS_ENV)) {
+        return parse_env_flag(Some(val));
+    }
+    parse_env_flag(
+        std::env::var(DANGEROUSLY_SKIP_PERMISSIONS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub fn tui_args(
+    log_path: Option<&Path>,
+    resume_conversation: Option<&str>,
+    skip_permissions: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(path) = log_path {
+        args.extend(["--log-file".into(), path.display().to_string()]);
+    }
+    if let Some(id) = resume_conversation {
+        args.extend(["--conversation".into(), id.to_owned()]);
+    }
+    if skip_permissions {
+        args.push(DANGEROUSLY_SKIP_PERMISSIONS_FLAG.into());
+    }
+    args
+}
+
+pub fn acp_args(skip_permissions: bool) -> Vec<String> {
+    let mut args = vec!["acp".into()];
+    if skip_permissions {
+        args.push(DANGEROUSLY_SKIP_PERMISSIONS_FLAG.into());
+    }
+    args
+}
+
+pub fn acp_launch(skip_permissions: bool) -> (String, Vec<String>) {
+    let (bin, mut args) = launch();
+    args.extend(acp_args(skip_permissions));
+    (bin, args)
+}
 
 pub fn launch() -> (String, Vec<String>) {
     let binary = resolve_binary("agy")
@@ -50,17 +421,13 @@ pub async fn run(
     profile: Option<&ProviderProfile>,
     prompt: &str,
 ) -> Result<()> {
-    let (bin, args) = launch();
+    let (bin, args) = acp_launch(dangerously_skip_permissions(profile));
     let cwd = session
         .worktree_path
         .as_deref()
         .unwrap_or(&session.workspace_path);
     let mut command = Command::new(bin);
-    command
-        .args(args)
-        .arg("acp")
-        .current_dir(cwd)
-        .env("PWD", cwd);
+    command.args(args).current_dir(cwd).env("PWD", cwd);
     if let Some(profile) = profile {
         command.envs(&profile.extra_env);
     }
@@ -271,5 +638,140 @@ mod tests {
                 "result": {"outcome": {"outcome": "selected", "optionId": "deny_once"}}
             })
         );
+    }
+
+    #[test]
+    fn extracts_latest_conversation_id_from_agy_log() {
+        let log = concat!(
+            "I1204 11:25:46.144 manager.go:1212] Full redraw completed (RerenderAll) for conversation  (epoch 0, items 1) in 0s\n",
+            "I1204 11:25:51.205 server.go:1270] Created conversation e6982c48-1dd0-4a89-ab6b-68ba921d32cb (backend=BACKEND_TYPE_UNSPECIFIED)\n",
+            "I1204 11:26:10.001 server.go:1902] Sending user message to conversation 11111111-2222-3333-4444-555555555555 (items=1, media=0)\n",
+        );
+        assert_eq!(
+            conversation_id_from_log(log).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            conversation_id_from_log(
+                "I1204 11:25:46.144 manager.go:1212] Full redraw completed (RerenderAll) for conversation  (epoch 0, items 1)\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_agy_transcript_turns() {
+        let raw = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nReply with PONG\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"ignore me"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"Checking repo","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git status\"","toolSummary":"\"Check git status\""}}],"content":""}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","content":"tool output"}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","content":"PONG"}"#,
+            "\n",
+        );
+        let turns = parse_agy_transcript(raw);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].role, ChatRole::User);
+        assert_eq!(turns[0].content, "Reply with PONG");
+        assert_eq!(turns[1].role, ChatRole::Thinking);
+        assert_eq!(turns[1].content, "Checking repo");
+        assert_eq!(turns[2].role, ChatRole::Tool);
+        assert_eq!(turns[2].title.as_deref(), Some("run_command"));
+        assert_eq!(turns[2].content, "Check git status");
+        assert_eq!(turns[3].role, ChatRole::Assistant);
+        assert_eq!(turns[3].content, "PONG");
+    }
+
+    #[test]
+    fn ignores_composer_placeholder_when_extracting_agy_pane_prompts() {
+        let idle = "────────\n> Auto mode: edits & safe commands auto-approved\n────────\n? for shortcuts\n";
+        assert!(extract_agy_pane_prompts(idle).is_empty());
+
+        let active = "────────\n> Reply with only the word PONG\n\n  PONG\n────────\n> Auto mode\n────────\n";
+        assert_eq!(
+            extract_agy_pane_prompts(active),
+            vec!["Reply with only the word PONG"]
+        );
+    }
+
+    #[test]
+    fn dangerously_skip_permissions_flag_is_explicit_opt_in() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("random"),
+        ] {
+            assert!(!parse_env_flag(off), "expected false for {off:?}");
+        }
+        for on in [
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some(" yes "),
+            Some("on"),
+        ] {
+            assert!(parse_env_flag(on), "expected true for {on:?}");
+        }
+
+        let mut on_env = std::collections::BTreeMap::new();
+        on_env.insert(DANGEROUSLY_SKIP_PERMISSIONS_ENV.into(), "1".into());
+        let on_profile = ProviderProfile {
+            id: "agy-yolo".into(),
+            name: "Agy YOLO".into(),
+            description: None,
+            backend: clanman_protocol::ProviderBackend::Native,
+            extra_env: on_env,
+        };
+        assert!(dangerously_skip_permissions(Some(&on_profile)));
+
+        let mut off_env = std::collections::BTreeMap::new();
+        off_env.insert(DANGEROUSLY_SKIP_PERMISSIONS_ENV.into(), "0".into());
+        let off_profile = ProviderProfile {
+            id: "agy-safe".into(),
+            name: "Agy Safe".into(),
+            description: None,
+            backend: clanman_protocol::ProviderBackend::Native,
+            extra_env: off_env,
+        };
+        assert!(!dangerously_skip_permissions(Some(&off_profile)));
+    }
+
+    #[test]
+    fn tui_and_acp_argv_preserve_normal_approvals_by_default() {
+        let log = Path::new("/tmp/agy.log");
+
+        let default_tui = tui_args(Some(log), Some("conv-1"), false);
+        assert_eq!(
+            default_tui,
+            vec!["--log-file", "/tmp/agy.log", "--conversation", "conv-1"]
+        );
+        assert!(!default_tui.iter().any(|arg| arg.contains("dangerously")));
+
+        let opt_in_tui = tui_args(Some(log), Some("conv-1"), true);
+        assert_eq!(
+            opt_in_tui,
+            vec![
+                "--log-file",
+                "/tmp/agy.log",
+                "--conversation",
+                "conv-1",
+                "--dangerously-skip-permissions",
+            ]
+        );
+
+        let default_acp = acp_args(false);
+        assert_eq!(default_acp, vec!["acp"]);
+        assert!(!default_acp.iter().any(|arg| arg.contains("dangerously")));
+
+        let opt_in_acp = acp_args(true);
+        assert_eq!(opt_in_acp, vec!["acp", "--dangerously-skip-permissions"]);
     }
 }
