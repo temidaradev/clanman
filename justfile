@@ -1,7 +1,11 @@
-set shell := ["zsh", "-cu"]
+set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Default: start daemon + launch native macOS SwiftUI app
+# Default: start daemon + launch desktop app (SwiftUI on macOS, GPUI on Linux)
+[macos]
 default: mac
+
+[linux]
+default: gpui
 
 # Build all Rust binaries
 build-rust:
@@ -51,25 +55,25 @@ gpui: ensure-daemon
 build-apple:
     cd apps/apple && swift build
 
-# Run all Rust tests and verify Swift build
+# Run all Rust tests (and verify Swift build on macOS)
 test:
     cargo test --workspace
-    cd apps/apple && swift build
+    if [[ "{{os()}}" == "macos" ]]; then cd apps/apple && swift build; fi
 
 # Stop background daemon & sync processes
 stop:
-    -pkill -f "target/debug/clanmand" 2>/dev/null || true
-    -pkill -f "target/debug/clanman-sync" 2>/dev/null || true
+    -pkill -f "[t]arget/debug/clanmand" 2>/dev/null || true
+    -pkill -f "[t]arget/debug/clanman-sync" 2>/dev/null || true
     @echo "Stopped clanmand and clanman-sync."
 
 # ---- CI / release -------------------------------------------------------------------
 
-# Run the same checks as GitHub CI (fmt, clippy -D warnings, tests, Swift build)
+# Run the same checks as GitHub CI (fmt, clippy -D warnings, tests, plus Swift build on macOS)
 ci:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
-    cd apps/apple && swift build --product ClanmanMac
+    if [[ "{{os()}}" == "macos" ]]; then cd apps/apple && swift build --product ClanmanMac; fi
 
 # Format all Rust code
 fmt:
@@ -93,6 +97,7 @@ release version:
     [ "$(git branch --show-current)" = "master" ] || { echo "release from master"; exit 1; }
     git rev-parse -q --verify "refs/tags/v$v" >/dev/null && { echo "tag v$v exists"; exit 1; }
     perl -0pi -e 's/(\[workspace\.package\]\nversion = ")[^"]+"/${1}'"$v"'"/' Cargo.toml
+    if git diff --quiet Cargo.toml; then echo "failed to update version in Cargo.toml"; exit 1; fi
     cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace
     git add Cargo.toml Cargo.lock
     git commit -m "chore(release): v$v"

@@ -39,19 +39,20 @@ on the machines and no Tailscale**.
 ### Setting it up
 
 If some machine can't use Tailscale, run Clanman's small sync server somewhere
-every machine can reach. It keeps accounts and the list of machines.
+every machine can reach. It keeps accounts, the list of machines, and the
+outbound relay tunnels when a direct route isn't available.
 
 ```
  Machine A (clanmand + app) ─┐                ┌─ Machine B (clanmand + app)
                              ├── clanman-sync ┤
                              │  accounts +    │
-                             │  device list   │
+                             │  relay tunnels │
                              └────────────────┘
-        B's app ──── HTTP / WebSocket (Tailscale or LAN) ────▶ A's clanmand
+        B's app ──── Direct (Tailscale / LAN) or Relay fallback ────▶ A's clanmand
 ```
 
-The sync server only stores accounts, tokens and each machine's addresses.
-Session traffic goes directly between machines.
+Apps always prefer direct endpoints (Cloudflare Tunnel, Tailscale, LAN) and
+automatically fall back to `clanman-sync`'s relay when no direct route answers.
 
 ## 1. Run the sync server (once, on an always-on machine)
 
@@ -63,19 +64,21 @@ cargo run --release -p clanman-sync          # listens on 0.0.0.0:7430
   `~/Library/Application Support/clanman-sync/state.json` (macOS) or
   `~/.local/share/clanman-sync/state.json` (Linux). Override the location with
   `CLANMAN_SYNC_DATA_DIR`.
+- Bind address defaults to `0.0.0.0`; set `CLANMAN_SYNC_BIND=127.0.0.1` when
+  fronting it with Cloudflare Tunnel or a reverse proxy on the same host.
 - Once your account exists, lock sign-ups: `CLANMAN_SYNC_ALLOW_SIGNUP=false`.
-- Reach it over **Tailscale**, which is recommended: traffic is encrypted and
-  never exposed publicly. Use `http://<machine>.<tailnet>.ts.net:7430`.
+- Reach it over **Tailscale** or HTTPS (e.g. Cloudflare Tunnel) so traffic is
+  encrypted in transit. Over Tailscale, use `http://<machine>.<tailnet>.ts.net:7430`.
 
 ## 2. Sign in on every machine
 
 In the app, open **Account & Devices** (SwiftUI) or **Remote & Sync** (GPUI),
-enter the sync server URL, then **Sign in**. A browser tab opens. Enter your
-a username and password; the first sign-in creates the account.
+enter the sync server URL, then **Sign in**. A browser tab opens. Enter a
+username and password; the first sign-in creates the account.
 
 Each `clanmand` then registers itself every 2 minutes with its reachable
-addresses, in this order: Cloudflare tunnel, Tailscale DNS name, Tailscale IP,
-LAN IP.
+addresses, in this order: Cloudflare tunnel (`CLANMAN_CLOUDFLARE_URL`),
+Tailscale DNS name, Tailscale IP, LAN IP, and relay fallback.
 
 ## 3. Switch machines
 
@@ -86,12 +89,17 @@ terminal streams its tmux session over WebSocket.
 
 ### On a home server (Linux, systemd)
 
-1. Get the binary. Either download it from a release (pick your CPU):
+1. Get the binary. Download the latest release tarball and its `.sha256` from
+   [GitHub Releases](https://github.com/temidaradev/clanman/releases/latest)
+   (pick your CPU architecture):
 
    ```bash
-   curl -L https://github.com/temidaradev/clanman/releases/latest/download/clanman-0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-   # or …-aarch64-unknown-linux-gnu.tar.gz for ARM boards (Raspberry Pi etc.)
-   # or …-riscv64gc-unknown-linux-gnu.tar.gz for RISC-V boards (VisionFive 2, etc.)
+   VERSION="0.3.2" # check https://github.com/temidaradev/clanman/releases/latest
+   ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu / riscv64gc-unknown-linux-gnu
+   curl -fsSLO "https://github.com/temidaradev/clanman/releases/download/v${VERSION}/clanman-${VERSION}-${ARCH}.tar.gz"
+   curl -fsSLO "https://github.com/temidaradev/clanman/releases/download/v${VERSION}/clanman-${VERSION}-${ARCH}.tar.gz.sha256"
+   sha256sum -c "clanman-${VERSION}-${ARCH}.tar.gz.sha256"
+   tar -xzf "clanman-${VERSION}-${ARCH}.tar.gz"
    ```
 
    or build it on the server. clanman-sync needs no GUI libraries:

@@ -3,20 +3,21 @@
 [![CI](https://github.com/temidaradev/clanman/actions/workflows/ci.yml/badge.svg)](https://github.com/temidaradev/clanman/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/temidaradev/clanman?include_prereleases&sort=semver)](https://github.com/temidaradev/clanman/releases)
 
-**Clanman** is a local-first, T3 Code-inspired control plane for running and orchestrating your existing AI coding agent harnesses (`agy`, `claude`, `codex`, and custom CLIs) inside persistent `tmux` sessions — with first-class **CLIProxyAPI** subscription routing, a native **GPUI** desktop app, remote control (**Tailscale**, **Cloudflare Tunnel**, and **Account Sync**), and native **iOS (SwiftUI)** & **Android (Kotlin/Compose)** companion apps.
+**Clanman** is a local-first, T3 Code-inspired control plane for running and orchestrating your existing AI coding agent harnesses (`agy`, `claude`, `codex`, `opencode`, `autolith`, and custom CLIs) inside persistent `tmux` sessions — with first-class **CLIProxyAPI** subscription routing, native **SwiftUI (macOS/iOS)**, **GPUI (Linux/macOS)**, and **Android (Kotlin/Compose)** apps, and remote control (**Tailscale**, **Cloudflare Tunnel**, and **Clanman Connect** relay).
 
 ## Workspace Layout
 
 - `crates/clanman-protocol` — Shared domain models, REST/WebSocket schemas, PTY frame codecs, and crypto primitives.
 - `crates/clanmand` — Headless daemon managing `tmux -L clanman` sessions, harnesses, CLIProxyAPI, git worktrees/diffs, attention detection, and remote transports.
-- `crates/clanman-cli` — Fast CLI (`clanman`) for daemon & session management.
-- `crates/clanman-desktop` — Hybrid native GPUI desktop app (`gpui-kit` + `alacritty_terminal`) with embedded tmux terminal and structured side panels.
-- `crates/clanman-client-core` — Shared Rust networking/sync/PTY client library exposed via UniFFI for native iOS and Android apps.
-- `crates/clanman-sync` — Self-hostable account sync, device registry, push notification, and WebSocket relay server.
-- `apps/ios` — Native SwiftUI iOS companion app.
+- `crates/clanman-cli` — Fast CLI (`clanman`) for daemon, session, update, and remote management.
+- `crates/clanman-desktop` — Native GPUI desktop app (`gpui-kit` + `alacritty_terminal`) with embedded tmux terminal and structured side panels.
+- `crates/clanman-client-core` — Shared Rust HTTP/WebSocket client library used by `clanman-desktop` and `clanman-cli`.
+- `crates/clanman-sync` — Self-hostable account sync, device registry, OAuth login, and WebSocket relay server.
+- `apps/apple` — Shared SwiftUI package (`ClanmanUI`) and native macOS app (`ClanmanMac`).
+- `apps/ios` — Native SwiftUI iOS companion app project wrapping `ClanmanUI`.
 - `apps/android` — Native Kotlin + Jetpack Compose Android companion app.
 
-## Quick Start (Phase 1)
+## Quick Start
 
 ```bash
 # 1. Start the headless daemon
@@ -35,9 +36,10 @@ cargo run -p clanman-desktop
 Grab the latest build from [Releases](https://github.com/temidaradev/clanman/releases):
 
 - **macOS app**: `Clanman-<version>-macos-universal.dmg` (Apple Silicon + Intel). Unless the release is Developer ID-signed, right-click → **Open** the first time.
-- **Daemon, CLI, sync server, GPUI app**: `clanman-<version>-<target>.tar.gz` for `x86_64`/`aarch64` Linux and macOS. Each archive has a `.sha256` next to it.
+- **Android app**: `Clanman-<version>-android.apk`.
+- **Daemon, CLI, sync server, GPUI app**: `clanman-<version>-<target>.tar.gz` for `x86_64`/`aarch64`/`riscv64` Linux and `x86_64`/`aarch64` macOS. Each archive has a `.sha256` next to it.
 
-`clanmand` must be running for the apps to connect (`just ensure-daemon`, or run `clanmand` directly). Sessions run in `tmux`, so install it too.
+`clanmand` must be running for the apps to connect (`just ensure-daemon`, `deploy/clanmand.service` on systemd Linux, or run `clanmand` directly). Sessions run in `tmux`, so install it too.
 
 ## Harness chat
 
@@ -47,7 +49,7 @@ On NixOS, Clanman's flake package and development shell provide the loader for G
 
 In **New Session**, turn on **Dangerously skip permissions** to use the selected agent's approval bypass for that session. This works with any provider profile and defaults to off. The CLI equivalent is `clanman new --skip-permissions`. Codex keeps its sandbox policy, and OpenCode V1 still enforces explicit denials.
 
-Custom harnesses can declare `skip_permissions_args` in their entry in `~/.config/clanman/harnesses.toml`. Clanman appends those arguments only when the option is on.
+Custom harnesses can declare `skip_permissions_args` in their entry in `harnesses.toml` (`~/.config/clanman/harnesses.toml` on Linux, `~/Library/Application Support/clanman/harnesses.toml` on macOS). Clanman appends those arguments only when the option is on.
 
 Older clients that omit the session preference can still opt in to Antigravity auto-approval through `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS` in the daemon environment or a provider profile's `extra_env`.
 

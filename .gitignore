@@ -10,11 +10,20 @@
 # Xcode / Apple
 apps/ios/.build/
 apps/apple/.build/
+apps/apple/.swiftpm/
 apps/ios/*.xcodeproj/xcuserdata/
 apps/ios/DerivedData/
 
+# Nix build symlinks
+/result
+/result-*
+
+# Agent / editor scratch state
+.claude/
+
 # Android / Gradle
 apps/android/.gradle/
+apps/android/.kotlin/
 apps/android/build/
 apps/android/app/build/
 apps/android/local.properties

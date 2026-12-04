@@ -16,13 +16,23 @@ ExecStart=/usr/local/bin/clanman-sync
 EnvironmentFile=-/etc/clanman-sync.env
 Environment=CLANMAN_SYNC_DATA_DIR=/var/lib/clanman-sync
 StateDirectory=clanman-sync
+StateDirectoryMode=0700
 DynamicUser=yes
+UMask=0077
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

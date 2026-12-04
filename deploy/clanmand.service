@@ -1,0 +1,27 @@
+# systemd user unit for running clanmand in the background on Linux.
+#
+#   install -Dm644 deploy/clanmand.service ~/.config/systemd/user/clanmand.service
+#   # Adjust ExecStart if clanmand lives outside ~/.local/bin (e.g. /usr/local/bin or Nix profile).
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now clanmand
+#   loginctl enable-linger "$USER"   # keep sessions alive after logout
+#   journalctl --user -u clanmand -f
+#
+# KillMode=process is essential: clanmand spawns agent sessions inside
+# `tmux -L clanman`. With the default control-group KillMode, restarting
+# clanmand kills the tmux server and every running agent session with it.
+[Unit]
+Description=Clanman Daemon (persistent AI agent tmux control plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/clanmand
+EnvironmentFile=-%h/.config/clanman/clanmand.env
+KillMode=process
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

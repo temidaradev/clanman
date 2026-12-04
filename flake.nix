@@ -5,8 +5,10 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
+        f (import nixpkgs { inherit system; }));
+      forAndroidSystems = f: nixpkgs.lib.genAttrs systems (system:
         f (import nixpkgs {
           inherit system;
           config = {
@@ -21,6 +23,7 @@
         wayland
         libxkbcommon
         vulkan-loader
+        libglvnd
         libx11
         libxcb
         libxcursor
@@ -35,9 +38,9 @@
     {
       packages = forAllSystems (pkgs:
         let
-          rustPackage = { pname, cargoPackage, extraBuildInputs ? [ ], postFixup ? "" }:
+          rustPackage = { pname, cargoPackage, extraBuildInputs ? [ ], postInstall ? "", postFixup ? "" }:
             pkgs.rustPlatform.buildRustPackage {
-              inherit pname version postFixup;
+              inherit pname version postInstall postFixup;
               src = pkgs.lib.cleanSourceWith {
                 src = ./.;
                 # Rust sources only, so app/doc edits don't trigger rebuilds.
@@ -68,12 +71,36 @@
                   "--set-default CLANMAN_AGY_LOADER ${pkgs.stdenv.cc.bintools.dynamicLinker}"}
             '';
           };
-          clanman-cli = (rustPackage { pname = "clanman"; cargoPackage = "clanman-cli"; });
+          clanman-cli = rustPackage {
+            pname = "clanman";
+            cargoPackage = "clanman-cli";
+            postFixup = ''
+              wrapProgram $out/bin/clanman \
+                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.tmux ]}
+            '';
+          };
           clanman-sync = rustPackage { pname = "clanman-sync"; cargoPackage = "clanman-sync"; };
           clanman-desktop = rustPackage {
             pname = "clanman-desktop";
             cargoPackage = "clanman-desktop";
             extraBuildInputs = guiLibs pkgs;
+            postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              install -Dm644 crates/clanman-desktop/assets/dev.clanman.Clanman.svg \
+                $out/share/icons/hicolor/scalable/apps/dev.clanman.Clanman.svg
+              mkdir -p $out/share/applications
+              cat > $out/share/applications/dev.clanman.Clanman.desktop <<EOF
+              [Desktop Entry]
+              Type=Application
+              Name=Clanman
+              GenericName=AI Agent Sessions
+              Comment=Run and watch AI coding agents in persistent sessions
+              Exec=$out/bin/clanman-desktop
+              Icon=dev.clanman.Clanman
+              Terminal=false
+              Categories=Development;
+              StartupWMClass=dev.clanman.Clanman
+              EOF
+            '';
             postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               wrapProgram $out/bin/clanman-desktop \
                 --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (guiLibs pkgs)} \
@@ -86,21 +113,23 @@
           };
         });
 
-      devShells = forAllSystems (pkgs:
+      devShells = forAndroidSystems (pkgs:
         let
           rustTools = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config openssl ];
-          common = with pkgs; [ tmux git gh just python3 uv sqlite ];
+          common = with pkgs; [ tmux git gh just curl git-cliff python3 uv sqlite ];
         in
         {
           # `nix develop`: everything for the Rust workspace (daemon, CLI, sync, GPUI app).
           default = pkgs.mkShell ({
             packages = rustTools ++ common ++ guiLibs pkgs;
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs pkgs);
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (guiLibs pkgs)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            '';
           } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             CLANMAN_AGY_LOADER = pkgs.stdenv.cc.bintools.dynamicLinker;
           });
-
+        } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system != "aarch64-linux") {
           # `nix develop .#android`: JDK 17 + Android SDK for apps/android.
           android =
             let

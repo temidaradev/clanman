@@ -45,18 +45,20 @@ fi
 
 # The main Ubuntu mirror only carries amd64/i386; other architectures live on
 # ports.ubuntu.com. Pin the existing sources to the host arch so apt doesn't
-# look for $ARCH there, then add ports for $ARCH.
+# look for $ARCH there, then add ports for $ARCH. On Debian, the standard mirror
+# already serves multiarch packages directly.
 . /etc/os-release
-for f in /etc/apt/sources.list.d/*.sources; do
-  [ -e "$f" ] || continue
-  grep -q '^Architectures:' "$f" ||
-    $SUDO sed -i "/^Types:/a Architectures: $HOST_ARCH" "$f"
-done
-for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-  [ -e "$f" ] || continue
-  $SUDO sed -i -E "s/^deb (http|mirror)/deb [arch=$HOST_ARCH] \1/" "$f"
-done
-$SUDO tee "/etc/apt/sources.list.d/ubuntu-ports-$ARCH.sources" >/dev/null <<EOF
+if [ "${ID:-}" = "ubuntu" ]; then
+  for f in /etc/apt/sources.list.d/*.sources; do
+    [ -e "$f" ] || continue
+    grep -q '^Architectures:' "$f" ||
+      $SUDO sed -i "/^Types:/a Architectures: $HOST_ARCH" "$f"
+  done
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+    [ -e "$f" ] || continue
+    $SUDO sed -i -E "s/^deb (http|mirror)/deb [arch=$HOST_ARCH] \1/" "$f"
+  done
+  $SUDO tee "/etc/apt/sources.list.d/ubuntu-ports-$ARCH.sources" >/dev/null <<EOF
 Types: deb
 URIs: http://ports.ubuntu.com/ubuntu-ports/
 Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security
@@ -64,6 +66,7 @@ Components: main restricted universe multiverse
 Architectures: $ARCH
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
+fi
 $SUDO dpkg --add-architecture "$ARCH"
 $SUDO apt-get update
 $SUDO apt-get install -y --no-install-recommends \
@@ -86,5 +89,7 @@ if [ -n "${GITHUB_ENV:-}" ]; then
   printf '%s\n' "${ENV[@]}" >>"$GITHUB_ENV"
 else
   echo "# Cross-build environment for $TARGET:"
-  printf 'export %s\n' "${ENV[@]}"
+  for kv in "${ENV[@]}"; do
+    printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"
+  done
 fi

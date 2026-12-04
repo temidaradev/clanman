@@ -12,7 +12,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,6 +36,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} s && /^version =/{print $2; exit}' Cargo.toml)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Tag $TAG does not match Cargo.toml workspace version $CARGO_VER" >&2
+            exit 1
+          fi
 
       # For cross targets this also exports the linker / pkg-config / qemu env.
       - name: Install Linux system dependencies
@@ -88,6 +97,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} s && /^version =/{print $2; exit}' Cargo.toml)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Tag $TAG does not match Cargo.toml workspace version $CARGO_VER" >&2
+            exit 1
+          fi
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -100,6 +118,7 @@ jobs:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
+          trap 'rm -f "$RUNNER_TEMP/cert.p12"' EXIT
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
@@ -110,7 +129,6 @@ jobs:
             -A -t cert -f pkcs12 -k "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          rm "$RUNNER_TEMP/cert.p12"
 
       - name: Build & package
         env:
@@ -137,6 +155,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} s && /^version =/{print $2; exit}' Cargo.toml)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Tag $TAG does not match Cargo.toml workspace version $CARGO_VER" >&2
+            exit 1
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: zulu
@@ -145,7 +172,7 @@ jobs:
       # install the removed legacy `tools` package and fails). Accepting the
       # licenses lets AGP download the compile SDK it needs.
       - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
       - uses: gradle/actions/setup-gradle@v4
       # Signed with the committed apps/android/debug.keystore, so every release has
       # the same signature and installs over the last one.
@@ -155,7 +182,7 @@ jobs:
           VERSION="${TAG#v}"
           IFS=. read -r MAJ MIN PAT <<< "${VERSION%%-*}"
           export CLANMAN_VERSION_NAME="$VERSION"
-          export CLANMAN_VERSION_CODE=$(( MAJ * 1000000 + MIN * 1000 + PAT ))
+          export CLANMAN_VERSION_CODE=$(( 10#$MAJ * 1000000 + 10#$MIN * 1000 + 10#$PAT ))
           ./gradlew assembleRelease
       - name: Package
         run: |
@@ -173,6 +200,8 @@ jobs:
     name: Publish GitHub Release
     needs: [rust, macos-app, android]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,7 +221,7 @@ jobs:
         continue-on-error: true
         with:
           config: cliff.toml
-          args: --latest --strip header
+          args: --current --strip header
         env:
           OUTPUT: RELEASE_NOTES.md
           GITHUB_REPO: ${{ github.repository }}

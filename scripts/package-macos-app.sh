@@ -12,9 +12,13 @@ set -euo pipefail
 
 VERSION="${1:?usage: package-macos-app.sh <version> [out-dir]}"
 VERSION="${VERSION#v}"
+BUNDLE_VERSION="${VERSION%%-*}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$(mkdir -p "${2:-$ROOT/dist}" && cd "${2:-$ROOT/dist}" && pwd)"
 APP="$OUT/Clanman.app"
+SLICE_DIR=""
+STAGE=""
+trap 'rm -rf "${SLICE_DIR:-}" "${STAGE:-}"' EXIT
 
 cd "$ROOT/apps/apple"
 # Build each architecture with SwiftPM's native build system, then merge with
@@ -48,7 +52,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Clanman</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUNDLE_VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -83,7 +87,15 @@ STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Clanman" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-rm -rf "$STAGE"
+
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMG"
+  if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+    xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+      --password "$APPLE_APP_PASSWORD" --wait
+    xcrun stapler staple "$DMG"
+  fi
+fi
 
 echo "Packaged:"
 ls -lh "$ZIP" "$DMG"
