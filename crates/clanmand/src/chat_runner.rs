@@ -423,25 +423,42 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                         .append_chat_turn(session_id, ChatRole::Status, Some("Error"), msg);
             } else {
                 let dur_ms = val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let cost_usd = val
+                let cumulative_cost_usd = val
                     .get("total_cost_usd")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                let cost_delta = state
+                    .store
+                    .claude_cost_delta(session_id, cumulative_cost_usd);
                 let usage = val.get("usage");
-                let in_tok = usage
+                let uncached_in = usage
                     .and_then(|u| u.get("input_tokens"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                let cache_create_in = usage
+                    .and_then(|u| u.get("cache_creation_input_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let cache_read_in = usage
+                    .and_then(|u| u.get("cache_read_input_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let in_tok = uncached_in
+                    .saturating_add(cache_create_in)
+                    .saturating_add(cache_read_in);
                 let out_tok = usage
                     .and_then(|u| u.get("output_tokens"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let _ = state
                     .store
-                    .record_usage("claude", session_id, in_tok, out_tok, cost_usd);
+                    .record_usage("claude", session_id, in_tok, out_tok, cost_delta);
+                state.usage_cache.invalidate();
 
-                let cost = if cost_usd > 0.0 {
-                    format!(" · ${cost_usd:.4}")
+                let cost = if cost_delta > 0.0 {
+                    format!(" · ${cost_delta:.4}")
+                } else if cumulative_cost_usd > 0.0 {
+                    format!(" · ${cumulative_cost_usd:.4}")
                 } else {
                     String::new()
                 };

@@ -13,6 +13,14 @@ use tokio::process::{Child, Command};
 
 use crate::harness::resolve_binary;
 
+#[derive(Debug, Clone, Default)]
+pub struct CliProxyUsage {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub management_accessible: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CliProxyConfig {
     pub base_url: String,
@@ -175,6 +183,25 @@ impl CliProxyManager {
         }
     }
 
+    pub async fn fetch_usage(&self, window: Duration) -> Option<CliProxyUsage> {
+        let cfg = self.current_config();
+        let url = format!("{}/v0/management/usage", cfg.base_url.trim_end_matches('/'));
+        let mut req = self.http.get(&url);
+        if let Some(key) = &cfg.management_key {
+            req = req
+                .header("X-Management-Key", key)
+                .header("Authorization", format!("Bearer {key}"));
+        } else if !cfg.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json: Value = resp.json().await.ok()?;
+        Some(parse_cliproxy_usage_json(&json, window))
+    }
+
     async fn fetch_accounts(&self, cfg: &CliProxyConfig) -> Result<Vec<CliProxyAccount>> {
         let url = format!(
             "{}/v0/management/auth-files",
@@ -317,8 +344,116 @@ fn discover_local_config() -> Option<CliProxyConfig> {
     None
 }
 
+/// Parse CLIProxyAPI's `/v0/management/usage` JSON payload into 24h request & token counts.
+/// Supports per-request `usage.apis.<api>.models.<model>.details` entries (filtered by timestamp)
+/// and falls back to top-level `total_requests` / `total_tokens` when `details` is absent.
+fn parse_cliproxy_usage_json(json: &Value, window: Duration) -> CliProxyUsage {
+    let root = json.get("usage").unwrap_or(json);
+    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(window.as_secs() as i64);
+
+    let mut has_details = false;
+    let mut reqs = 0u64;
+    let mut in_tok = 0u64;
+    let mut out_tok = 0u64;
+
+    if let Some(apis) = root.get("apis").and_then(|a| a.as_object()) {
+        for api_val in apis.values() {
+            let Some(models) = api_val.get("models").and_then(|m| m.as_object()) else {
+                continue;
+            };
+            for model_val in models.values() {
+                let Some(details) = model_val.get("details").and_then(|d| d.as_array()) else {
+                    continue;
+                };
+                has_details = true;
+                for item in details {
+                    if let Some(ts_str) = item.get("timestamp").and_then(|v| v.as_str())
+                        && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts_str)
+                        && ts.with_timezone(&chrono::Utc) < cutoff
+                    {
+                        continue;
+                    }
+                    reqs += 1;
+                    if let Some(toks) = item.get("tokens") {
+                        let inp = toks
+                            .get("input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let cached = toks
+                            .get("cached_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let out = toks
+                            .get("output_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let reasoning = toks
+                            .get("reasoning_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        in_tok = in_tok.saturating_add(inp).saturating_add(cached);
+                        out_tok = out_tok.saturating_add(out).saturating_add(reasoning);
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_details {
+        reqs = root
+            .get("total_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = root
+            .get("total_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        in_tok = total;
+    }
+
+    CliProxyUsage {
+        requests: reqs,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        management_accessible: true,
+    }
+}
+
 fn random_short_key() -> String {
     let mut bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cliproxy_usage_details_within_window() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let old = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        let payload = serde_json::json!({
+            "usage": {
+                "total_requests": 99,
+                "apis": {
+                    "claude": {
+                        "models": {
+                            "claude-sonnet-4": {
+                                "details": [
+                                    { "timestamp": old, "tokens": { "input_tokens": 5000, "output_tokens": 900 } },
+                                    { "timestamp": now, "tokens": { "input_tokens": 1200, "cached_tokens": 300, "output_tokens": 400, "reasoning_tokens": 50 } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let u = parse_cliproxy_usage_json(&payload, Duration::from_secs(86_400));
+        assert!(u.management_accessible);
+        assert_eq!(u.requests, 1);
+        assert_eq!(u.input_tokens, 1500);
+        assert_eq!(u.output_tokens, 450);
+    }
 }

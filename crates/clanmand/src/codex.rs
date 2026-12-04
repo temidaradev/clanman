@@ -694,6 +694,7 @@ async fn run_thread(
         let _ = state
             .store
             .record_usage("codex", session, usage.0, usage.1, 0.0);
+        state.usage_cache.invalidate();
     }
     result
 }

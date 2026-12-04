@@ -51,6 +51,75 @@ impl Store {
                 let _ = conn.execute(sql, []);
             }
         };
+        // Earlier builds stored Claude's cumulative `total_cost_usd` on every turn, so
+        // `SUM(cost_usd)` multiplied session cost by turn count. Convert monotonically
+        // non-decreasing per-session Claude cost sequences into per-turn deltas once.
+        let migrate_cumulative_claude_costs = |conn: &Connection| {
+            let done: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kv WHERE key = 'migration_claude_cost_delta_v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if done.is_some() {
+                return;
+            }
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, session_id, cost_usd FROM usage_events
+                 WHERE provider = 'claude' AND cost_usd > 0.0
+                 ORDER BY session_id ASC, id ASC",
+            ) else {
+                return;
+            };
+            let rows: Vec<(i64, String, f64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            drop(stmt);
+
+            let mut by_session: std::collections::HashMap<String, Vec<(i64, f64)>> =
+                std::collections::HashMap::new();
+            for (id, sid, cost) in rows {
+                by_session.entry(sid).or_default().push((id, cost));
+            }
+            for (sid, entries) in by_session {
+                if entries.len() < 2 {
+                    if let Some((_, cost)) = entries.last() {
+                        let _ = conn.execute(
+                            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![format!("claude_cost_watermark:{sid}"), cost.to_string()],
+                        );
+                    }
+                    continue;
+                }
+                let mut prev = 0.0f64;
+                for (id, raw_cost) in &entries {
+                    let delta = if *raw_cost >= prev {
+                        (*raw_cost - prev).max(0.0)
+                    } else {
+                        *raw_cost
+                    };
+                    let _ = conn.execute(
+                        "UPDATE usage_events SET cost_usd = ?1 WHERE id = ?2",
+                        params![delta, id],
+                    );
+                    prev = *raw_cost;
+                }
+                let _ = conn.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![format!("claude_cost_watermark:{sid}"), prev.to_string()],
+                );
+            }
+            let _ = conn.execute(
+                "INSERT INTO kv (key, value) VALUES ('migration_claude_cost_delta_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        };
         let result = conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -141,6 +210,7 @@ impl Store {
         );
         result?;
         add_columns(&conn);
+        migrate_cumulative_claude_costs(&conn);
         Ok(())
     }
 
@@ -460,16 +530,38 @@ impl Store {
         Ok(())
     }
 
-    pub fn usage_totals_by_provider(
+    /// Convert a cumulative session cost reported by Claude (`total_cost_usd`) into
+    /// a per-turn incremental delta so `SUM(cost_usd)` never double-counts resumed turns.
+    pub fn claude_cost_delta(&self, session_id: Uuid, cumulative_cost_usd: f64) -> f64 {
+        if cumulative_cost_usd <= 0.0 {
+            return 0.0;
+        }
+        let key = format!("claude_cost_watermark:{session_id}");
+        let prev = self
+            .get_kv(&key)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let delta = if cumulative_cost_usd >= prev {
+            (cumulative_cost_usd - prev).max(0.0)
+        } else {
+            cumulative_cost_usd
+        };
+        let _ = self.set_kv(&key, &cumulative_cost_usd.to_string());
+        delta
+    }
+
+    pub fn usage_totals_by_provider_since(
         &self,
+        since: DateTime<Utc>,
     ) -> Result<std::collections::HashMap<String, (u64, u64, u64, f64)>> {
         let conn = self.conn.lock().unwrap();
+        let cutoff = since.to_rfc3339();
         let mut stmt = conn.prepare(
             "SELECT provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_usd), 0.0)
-             FROM usage_events GROUP BY provider",
+             FROM usage_events WHERE created_at >= ?1 GROUP BY provider",
         )?;
         let mut map = std::collections::HashMap::new();
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![cutoff], |r| {
             let p: String = r.get(0)?;
             let turns: i64 = r.get(1)?;
             let inp: i64 = r.get(2)?;
@@ -490,6 +582,35 @@ impl Store {
             map.insert(k, v);
         }
         Ok(map)
+    }
+
+    pub fn usage_totals_by_profile_since(
+        &self,
+        profile_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<(u64, u64, u64, f64)> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = since.to_rfc3339();
+        let row = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cost_usd), 0.0)
+             FROM usage_events u
+             INNER JOIN sessions s ON s.id = u.session_id
+             WHERE s.profile_id = ?1 AND u.created_at >= ?2",
+            params![profile_id, cutoff],
+            |r| {
+                let turns: i64 = r.get(0)?;
+                let inp: i64 = r.get(1)?;
+                let out: i64 = r.get(2)?;
+                let cost: f64 = r.get(3)?;
+                Ok((
+                    turns.max(0) as u64,
+                    inp.max(0) as u64,
+                    out.max(0) as u64,
+                    cost,
+                ))
+            },
+        )?;
+        Ok(row)
     }
 
     // ---- Profiles ----
@@ -722,5 +843,21 @@ impl Store {
         }
         out.reverse();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_cost_delta_avoids_cumulative_double_counting() {
+        let store = Store::open_in_memory().unwrap();
+        let sid = Uuid::new_v4();
+        assert!((store.claude_cost_delta(sid, 10.0) - 10.0).abs() < 1e-9);
+        assert!((store.claude_cost_delta(sid, 10.25) - 0.25).abs() < 1e-9);
+        assert!((store.claude_cost_delta(sid, 11.00) - 0.75).abs() < 1e-9);
+        // Reset (new underlying session) records full value again.
+        assert!((store.claude_cost_delta(sid, 2.00) - 2.00).abs() < 1e-9);
     }
 }
