@@ -42,6 +42,9 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.clanman.android.data.model.ProviderUsage
 import dev.clanman.android.data.model.UsageLimitWindow
 import dev.clanman.android.data.model.UsageOverview
@@ -80,12 +83,16 @@ fun UsageScreen(repo: ClanmanRepository, embedded: Boolean = false) {
             .onSuccess { usage = it; error = null }
             .onFailure { error = it.message }
     }
-    LaunchedEffect(host?.id) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(host?.id, lifecycle) {
         usage = null
-        load(true)
-        while (true) {
-            delay(30_000)
-            load(false)
+        error = null
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            load(true)
+            while (true) {
+                delay(30_000)
+                load(false)
+            }
         }
     }
     LaunchedEffect(usage?.generatedAt) {

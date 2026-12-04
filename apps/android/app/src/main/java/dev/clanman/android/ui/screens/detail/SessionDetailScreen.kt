@@ -70,6 +70,7 @@ fun SessionDetailScreen(
     onBack: (() -> Unit)?,
     onOpenSubagent: (agentId: String, title: String) -> Unit,
     hostId: String? = null,
+    onEnded: (() -> Unit)? = onBack,
     onOpenSession: (hostId: String, sessionId: String) -> Unit = { _, _ -> },
     tablet: Boolean = false,
     inspectorOpen: Boolean = false,
@@ -262,7 +263,7 @@ fun SessionDetailScreen(
                 TextButton(onClick = {
                     ending = false
                     repo.deleteSession(sessionId, hostId = vm.hostId)
-                    onBack?.invoke()
+                    onEnded?.invoke()
                 }) { Text("End session", color = c.red) }
             },
             dismissButton = { TextButton(onClick = { ending = false }) { Text("Cancel", color = c.textMuted) } },

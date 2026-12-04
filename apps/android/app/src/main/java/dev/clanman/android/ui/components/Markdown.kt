@@ -220,9 +220,15 @@ object Markdown {
                         val endParen = text.indexOf(')', close + 2)
                         if (endParen > close) {
                             val label = text.substring(i + 1, close)
-                            val url = text.substring(close + 2, endParen)
-                            withLink(LinkAnnotation.Url(url, TextLinkStyles(SpanStyle(color = c.accent)))) {
-                                append(label)
+                            val url = text.substring(close + 2, endParen).trim()
+                            val lower = url.lowercase()
+                            val safeExternal = lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")
+                            if (safeExternal) {
+                                withLink(LinkAnnotation.Url(url, TextLinkStyles(SpanStyle(color = c.accent)))) {
+                                    append(label)
+                                }
+                            } else {
+                                withStyle(SpanStyle(color = c.accent)) { append(label) }
                             }
                             i = endParen + 1
                             continue

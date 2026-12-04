@@ -34,12 +34,29 @@ class TokenVault(context: Context) {
             prefs.edit { remove(hostId) }
             return
         }
-        val cipher = Cipher.getInstance(TRANSFORM)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val data = cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8))
-        prefs.edit { putString(hostId, Base64.encodeToString(data, Base64.NO_WRAP)) }
+        val encrypted = runCatching { encrypt(token) }.getOrElse {
+            // Keystore key invalidated (e.g. lockscreen change): rotate alias once and retry.
+            resetKey()
+            runCatching { encrypt(token) }.getOrNull()
+        } ?: return
+        prefs.edit { putString(hostId, Base64.encodeToString(encrypted, Base64.NO_WRAP)) }
     }
 
+    private fun encrypt(token: String): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORM)
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        return cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8))
+    }
+
+    @Synchronized
+    private fun resetKey() {
+        runCatching {
+            val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+        }
+    }
+
+    @Synchronized
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }

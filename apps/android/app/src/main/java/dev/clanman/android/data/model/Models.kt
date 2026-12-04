@@ -38,7 +38,7 @@ val ClanJson = Json {
  * plain string (`"claude"`) or as `{"custom":"name"}`. We flatten both to the name.
  */
 object HarnessSerializer : KSerializer<String> {
-    private val known = setOf("agy", "claude", "codex", "autolith", "open_code", "opencode")
+    private val known = setOf("agy", "claude", "codex", "autolith", "open_code")
     override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("Harness", PrimitiveKind.STRING)
 
     override fun deserialize(decoder: Decoder): String {
@@ -48,8 +48,9 @@ object HarnessSerializer : KSerializer<String> {
 
     override fun serialize(encoder: Encoder, value: String) {
         val json = encoder as? JsonEncoder ?: return encoder.encodeString(value)
-        if (value in known) json.encodeJsonElement(JsonPrimitive(value))
-        else json.encodeJsonElement(buildJsonObject { put("custom", value) })
+        val normalized = if (value == "opencode") "open_code" else value
+        if (normalized in known) json.encodeJsonElement(JsonPrimitive(normalized))
+        else json.encodeJsonElement(buildJsonObject { put("custom", normalized) })
     }
 
     fun harnessName(el: JsonElement): String = when (el) {

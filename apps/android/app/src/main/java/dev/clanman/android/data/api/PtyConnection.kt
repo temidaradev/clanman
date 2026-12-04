@@ -39,64 +39,92 @@ class PtyConnection(
 
     @Volatile private var socket: WebSocket? = null
     @Volatile private var size: Pair<Int, Int>? = null
+    @Volatile private var isClosed = false
+    private val attemptCounter = java.util.concurrent.atomic.AtomicInteger(0)
     private var loop: Job? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     fun start() {
+        isClosed = false
         if (loop != null) return
         loop = scope.launch {
-            var attempt = 0
-            while (true) {
-                _state.value = if (attempt == 0) State.Connecting else _state.value
+            attemptCounter.set(0)
+            while (!isClosed) {
+                val curAttempt = attemptCounter.get()
+                _state.value = if (curAttempt == 0) State.Connecting else _state.value
                 val closed = Channel<String?>(1)
                 val target = try {
-                    url(attempt)
+                    url(curAttempt)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     closed.trySend(e.message ?: "no route to this computer")
                     null
                 }
+                if (isClosed) break
                 val req = target?.let { runCatching { Request.Builder().url(it).build() }.getOrNull() }
                 if (target != null && req == null) closed.trySend("invalid URL")
-                if (req != null) socket = Http.wsClient.newWebSocket(req, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        attempt = 0
-                        _state.value = State.Connected
-                        sendResize(webSocket)
-                    }
+                if (req != null && !isClosed) {
+                    val ws = Http.wsClient.newWebSocket(req, object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            attemptCounter.set(0)
+                            _state.value = State.Connected
+                            sendResize(webSocket)
+                        }
 
-                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                        onBytes(bytes.toByteArray())
-                    }
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            if (!isClosed) onBytes(bytes.toByteArray())
+                        }
 
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        onBytes(text.toByteArray())
-                    }
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            // Skip JSON control frames (e.g. PtyControlMessage::Pong).
+                            if (!isClosed && !text.trimStart().startsWith("{\"type\"")) {
+                                onBytes(text.toByteArray())
+                            }
+                        }
 
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        webSocket.close(1000, null)
-                        closed.trySend(reason.ifBlank { null })
-                    }
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(1000, null)
+                            closed.trySend(reason.ifBlank { null })
+                        }
 
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        closed.trySend(reason.ifBlank { null })
-                    }
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            closed.trySend(reason.ifBlank { null })
+                        }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        val msg = response?.let { "HTTP ${it.code}" } ?: t.message
-                        closed.trySend(msg ?: "connection failed")
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            val msg = response?.let { "HTTP ${it.code}" } ?: t.message
+                            closed.trySend(msg ?: "connection failed")
+                        }
+                    })
+                    if (isClosed) {
+                        ws.close(1000, null)
+                        break
                     }
-                })
+                    socket = ws
+                }
                 val error = closed.receive()
                 socket = null
-                attempt++
-                _state.value = State.Reconnecting(attempt, error)
+                if (isClosed) break
+                val nextAttempt = attemptCounter.incrementAndGet()
+                _state.value = State.Reconnecting(nextAttempt, error)
                 // 0.5s, 1s, 2s, 4s … capped at 15s; reconnectNow() skips the wait.
-                val wait = min(15_000L, 500L shl min(attempt - 1, 5))
+                val wait = min(15_000L, 500L shl min(nextAttempt - 1, 5))
                 kotlinx.coroutines.withTimeoutOrNull(wait) { wake.receive() }
             }
         }
+    }
+
+    fun pause() {
+        isClosed = true
+        loop?.cancel()
+        loop = null
+        socket?.close(1000, null)
+        socket = null
+    }
+
+    fun resume() {
+        start()
     }
 
     fun reconnectNow() {
@@ -121,6 +149,7 @@ class PtyConnection(
     }
 
     fun close() {
+        isClosed = true
         loop?.cancel()
         loop = null
         socket?.close(1000, null)

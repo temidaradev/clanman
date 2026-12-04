@@ -602,8 +602,12 @@ private fun SessionRow(
                     )
                 }
                 Row(Modifier.padding(start = 21.dp, top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ClanButton("Approve", { onApprove(true) }, kind = ButtonKind.Success, height = 32.dp)
-                    ClanButton("Deny", { onApprove(false) }, kind = ButtonKind.Danger, height = 32.dp)
+                    if (attention.isYesNo && attention.input == null) {
+                        ClanButton("Approve", { onApprove(true) }, kind = ButtonKind.Success, height = 32.dp)
+                        ClanButton("Deny", { onApprove(false) }, kind = ButtonKind.Danger, height = 32.dp)
+                    } else {
+                        ClanButton("Respond", onOpen, kind = ButtonKind.Primary, height = 32.dp)
+                    }
                 }
             }
         }

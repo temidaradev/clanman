@@ -148,7 +148,11 @@ class SessionDetailViewModel(
     fun setActive(active: Boolean) {
         pollJob?.cancel()
         pollJob = null
-        repo.viewingSessionId = if (active) sessionId else null
+        if (active) {
+            repo.viewingSessionId = sessionId
+        } else if (repo.viewingSessionId == sessionId) {
+            repo.viewingSessionId = null
+        }
         if (!active) return
         pollJob = viewModelScope.launch {
             var tick = 0
@@ -336,20 +340,25 @@ class SessionDetailViewModel(
         }
     }
 
+    private var patchJob: Job? = null
+
     fun openPatch(path: String?) {
+        patchJob?.cancel()
         if (path == null) {
             _patch.value = null
             return
         }
         val api = api() ?: return
         _patch.value = GitFilePatch(path, "")
-        viewModelScope.launch {
+        patchJob = viewModelScope.launch {
             runCatching { api.filePatch(sessionId, path) }
-                .onSuccess { _patch.value = it }
+                .onSuccess { p ->
+                    _patch.value = if (p.patch.isEmpty()) GitFilePatch(p.path, "(no diff content)") else p
+                }
                 .onFailure { e ->
                     // Fall back to slicing the unified diff we already have.
                     val slice = _diff.value?.unifiedDiff?.let { sliceDiff(it, path) }
-                    _patch.value = GitFilePatch(path, slice ?: "Couldn't load patch: ${e.message}")
+                    _patch.value = GitFilePatch(path, slice?.ifEmpty { "(no diff content)" } ?: "Couldn't load patch: ${e.message}")
                 }
         }
     }

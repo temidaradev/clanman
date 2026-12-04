@@ -205,6 +205,7 @@ class ConnectManager(
         _error.value = null
         store.setConnectAccount(null)
         store.setConnectDevices(emptyList())
+        store.saveSyncState(SyncState(null, null, dirty = false, changedAt = 0L))
     }
 
     // ------------------------------------------------------------ Devices

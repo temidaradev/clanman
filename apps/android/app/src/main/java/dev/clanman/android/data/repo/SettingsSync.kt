@@ -180,8 +180,10 @@ class SettingsSync(
         }
         val latest = current ?: s
         if (latest.synced() != s.synced()) {
-            // Edited again while the request was in flight: keep the edit and push it next.
-            state = SyncState(resp.data.toString(), resp.updatedAt, dirty = true, changedAt = st.changedAt)
+            // Edited again while the request was in flight: keep the edit with a fresh timestamp so
+            // a subsequent pull never overwrites it before the debounced push fires.
+            val freshChangedAt = maxOf(state?.changedAt ?: 0L, System.currentTimeMillis())
+            state = SyncState(resp.data.toString(), resp.updatedAt, dirty = true, changedAt = freshChangedAt)
             store.saveSyncState(state!!)
             schedulePush()
             return

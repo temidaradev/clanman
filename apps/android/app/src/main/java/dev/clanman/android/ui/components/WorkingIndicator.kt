@@ -29,7 +29,6 @@ import dev.clanman.android.data.repo.AppSettings
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanType
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.sin
 
 /**
@@ -58,13 +57,14 @@ fun WorkingIndicator(
     val elapsed = elapsedMs / 1000.0
     val frames = settings.spinner.frames
     val glyph = frames[((elapsedMs / 120) % frames.size).toInt()]
+    val safeSeed = seed and Int.MAX_VALUE
     val verbs = settings.effectiveVerbs
-    val verb = verbs[abs(seed) % verbs.size]
+    val verb = verbs[safeSeed % verbs.size]
     val pulse = (0.78 + 0.22 * (0.5 + 0.5 * sin(elapsed * PI))).toFloat()
     val mirrored = if (settings.mirrorAgentStatus) splitActivity(activity) else null
     val tip = (if (settings.mirrorAgentStatus) cleanTip(agentTip) else null)
         ?: if (settings.showTips && settings.tips.isNotEmpty()) {
-            settings.tips[(abs(seed) + (elapsed / settings.tipIntervalSecs.coerceAtLeast(1)).toInt()) % settings.tips.size]
+            settings.tips[(safeSeed + (elapsed / settings.tipIntervalSecs.coerceAtLeast(1)).toInt()) % settings.tips.size]
         } else {
             null
         }

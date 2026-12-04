@@ -187,22 +187,25 @@ fun TerminalPane(
         view.onResize = connection::resize
         view.onModifiersChanged = { cs, a -> ctrl = cs; alt = a }
         view.onSelectionChanged = { hasSelection = it }
-        view.onFontSizeChanged = { sp, _ ->
+        view.onFontSizeChanged = { sp, commit ->
             zoomLabel = sp
             zoomTick++
+            if (commit) currentRepo.updateSettings { setTerminalFontSize(sp) }
         }
         val (cols, rows) = view.currentSize()
         connection.resize(cols, rows)
         connection.start()
-        // The socket usually dies while backgrounded; reconnect right away on return
-        // instead of waiting out the backoff.
+        // Drop the socket when backgrounded and reconnect right away on return.
         var wasStopped = false
         val obs = LifecycleEventObserver { _, e ->
             when (e) {
-                Lifecycle.Event.ON_STOP -> wasStopped = true
+                Lifecycle.Event.ON_STOP -> {
+                    wasStopped = true
+                    connection.pause()
+                }
                 Lifecycle.Event.ON_START -> if (wasStopped) {
                     wasStopped = false
-                    connection.reconnectNow()
+                    connection.resume()
                 }
                 else -> Unit
             }
@@ -210,6 +213,7 @@ fun TerminalPane(
         lifecycle.addObserver(obs)
         onDispose {
             lifecycle.removeObserver(obs)
+            main.removeCallbacksAndMessages(null)
             view.output = null
             view.onResize = null
             view.onModifiersChanged = null

@@ -115,14 +115,18 @@ fun TabletRoot(
     widthDp: Dp,
 ) {
     val c = Clan.colors
-    val fullscreen = LocalTerminalFullscreen.current.value
+    val fullscreenState = LocalTerminalFullscreen.current
     var inspectorOpen by rememberSaveable { mutableStateOf(widthDp >= 1000.dp) }
     val sidebarWidth = if (widthDp >= 1000.dp) 300.dp else 264.dp
     val inspectorWidth = if (widthDp >= 1200.dp) 380.dp else 340.dp
     val page = nav.page
+    val fullscreen = fullscreenState.value && page is TabletPage.Session
     var previous by remember { mutableStateOf<TabletPage>(TabletPage.Home) }
     fun go(p: TabletPage) {
-        if (p != nav.page) previous = nav.page
+        if (p != nav.page) {
+            previous = nav.page
+            if (p !is TabletPage.Session) fullscreenState.value = false
+        }
         nav.page = p
     }
 
@@ -179,6 +183,7 @@ fun TabletRoot(
                             sessionId = page.id,
                             hostId = page.hostId,
                             onBack = null,
+                            onEnded = { go(TabletPage.Home) },
                             onOpenSubagent = { agentId, title -> go(TabletPage.Subagent(page.hostId, page.id, agentId, title)) },
                             onOpenSession = { hostId, id ->
                                 repo.selectHost(hostId)
