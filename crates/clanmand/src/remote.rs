@@ -131,10 +131,12 @@ impl RemoteManager {
                 .is_some_and(|id| id == snap.self_user_id),
             _ => false,
         };
-        self.tailnet_cache
-            .lock()
-            .unwrap()
-            .insert(ip, (ok, Instant::now()));
+        let mut cache = self.tailnet_cache.lock().unwrap();
+        cache.retain(|_, (_, at)| at.elapsed() < TOKEN_CACHE_TTL);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(ip, (ok, Instant::now()));
         ok
     }
 
@@ -296,20 +298,27 @@ impl RemoteManager {
                 via: "local".into(),
             });
         }
-        // Same-user Tailscale machines need no sign-in. A sync entry for the same
-        // machine wins only if Tailscale didn't find it.
+        // Same-user Tailscale machines need no sign-in. When a host is found via both
+        // Sync and Tailscale, prepend the direct Tailscale endpoints while keeping any
+        // Sync relay fallback endpoints intact.
         for ts in self.tailnet_hosts().await {
-            let dup = hosts
-                .iter()
-                .any(|h| h.hostname.eq_ignore_ascii_case(&ts.hostname));
-            if !dup {
-                hosts.push(ts);
-            } else if let Some(h) = hosts
+            if let Some(h) = hosts
                 .iter_mut()
                 .find(|h| !h.is_self && h.hostname.eq_ignore_ascii_case(&ts.hostname))
             {
-                // Prefer the token-free Tailscale route for a machine found both ways.
-                *h = ts;
+                let mut merged = ts.endpoints;
+                for ep in &h.endpoints {
+                    if !merged.contains(ep) {
+                        merged.push(ep.clone());
+                    }
+                }
+                h.endpoints = merged;
+                h.online = true;
+            } else if !hosts
+                .iter()
+                .any(|h| h.hostname.eq_ignore_ascii_case(&ts.hostname))
+            {
+                hosts.push(ts);
             }
         }
         let tailnet = tailnet_snapshot().await;
@@ -666,7 +675,10 @@ async fn detect_tailscale() -> TailscaleStatus {
     let ipv4 = self_node
         .and_then(|s| s.get("TailscaleIPs"))
         .and_then(|arr| arr.as_array())
-        .and_then(|arr| arr.iter().find_map(|v| v.as_str()))
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|v| v.as_str().filter(|ip| ip.contains('.')))
+        })
         .map(ToString::to_string);
     let dns_name = self_node
         .and_then(|s| s.get("DNSName"))

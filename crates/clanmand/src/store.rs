@@ -123,6 +123,7 @@ impl Store {
         let result = conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -206,6 +207,12 @@ impl Store {
                 cost_usd REAL NOT NULL DEFAULT 0.0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_turns_session ON chat_turns(session_id);
+            CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id);
+            CREATE INDEX IF NOT EXISTS idx_orch_nodes_orch ON orchestration_nodes(orchestration_id);
+            CREATE INDEX IF NOT EXISTS idx_agent_msgs_orch ON agent_messages(orchestration_id);
             "#,
         );
         result?;
@@ -347,40 +354,42 @@ impl Store {
         self.get_session(id)
     }
 
+    fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+        let id: String = r.get(0)?;
+        let harness_json: String = r.get(6)?;
+        let status_json: String = r.get(9)?;
+        let created_at: String = r.get(10)?;
+        let last_activity_at: String = r.get(11)?;
+        Ok(Session {
+            id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+            name: r.get(1)?,
+            tmux_session: r.get(2)?,
+            workspace_path: r.get(3)?,
+            worktree_path: r.get(4)?,
+            branch: r.get(5)?,
+            harness: serde_json::from_str(&harness_json).unwrap_or(HarnessKind::Claude),
+            profile_id: r.get(7)?,
+            model_override: r.get(8)?,
+            status: serde_json::from_str(&status_json).unwrap_or(SessionStatus::Idle),
+            created_at: DateTime::parse_from_rfc3339(&created_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            last_activity_at: DateTime::parse_from_rfc3339(&last_activity_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            pinned: r.get(12)?,
+            archived: r.get(13)?,
+            skip_permissions: r.get(14)?,
+        })
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at, pinned, archived, skip_permissions
              FROM sessions ORDER BY created_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let harness_json: String = r.get(6)?;
-            let status_json: String = r.get(9)?;
-            let created_at: String = r.get(10)?;
-            let last_activity_at: String = r.get(11)?;
-            Ok(Session {
-                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
-                name: r.get(1)?,
-                tmux_session: r.get(2)?,
-                workspace_path: r.get(3)?,
-                worktree_path: r.get(4)?,
-                branch: r.get(5)?,
-                harness: serde_json::from_str(&harness_json).unwrap_or(HarnessKind::Claude),
-                profile_id: r.get(7)?,
-                model_override: r.get(8)?,
-                status: serde_json::from_str(&status_json).unwrap_or(SessionStatus::Idle),
-                created_at: DateTime::parse_from_rfc3339(&created_at)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                last_activity_at: DateTime::parse_from_rfc3339(&last_activity_at)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                pinned: r.get(12)?,
-                archived: r.get(13)?,
-                skip_permissions: r.get(14)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_session)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -389,25 +398,45 @@ impl Store {
     }
 
     pub fn get_session(&self, id: Uuid) -> Result<Option<Session>> {
-        Ok(self.list_sessions()?.into_iter().find(|s| s.id == id))
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT id, name, tmux_session, workspace_path, worktree_path, branch, harness, profile_id, model_override, status_json, created_at, last_activity_at, pinned, archived, skip_permissions
+             FROM sessions WHERE id = ?1",
+            params![id.to_string()],
+            Self::row_to_session,
+        ) {
+            Ok(s) => Ok(Some(s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         let id_str = id.to_string();
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id_str])?;
-        conn.execute(
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id_str])?;
+        tx.execute(
             "DELETE FROM orchestration_nodes WHERE session_id = ?1",
             params![id_str],
         )?;
-        conn.execute(
+        tx.execute(
+            "DELETE FROM agent_messages WHERE from_session_id = ?1 OR to_session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
             "DELETE FROM chat_turns WHERE session_id = ?1",
             params![id_str],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM session_provider_ids WHERE session_id = ?1",
             params![id_str],
         )?;
+        tx.execute(
+            "DELETE FROM kv WHERE key = ?1",
+            params![format!("claude_cost_watermark:{id}")],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -537,8 +566,12 @@ impl Store {
             return 0.0;
         }
         let key = format!("claude_cost_watermark:{session_id}");
-        let prev = self
-            .get_kv(&key)
+        let conn = self.conn.lock().unwrap();
+        let prev = conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", params![&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
         let delta = if cumulative_cost_usd >= prev {
@@ -546,7 +579,10 @@ impl Store {
         } else {
             cumulative_cost_usd
         };
-        let _ = self.set_kv(&key, &cumulative_cost_usd.to_string());
+        let _ = conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![&key, cumulative_cost_usd.to_string()],
+        );
         delta
     }
 
@@ -662,7 +698,26 @@ impl Store {
     }
 
     pub fn get_profile(&self, id: &str) -> Result<Option<ProviderProfile>> {
-        Ok(self.list_profiles()?.into_iter().find(|p| p.id == id))
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT id, name, description, backend_json, extra_env_json FROM profiles WHERE id = ?1",
+            params![id],
+            |r| {
+                let backend_json: String = r.get(3)?;
+                let extra_env_json: String = r.get(4)?;
+                Ok(ProviderProfile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    backend: serde_json::from_str(&backend_json).unwrap_or(ProviderBackend::Native),
+                    extra_env: serde_json::from_str(&extra_env_json).unwrap_or_default(),
+                })
+            },
+        ) {
+            Ok(p) => Ok(Some(p)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
@@ -734,7 +789,38 @@ impl Store {
     }
 
     pub fn get_orchestration(&self, id: Uuid) -> Result<Option<Orchestration>> {
-        Ok(self.list_orchestrations()?.into_iter().find(|o| o.id == id))
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT id, name, goal, workspace_path, status_json, god_session_id, created_at, updated_at
+             FROM orchestrations WHERE id = ?1",
+            params![id.to_string()],
+            |r| {
+                let id: String = r.get(0)?;
+                let status_json: String = r.get(4)?;
+                let god_id: String = r.get(5)?;
+                let created_at: String = r.get(6)?;
+                let updated_at: String = r.get(7)?;
+                Ok(Orchestration {
+                    id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                    name: r.get(1)?,
+                    goal: r.get(2)?,
+                    workspace_path: r.get(3)?,
+                    status: serde_json::from_str(&status_json)
+                        .unwrap_or(OrchestrationStatus::Active),
+                    god_session_id: Uuid::parse_str(&god_id).unwrap_or_else(|_| Uuid::new_v4()),
+                    created_at: DateTime::parse_from_rfc3339(&created_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            },
+        ) {
+            Ok(o) => Ok(Some(o)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn insert_orchestration_node(&self, node: &OrchestrationNode) -> Result<()> {

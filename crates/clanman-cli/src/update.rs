@@ -21,18 +21,21 @@ fn target_triple() -> Option<&'static str> {
     }
 }
 
-/// `1.2.3` → (1, 2, 3); pre-release suffixes are ignored for ordering.
-fn parse_version(v: &str) -> (u64, u64, u64) {
-    let core = v
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("");
+/// `1.2.3` → ((1, 2, 3), true) for stable, ((1, 2, 3), false) for pre-release.
+fn parse_version(v: &str) -> ((u64, u64, u64), bool) {
+    let trimmed = v.trim_start_matches('v').split('+').next().unwrap_or("");
+    let (core, is_stable) = match trimmed.split_once('-') {
+        Some((c, _)) => (c, false),
+        None => (trimmed, true),
+    };
     let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        ),
+        is_stable,
     )
 }
 
@@ -97,7 +100,8 @@ pub async fn run(check_only: bool) -> Result<()> {
             .map(str::to_string)
     };
     let url = asset_url(&name).ok_or_else(|| anyhow!("release {tag} has no {name}"))?;
-    let sum_url = asset_url(&format!("{name}.sha256"));
+    let sum_url = asset_url(&format!("{name}.sha256"))
+        .ok_or_else(|| anyhow!("release {tag} is missing required checksum asset {name}.sha256"))?;
 
     println!("Downloading {name}…");
     let bytes = http
@@ -107,23 +111,21 @@ pub async fn run(check_only: bool) -> Result<()> {
         .error_for_status()?
         .bytes()
         .await?;
-    if let Some(sum_url) = sum_url {
-        let expected = http
-            .get(&sum_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let expected = expected
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_lowercase();
-        let actual = format!("{:x}", Sha256::digest(&bytes));
-        if expected != actual {
-            bail!("checksum mismatch for {name} (expected {expected}, got {actual})");
-        }
+    let expected = http
+        .get(&sum_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let expected = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if expected.len() != 64 || expected != actual {
+        bail!("checksum mismatch for {name} (expected {expected}, got {actual})");
     }
 
     let installed = install_from_tarball(&bytes, &dir)?;
@@ -142,10 +144,14 @@ pub async fn run(check_only: bool) -> Result<()> {
 /// itself) with the one from the release tarball. Each file is written next to
 /// its target and renamed over it, so a running binary is never half-written.
 fn install_from_tarball(tarball: &[u8], dir: &Path) -> Result<Vec<String>> {
+    const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
     let mut installed = Vec::new();
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
         let path = entry.path()?.into_owned();
         let Some(file) = path
             .file_name()
@@ -162,7 +168,10 @@ fn install_from_tarball(tarball: &[u8], dir: &Path) -> Result<Vec<String>> {
             continue; // only update what's installed here
         }
         let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
+        entry.take(MAX_BINARY_BYTES + 1).read_to_end(&mut data)?;
+        if data.is_empty() || data.len() as u64 > MAX_BINARY_BYTES {
+            bail!("invalid size for {file} in release archive");
+        }
         let tmp = dir.join(format!(".{file}.update"));
         std::fs::write(&tmp, &data).with_context(|| format!("writing {}", tmp.display()))?;
         #[cfg(unix)]

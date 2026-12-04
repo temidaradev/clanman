@@ -92,7 +92,7 @@ impl CliProxyManager {
         let yaml = format!(
             "host: \"127.0.0.1\"\nport: {DEFAULT_CLIPROXY_PORT}\nremote-management:\n  allow-remote: false\n  secret-key: \"{mgmt_key}\"\napi-keys:\n  - \"{api_key}\"\n"
         );
-        std::fs::write(&cfg_path, yaml)?;
+        crate::auth::write_secret_file(&cfg_path, yaml.as_bytes())?;
 
         let generated = CliProxyConfig {
             base_url: format!("http://127.0.0.1:{DEFAULT_CLIPROXY_PORT}"),
@@ -128,7 +128,20 @@ impl CliProxyManager {
         let cfg = self.current_config();
         let binary_path = resolve_binary("cliproxyapi").map(|p| p.display().to_string());
         let installed = binary_path.is_some();
-        let managed_by_daemon = self.child.lock().unwrap().is_some();
+        let managed_by_daemon = {
+            let mut guard = self.child.lock().unwrap();
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        *guard = None;
+                        false
+                    }
+                    Ok(None) => true,
+                }
+            } else {
+                false
+            }
+        };
 
         let models_url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
         let mut available_models = Vec::new();
@@ -250,8 +263,13 @@ impl CliProxyManager {
         })?;
         let cfg = self.current_config();
         let mut guard = self.child.lock().unwrap();
-        if guard.is_some() {
-            return Ok(());
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                }
+            }
         }
         let mut cmd = Command::new(bin);
         if let Some(path) = cfg.detected_config_path {
@@ -289,7 +307,7 @@ impl CliProxyManager {
         let bin = resolve_binary("cliproxyapi")
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "cliproxyapi".into());
-        Ok(format!("{bin} {flag}"))
+        Ok(format!("{} {flag}", crate::harness::shell_escape(&bin)))
     }
 }
 

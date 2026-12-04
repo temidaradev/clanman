@@ -407,9 +407,27 @@ struct CodexRecentUsage {
     output_tokens: u64,
 }
 
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CODEX_HOME")
+        && !custom.trim().is_empty()
+    {
+        return Some(PathBuf::from(custom));
+    }
+    dirs::home_dir().map(|h| h.join(".codex"))
+}
+
+fn claude_config_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !custom.trim().is_empty()
+    {
+        return Some(PathBuf::from(custom));
+    }
+    dirs::home_dir().map(|h| h.join(".claude"))
+}
+
 async fn fetch_codex_live_quota(http: Option<&Client>, now: DateTime<Utc>) -> Option<QuotaSummary> {
     let http = http?;
-    let auth_path = dirs::home_dir()?.join(".codex").join("auth.json");
+    let auth_path = codex_home_dir()?.join("auth.json");
     let raw = std::fs::read_to_string(auth_path).ok()?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
     let tokens = doc.get("tokens")?;
@@ -548,7 +566,7 @@ fn parse_codex_rate_limits_from_str(raw: &str) -> Option<CodexRateLimits> {
 }
 
 fn read_latest_codex_rate_limits() -> Option<CodexRateLimits> {
-    let root = dirs::home_dir()?.join(".codex").join("sessions");
+    let root = codex_home_dir()?.join("sessions");
     if !root.is_dir() {
         return None;
     }
@@ -628,7 +646,7 @@ fn parse_codex_usage_from_str(raw: &str, cutoff: DateTime<Utc>) -> CodexRecentUs
 
 fn sum_recent_codex_usage(cutoff: DateTime<Utc>) -> CodexRecentUsage {
     let mut total = CodexRecentUsage::default();
-    let Some(root) = dirs::home_dir().map(|h| h.join(".codex").join("sessions")) else {
+    let Some(root) = codex_home_dir().map(|h| h.join("sessions")) else {
         return total;
     };
     if !root.is_dir() {
@@ -664,8 +682,8 @@ struct ClaudeOAuthCreds {
 }
 
 fn read_claude_oauth_creds() -> Option<ClaudeOAuthCreds> {
-    let raw = dirs::home_dir()
-        .map(|h| h.join(".claude").join(".credentials.json"))
+    let raw = claude_config_dir()
+        .map(|h| h.join(".credentials.json"))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .or_else(read_claude_keychain_creds)?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
@@ -935,7 +953,7 @@ fn parse_claude_usage_from_str(
 
 fn sum_recent_claude_usage(cutoff: DateTime<Utc>) -> ClaudeRecentUsage {
     let mut out = ClaudeRecentUsage::default();
-    let Some(root) = dirs::home_dir().map(|h| h.join(".claude").join("projects")) else {
+    let Some(root) = claude_config_dir().map(|h| h.join("projects")) else {
         return out;
     };
     if !root.is_dir() {

@@ -98,6 +98,11 @@ impl InputTracker {
         self.pending.lock().unwrap().remove(&session);
     }
 
+    pub async fn clear_session(&self, session: Uuid) {
+        self.clear(session);
+        self.terminal_answers.lock().await.remove(&session);
+    }
+
     fn answer(&self, session: Uuid, req: &ChatInputResponse) -> Result<bool> {
         let mut pending = self.pending.lock().unwrap();
         let Some(queue) = pending.get_mut(&session) else {

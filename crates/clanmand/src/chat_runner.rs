@@ -498,8 +498,9 @@ fn format_tool_input(input: Option<&Value>) -> String {
         return format!("pattern: {pattern}");
     }
     let compact = serde_json::to_string(val).unwrap_or_default();
-    if compact.len() > 160 {
-        format!("{}…", &compact[..160])
+    if compact.chars().count() > 160 {
+        let prefix: String = compact.chars().take(160).collect();
+        format!("{prefix}…")
     } else {
         compact
     }

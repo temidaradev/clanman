@@ -18,7 +18,6 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::cliproxy::CliProxyManager;
@@ -110,7 +109,6 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             state.clone(),
             crate::auth::require_auth,
         ))
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -223,6 +221,12 @@ async fn update_session(
     }
     if let Some(model) = req.model_override {
         let model = model.trim().to_string();
+        if model.chars().any(|c| c.is_control()) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "model_override must not contain control characters".into(),
+            );
+        }
         let new = (!model.is_empty()).then_some(model);
         if new != session.model_override {
             changes.push(format!("model → {}", new.as_deref().unwrap_or("default")));
@@ -724,9 +728,37 @@ async fn session_file_patch(
     }
 }
 
-async fn list_profiles(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+async fn list_profiles(
+    State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
+) -> impl IntoResponse {
     match st.store.list_profiles() {
-        Ok(p) => (StatusCode::OK, Json(serde_json::json!(p))),
+        Ok(mut profiles) => {
+            if kind != crate::auth::AuthKind::Local {
+                for p in &mut profiles {
+                    match &mut p.backend {
+                        clanman_protocol::ProviderBackend::CliProxy { api_key, .. }
+                        | clanman_protocol::ProviderBackend::CustomEndpoint { api_key, .. } => {
+                            if !api_key.is_empty() {
+                                *api_key = "••••••••".into();
+                            }
+                        }
+                        clanman_protocol::ProviderBackend::Native => {}
+                    }
+                    for (k, v) in &mut p.extra_env {
+                        let upper = k.to_ascii_uppercase();
+                        if upper.contains("KEY")
+                            || upper.contains("TOKEN")
+                            || upper.contains("SECRET")
+                            || upper.contains("PASSWORD")
+                        {
+                            *v = "••••••••".into();
+                        }
+                    }
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!(profiles)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -776,8 +808,22 @@ async fn cliproxy_autoconfig(State(st): State<Arc<DaemonState>>) -> impl IntoRes
 
 async fn cliproxy_connect(
     State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
     Json(req): Json<CliProxyConnectRequest>,
 ) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        );
+    }
+    let trimmed = req.base_url.trim();
+    if !trimmed.is_empty() && !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "base_url must use http:// or https://" })),
+        );
+    }
     match st.cliproxy_connect(req).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
         Err(e) => (
@@ -834,8 +880,18 @@ async fn remote_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse 
     Json(st.remote.status().await)
 }
 
-async fn create_pairing(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
-    Json(st.remote.create_pairing().await)
+async fn create_pairing(
+    State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
+) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        )
+            .into_response();
+    }
+    Json(st.remote.create_pairing().await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -966,12 +1022,26 @@ async fn put_account_settings(
 
 async fn remote_oauth_start(
     State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
     Json(body): Json<OAuthStartBody>,
 ) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        );
+    }
     if let Some(u) = &body.sync_url
         && !u.trim().is_empty()
     {
-        let _ = st.store.set_kv("sync_server_url", u.trim());
+        let u = u.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "sync_url must use http:// or https://" })),
+            );
+        }
+        let _ = st.store.set_kv("sync_server_url", u);
     }
     match st.remote.oauth_start(body.sync_url).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
@@ -989,8 +1059,15 @@ struct OAuthPollBody {
 
 async fn remote_oauth_poll(
     State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
     Json(body): Json<OAuthPollBody>,
 ) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        );
+    }
     match st.remote.oauth_poll(&body.device_code).await {
         Ok(resp) => {
             if resp.completed {
@@ -1024,12 +1101,22 @@ async fn remote_oauth_poll(
     }
 }
 
-async fn remote_oauth_logout(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+async fn remote_oauth_logout(
+    State(st): State<Arc<DaemonState>>,
+    axum::Extension(kind): axum::Extension<crate::auth::AuthKind>,
+) -> impl IntoResponse {
+    if kind != crate::auth::AuthKind::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "local access only" })),
+        )
+            .into_response();
+    }
     st.remote.sync_logout();
     let _ = st.store.delete_kv("sync_access_token");
     let _ = st.store.delete_kv("sync_account_json");
     let _ = st.store.delete_kv(SETTINGS_ACCOUNT_KV);
-    Json(serde_json::json!({ "ok": true }))
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 // ---- Orchestration Mode ----
@@ -1114,13 +1201,42 @@ async fn events_ws(State(st): State<Arc<DaemonState>>, ws: WebSocketUpgrade) -> 
     ws.on_upgrade(move |socket| handle_events_ws(st, socket))
 }
 
-async fn handle_events_ws(st: Arc<DaemonState>, mut socket: WebSocket) {
+async fn handle_events_ws(st: Arc<DaemonState>, socket: WebSocket) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = st.events_tx.subscribe();
-    while let Ok(event) = rx.recv().await {
-        if let Ok(text) = serde_json::to_string(&event)
-            && socket.send(Message::Text(text.into())).await.is_err()
-        {
-            break;
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(text) = serde_json::to_string(&event)
+                            && ws_tx.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws_tx.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            _ = ping.tick() => {
+                if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1211,20 +1327,34 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
     cmd.env("LANG", "en_US.UTF-8");
     cmd.env("LC_CTYPE", "en_US.UTF-8");
 
-    let Ok(mut child) = pair.slave.spawn_command(cmd) else {
+    let Ok(child) = pair.slave.spawn_command(cmd) else {
         return;
     };
     drop(pair.slave);
 
+    let reap_child = |mut c: Box<dyn portable_pty::Child + Send + Sync>| {
+        tokio::task::spawn_blocking(move || {
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+    };
+
     let Ok(mut reader) = pair.master.try_clone_reader() else {
+        reap_child(child);
         return;
     };
     let Ok(mut writer) = pair.master.take_writer() else {
+        reap_child(child);
         return;
     };
 
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    enum OutFrame {
+        Bin(Vec<u8>),
+        Text(String),
+    }
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<OutFrame>(64);
+    let reader_tx = out_tx.clone();
 
     // Blocking PTY reader thread -> channel
     std::thread::spawn(move || {
@@ -1233,7 +1363,10 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    if reader_tx
+                        .blocking_send(OutFrame::Bin(buf[..n].to_vec()))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1242,9 +1375,25 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
     });
 
     let send_task = tokio::spawn(async move {
-        while let Some(chunk) = out_rx.recv().await {
-            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
-                break;
+        let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                frame = out_rx.recv() => {
+                    let Some(frame) = frame else { break };
+                    let msg = match frame {
+                        OutFrame::Bin(chunk) => Message::Binary(chunk.into()),
+                        OutFrame::Text(txt) => Message::Text(txt.into()),
+                    };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -1259,15 +1408,23 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
                 let _ = writer.flush();
             }
             Message::Text(txt) => {
-                if let Ok(ctrl) = serde_json::from_str::<PtyControlMessage>(&txt)
-                    && let PtyControlMessage::Resize { cols, rows } = ctrl
-                {
-                    let _ = master.resize(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                if let Ok(ctrl) = serde_json::from_str::<PtyControlMessage>(&txt) {
+                    match ctrl {
+                        PtyControlMessage::Resize { cols, rows } => {
+                            let _ = master.resize(PtySize {
+                                rows,
+                                cols,
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            });
+                        }
+                        PtyControlMessage::Ping => {
+                            if let Ok(pong) = serde_json::to_string(&PtyControlMessage::Pong) {
+                                let _ = out_tx.try_send(OutFrame::Text(pong));
+                            }
+                        }
+                        PtyControlMessage::Pong => {}
+                    }
                 }
             }
             Message::Close(_) => break,
@@ -1276,5 +1433,7 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
     }
 
     send_task.abort();
-    let _ = child.kill();
+    drop(writer);
+    drop(master);
+    reap_child(child);
 }

@@ -307,6 +307,14 @@ impl DaemonState {
         orch_id: Uuid,
         req: SendAgentMessageRequest,
     ) -> Result<AgentMessage> {
+        let nodes = self.store.list_orchestration_nodes(orch_id)?;
+        if !nodes.iter().any(|n| n.session_id == req.to_session_id) {
+            return Err(anyhow!(
+                "target session {} does not belong to orchestration {orch_id}",
+                req.to_session_id
+            ));
+        }
+
         let mut delivered = false;
         if req.inject_to_tmux
             && let Some(target_session) = self.store.get_session(req.to_session_id)?
@@ -318,7 +326,7 @@ impl DaemonState {
             let line = format!("[CLANMAN MSG from {sender}]: {}", req.content);
             if self
                 .tmux
-                .send_keys(&target_session.tmux_session, &line, true)
+                .paste_and_submit(&target_session.tmux_session, &line)
                 .await
                 .is_ok()
             {

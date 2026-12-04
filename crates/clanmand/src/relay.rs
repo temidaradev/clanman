@@ -85,7 +85,11 @@ async fn tunnel_once(
     });
 
     let local_base = state.api_base_url.clone();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let streams: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Message>>>> = Arc::default();
 
     while let Some(msg) = stream.next().await {
@@ -124,13 +128,25 @@ async fn tunnel_once(
                 });
             }
             Frame::WsOpen { id, path, query } => {
-                let (out, base, streams) = (out_tx.clone(), local_base.clone(), streams.clone());
+                let (out, base, streams_ref) =
+                    (out_tx.clone(), local_base.clone(), streams.clone());
+                let (to_local_tx, to_local_rx) = mpsc::unbounded_channel::<Message>();
+                streams.lock().unwrap().insert(id, to_local_tx);
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        bridge_local_ws(&base, id, &path, query, out.clone(), streams).await
+                    if let Err(e) = bridge_local_ws(
+                        &base,
+                        id,
+                        &path,
+                        query,
+                        out.clone(),
+                        streams_ref.clone(),
+                        to_local_rx,
+                    )
+                    .await
                     {
                         tracing::debug!("relay ws {path}: {e:#}");
                     }
+                    streams_ref.lock().unwrap().remove(&id);
                     let _ = out.send(Frame::WsClose { id });
                 });
             }
@@ -156,6 +172,9 @@ async fn tunnel_once(
         }
     }
     writer.abort();
+    for (_, s) in streams.lock().unwrap().drain() {
+        let _ = s.send(Message::Close(None));
+    }
     Ok(())
 }
 
@@ -168,6 +187,9 @@ async fn replay_http(
     headers: Vec<(String, String)>,
     body: String,
 ) -> Result<(u16, Option<String>, Vec<u8>)> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        anyhow::bail!("invalid relay path: {path}");
+    }
     let url = match query {
         Some(q) if !q.is_empty() => format!("{base}{path}?{q}"),
         _ => format!("{base}{path}"),
@@ -196,7 +218,11 @@ async fn bridge_local_ws(
     query: Option<String>,
     out: mpsc::UnboundedSender<Frame>,
     streams: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
+    mut to_local_rx: mpsc::UnboundedReceiver<Message>,
 ) -> Result<()> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        anyhow::bail!("invalid relay ws path: {path}");
+    }
     let ws_base = base.replacen("http://", "ws://", 1);
     let url = match query {
         Some(q) if !q.is_empty() => format!("{ws_base}{path}?{q}"),
@@ -204,8 +230,6 @@ async fn bridge_local_ws(
     };
     let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
     let (mut sink, mut stream) = ws.split();
-    let (to_local_tx, mut to_local_rx) = mpsc::unbounded_channel::<Message>();
-    streams.lock().unwrap().insert(id, to_local_tx);
 
     let to_local = tokio::spawn(async move {
         while let Some(msg) = to_local_rx.recv().await {

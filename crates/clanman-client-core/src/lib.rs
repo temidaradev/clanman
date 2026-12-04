@@ -37,6 +37,8 @@ impl ClanmanClient {
             headers.insert(header::AUTHORIZATION, val);
         }
         let http = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
             .default_headers(headers)
             .build()
             .expect("reqwest client");
@@ -56,21 +58,41 @@ impl ClanmanClient {
         self.token.as_deref()
     }
 
+    fn ws_url(&self, suffix: &str) -> String {
+        let ws_base = if let Some(rest) = self
+            .base_url
+            .strip_prefix("https://")
+            .or_else(|| self.base_url.strip_prefix("HTTPS://"))
+        {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self
+            .base_url
+            .strip_prefix("http://")
+            .or_else(|| self.base_url.strip_prefix("HTTP://"))
+        {
+            format!("ws://{rest}")
+        } else {
+            self.base_url.clone()
+        };
+        match &self.token {
+            Some(t) => format!("{ws_base}{suffix}?token={}", encode_uri_component(t)),
+            None => format!("{ws_base}{suffix}"),
+        }
+    }
+
     /// `ws://…/api/v1/sessions/{id}/pty?token=…` for this daemon.
     pub fn pty_ws_url(&self, session_id: Uuid) -> String {
-        let ws_base = self
-            .base_url
-            .replacen("https://", "wss://", 1)
-            .replacen("http://", "ws://", 1);
-        match &self.token {
-            Some(t) => format!("{ws_base}/api/v1/sessions/{session_id}/pty?token={t}"),
-            None => format!("{ws_base}/api/v1/sessions/{session_id}/pty"),
-        }
+        self.ws_url(&format!("/api/v1/sessions/{session_id}/pty"))
     }
 
     /// `ws://…/api/v1/sessions/{id}/shell?token=…`: the session's integrated shell.
     pub fn shell_ws_url(&self, session_id: Uuid) -> String {
-        self.pty_ws_url(session_id).replacen("/pty", "/shell", 1)
+        self.ws_url(&format!("/api/v1/sessions/{session_id}/shell"))
+    }
+
+    /// `ws://…/api/v1/events?token=…`: daemon event stream.
+    pub fn events_ws_url(&self) -> String {
+        self.ws_url("/api/v1/events")
     }
 
     /// Settings shared across the account's devices (see docs/settings-sync.md).
@@ -107,21 +129,51 @@ impl ClanmanClient {
         Self::check_ok(resp).await
     }
 
-    /// First endpoint whose daemon answers `/api/v1/health` quickly, in order.
+    /// First endpoint whose daemon answers `/api/v1/health` quickly, preserving preference order
+    /// while probing all candidates concurrently.
     pub async fn pick_reachable_endpoint(endpoints: &[String]) -> Option<String> {
+        if endpoints.is_empty() {
+            return None;
+        }
         let probe = Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(1200))
             .timeout(std::time::Duration::from_millis(1500))
             .build()
             .ok()?;
-        for ep in endpoints {
-            let base = ep.trim_end_matches('/');
-            if let Ok(resp) = probe.get(format!("{base}/api/v1/health")).send().await
-                && resp.status().is_success()
-            {
-                return Some(base.to_string());
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, ep) in endpoints.iter().enumerate() {
+            let client = probe.clone();
+            let base = ep.trim_end_matches('/').to_string();
+            set.spawn(async move {
+                let ok = match client.get(format!("{base}/api/v1/health")).send().await {
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .is_some_and(|v| {
+                            v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                                && v.get("service").and_then(|x| x.as_str()) == Some("clanmand")
+                        }),
+                    _ => false,
+                };
+                (idx, base, ok)
+            });
+        }
+        let mut results: Vec<Option<Option<String>>> = vec![None; endpoints.len()];
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, base, ok)) = res {
+                results[idx] = Some(ok.then_some(base));
+                // Return as soon as the lowest-index prefix has resolved with a hit.
+                for slot in &results {
+                    match slot {
+                        Some(Some(found)) => return Some(found.clone()),
+                        Some(None) => continue,
+                        None => break,
+                    }
+                }
             }
         }
-        None
+        results.into_iter().flatten().flatten().next()
     }
 
     /// Subagents spawned by a session's agent (Claude Task/Agent tool).
@@ -136,10 +188,11 @@ impl ClanmanClient {
 
     /// One subagent's transcript.
     pub async fn subagent_chat(&self, id: Uuid, agent_id: &str) -> Result<SessionChatSnapshot> {
+        let encoded = encode_uri_component(agent_id);
         let resp = self
             .http
             .get(format!(
-                "{}/api/v1/sessions/{id}/subagents/{agent_id}",
+                "{}/api/v1/sessions/{id}/subagents/{encoded}",
                 self.base_url
             ))
             .send()
@@ -236,10 +289,11 @@ impl ClanmanClient {
     }
 
     pub async fn harness_login_session(&self, harness_kind: &str) -> Result<Session> {
+        let encoded = encode_uri_component(harness_kind);
         let resp = self
             .http
             .post(format!(
-                "{}/api/v1/harnesses/{harness_kind}/login",
+                "{}/api/v1/harnesses/{encoded}/login",
                 self.base_url
             ))
             .send()
@@ -650,20 +704,35 @@ pub async fn latest_release() -> Result<Option<(String, String)>> {
     Ok(Some((tag.trim_start_matches('v').to_string(), url)))
 }
 
-/// `latest` > `current` comparing `major.minor.patch` (pre-release suffixes ignored).
+/// `latest` > `current` comparing `major.minor.patch` (stable > pre-release).
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    fn parse(v: &str) -> (u64, u64, u64) {
-        let core = v
-            .trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("");
+    fn parse(v: &str) -> ((u64, u64, u64), bool) {
+        let trimmed = v.trim_start_matches('v').split('+').next().unwrap_or("");
+        let (core, is_stable) = match trimmed.split_once('-') {
+            Some((c, _)) => (c, false),
+            None => (trimmed, true),
+        };
         let mut p = core.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
         (
-            p.next().unwrap_or(0),
-            p.next().unwrap_or(0),
-            p.next().unwrap_or(0),
+            (
+                p.next().unwrap_or(0),
+                p.next().unwrap_or(0),
+                p.next().unwrap_or(0),
+            ),
+            is_stable,
         )
     }
     parse(latest) > parse(current)
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

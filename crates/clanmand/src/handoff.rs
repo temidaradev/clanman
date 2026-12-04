@@ -130,12 +130,93 @@ fn repo_name(remote: &str) -> String {
         .rsplit(['/', ':'])
         .next()
         .unwrap_or("workspace");
-    let name = last.trim_end_matches(".git");
-    if name.is_empty() {
+    let raw = last.trim_end_matches(".git");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('.');
+    if trimmed.is_empty() {
         "workspace".into()
     } else {
-        name.to_string()
+        trimmed.to_string()
     }
+}
+
+/// Allowlist safe git remote URLs (blocks option injection like `--upload-pack=...` and `ext::`).
+fn validate_git_remote(remote: &str) -> Result<()> {
+    let r = remote.trim();
+    if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_control()) {
+        bail!("invalid git remote: {remote}");
+    }
+    let lower = r.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("ssh://")
+    {
+        return Ok(());
+    }
+    // SCP-style git@host:owner/repo.git (must not contain "://" or start with "ext:")
+    if !r.contains("://")
+        && !lower.starts_with("ext:")
+        && let Some((left, right)) = r.split_once(':')
+        && !left.is_empty()
+        && !right.is_empty()
+        && left.contains('@')
+        && left
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '-' | '_'))
+    {
+        return Ok(());
+    }
+    bail!("unsupported git remote scheme: {remote}");
+}
+
+fn validate_git_ref(r: &str) -> bool {
+    !r.is_empty()
+        && !r.starts_with('-')
+        && !r.contains("..")
+        && !r.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Resolve an untrusted relative file path strictly inside `ws_canon` (no absolute paths,
+/// no `..`, no symlinks escaping `ws_canon`).
+fn safe_untracked_dest(ws_canon: &Path, rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty() || rel_path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let dest = ws_canon.join(&clean);
+    // Walk existing ancestors and ensure none is a symlink escaping `ws_canon`.
+    let mut cur = ws_canon.to_path_buf();
+    for comp in clean.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&cur)
+                && !canon.starts_with(ws_canon)
+            {
+                return None;
+            }
+        }
+    }
+    Some(dest)
 }
 
 /// Recreate an exported session here and start the agent resuming it.
@@ -156,6 +237,7 @@ pub async fn import(
     } else if Path::new(&e.workspace_path).is_dir() {
         e.workspace_path.clone()
     } else if let Some(remote) = &e.repo_remote {
+        validate_git_remote(remote)?;
         let base = dirs::home_dir()
             .ok_or_else(|| anyhow!("no home directory"))?
             .join("clanman");
@@ -166,7 +248,7 @@ pub async fn import(
             let _ = git_ok(&dest_s, &["fetch", "--all", "--prune"]).await;
         } else {
             let out = Command::new("git")
-                .args(["clone", remote, &dest_s])
+                .args(["clone", "--", remote, &dest_s])
                 .output()
                 .await
                 .context("running git clone")?;
@@ -200,9 +282,11 @@ pub async fn import(
                     "Stayed on {} because this checkout has local changes (source was on {branch}).",
                     current.trim()
                 ));
-            } else if git_ok(&ws, &["checkout", branch]).await.is_err()
+            } else if (!validate_git_ref(branch)
+                || git_ok(&ws, &["checkout", "--", branch]).await.is_err())
                 && let Some(commit) = &e.head_commit
-                && git_ok(&ws, &["checkout", commit]).await.is_err()
+                && (!validate_git_ref(commit)
+                    || git_ok(&ws, &["checkout", "--", commit]).await.is_err())
             {
                 warnings.push(format!(
                     "Couldn't check out {branch}; the commit isn't available here (push it first)."
@@ -228,13 +312,14 @@ pub async fn import(
             ));
         }
     }
+    let ws_canon = std::fs::canonicalize(&ws).unwrap_or_else(|_| PathBuf::from(&ws));
     for (rel, data) in &e.untracked_files {
-        let path = Path::new(&ws).join(rel);
-        if path.exists() {
-            warnings.push(format!("Kept existing {rel} (not overwritten)."));
+        let Some(path) = safe_untracked_dest(&ws_canon, rel) else {
+            warnings.push(format!("Skipped unsafe untracked path: {rel}"));
             continue;
-        }
-        if rel.split('/').any(|c| c == "..") {
+        };
+        if path.exists() || std::fs::symlink_metadata(&path).is_ok() {
+            warnings.push(format!("Kept existing {rel} (not overwritten)."));
             continue;
         }
         if let (Some(parent), Ok(bytes)) = (path.parent(), B64.decode(data)) {
@@ -248,7 +333,8 @@ pub async fn import(
     if let (HarnessKind::Claude, Some(conv), Some(transcript)) =
         (&e.harness, &e.conversation_id, &e.transcript)
     {
-        if conv.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        if !conv.is_empty()
+            && conv.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && let Some(dir) = crate::chat_runner::claude_project_dir(&ws)
         {
             std::fs::create_dir_all(&dir)?;
@@ -294,12 +380,32 @@ pub async fn import(
 
 #[cfg(test)]
 mod tests {
-    use super::repo_name;
+    use super::{repo_name, safe_untracked_dest, validate_git_remote};
+    use std::path::Path;
 
     #[test]
     fn names_repos_from_remotes() {
         assert_eq!(repo_name("git@github.com:me/clanman.git"), "clanman");
         assert_eq!(repo_name("https://github.com/me/app/"), "app");
         assert_eq!(repo_name("https://example.com/x.git"), "x");
+        assert_eq!(repo_name("https://example.com/.."), "workspace");
+    }
+
+    #[test]
+    fn validates_git_remotes() {
+        assert!(validate_git_remote("https://github.com/me/app.git").is_ok());
+        assert!(validate_git_remote("git@github.com:me/app.git").is_ok());
+        assert!(validate_git_remote("--upload-pack=sh").is_err());
+        assert!(validate_git_remote("ext::sh -c id").is_err());
+        assert!(validate_git_remote("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_traversal_untracked_paths() {
+        let ws = Path::new("/tmp");
+        assert!(safe_untracked_dest(ws, "/etc/passwd").is_none());
+        assert!(safe_untracked_dest(ws, "../escape").is_none());
+        assert!(safe_untracked_dest(ws, "a/../../escape").is_none());
+        assert!(safe_untracked_dest(ws, "src/new_file.rs").is_some());
     }
 }

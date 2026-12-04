@@ -126,6 +126,7 @@ impl DaemonState {
             None => None,
         };
 
+        let is_orchestration = orch_ctx.is_some();
         let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
             id,
             &req.harness,
@@ -135,20 +136,29 @@ impl DaemonState {
             req.resume_conversation.as_deref(),
             req.skip_permissions,
         );
-        // Pass auth token so agents running `clanman orch ...` authenticate automatically.
-        env_vars.insert("CLANMAN_AUTH_TOKEN".into(), self.auth_token.clone());
+        // Only pass auth token to orchestration sessions that need `clanman orch ...`.
+        if is_orchestration {
+            env_vars.insert("CLANMAN_AUTH_TOKEN".into(), self.auth_token.clone());
+        }
 
-        self.tmux
+        if let Err(e) = self
+            .tmux
             .create_session(&tmux_session, &effective_cwd, &env_vars, &shell_cmd)
-            .await?;
+            .await
+        {
+            if let Some(wt) = &worktree_path {
+                let _ = git::remove_worktree(&workspace_path, Path::new(wt)).await;
+            }
+            return Err(e);
+        }
 
         let now = Utc::now();
         let session = Session {
             id,
             name,
             tmux_session: tmux_session.clone(),
-            workspace_path,
-            worktree_path,
+            workspace_path: workspace_path.clone(),
+            worktree_path: worktree_path.clone(),
             branch,
             harness: req.harness,
             profile_id: req.profile_id,
@@ -161,7 +171,13 @@ impl DaemonState {
             skip_permissions: req.skip_permissions,
         };
 
-        self.store.upsert_session(&session)?;
+        if let Err(e) = self.store.upsert_session(&session) {
+            let _ = self.tmux.kill_session(&tmux_session).await;
+            if let Some(wt) = &worktree_path {
+                let _ = git::remove_worktree(&workspace_path, Path::new(wt)).await;
+            }
+            return Err(e);
+        }
         if matches!(session.harness, HarnessKind::Claude) {
             let conversation = req
                 .resume_conversation
@@ -215,8 +231,9 @@ impl DaemonState {
         let mut env = std::collections::BTreeMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("CLANMAN_SESSION_ID".to_string(), session.id.to_string());
+        let escaped_shell = crate::harness::shell_escape(&shell);
         self.tmux
-            .create_session(&name, &cwd, &env, &format!("exec {shell} -l"))
+            .create_session(&name, &cwd, &env, &format!("exec {escaped_shell} -l"))
             .await?;
         Ok(name)
     }
@@ -226,6 +243,7 @@ impl DaemonState {
             let _ = self.tmux.kill_session(&Self::shell_tmux_name(id)).await;
             self.tmux.kill_session(&session.tmux_session).await?;
             self.chat.cancel(id);
+            self.chat.input.clear_session(id).await;
             crate::agy::cleanup_session_log(id);
             if remove_worktree && let Some(wt) = &session.worktree_path {
                 let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;
@@ -408,11 +426,12 @@ impl DaemonState {
                 ));
             }
             let login_cmd = CliProxyManager::login_command(provider)?;
+            let script = format!(
+                "{login_cmd}; printf '\\nOAuth finished. Press Enter to close.\\n'; read -r reply"
+            );
             (
                 format!("CLIProxy OAuth ({provider})"),
-                format!(
-                    "sh -lc \"{login_cmd}; echo ''; echo 'OAuth finished. Press Enter to close.'; read\""
-                ),
+                format!("sh -lc {}", crate::harness::shell_escape(&script)),
             )
         };
 
@@ -447,9 +466,6 @@ impl DaemonState {
             skip_permissions: None,
         };
         self.store.upsert_session(&session)?;
-        if matches!(session.harness, HarnessKind::Claude) {
-            let _ = self.store.set_provider_session_id(id, &id.to_string());
-        }
         self.emit(DaemonEvent::SessionCreated {
             session: session.clone(),
         });

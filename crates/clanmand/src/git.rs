@@ -26,6 +26,27 @@ pub async fn current_branch(dir: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+const MAX_UNTRACKED_PREVIEW_BYTES: u64 = 512 * 1024;
+
+fn validate_branch_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with(".lock")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+    {
+        return Err(anyhow!("invalid git branch name: {name}"));
+    }
+    Ok(())
+}
+
 pub async fn create_worktree(
     repo_dir: &str,
     slug: &str,
@@ -39,8 +60,11 @@ pub async fn create_worktree(
 
     let worktree_dir = base.join(slug);
     let branch_name = branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("clanman/{slug}"));
+    validate_branch_name(&branch_name)?;
 
     let out = Command::new("git")
         .args([
@@ -50,6 +74,7 @@ pub async fn create_worktree(
             "add",
             "-b",
             &branch_name,
+            "--",
             &worktree_dir.display().to_string(),
         ])
         .output()
@@ -158,7 +183,11 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
             f.deletions = *del;
         } else if f.untracked {
             let full = Path::new(dir).join(&f.path);
-            if let Ok(content) = std::fs::read_to_string(&full) {
+            if let Ok(meta) = std::fs::symlink_metadata(&full)
+                && meta.file_type().is_file()
+                && meta.len() <= MAX_UNTRACKED_PREVIEW_BYTES
+                && let Ok(content) = std::fs::read_to_string(&full)
+            {
                 f.insertions = content.lines().count() as u32;
             }
         }
@@ -168,7 +197,8 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
     let mut unified_diff = run_git_diff_all(dir).await;
     const MAX_DIFF_BYTES: usize = 128 * 1024;
     if unified_diff.len() > MAX_DIFF_BYTES {
-        unified_diff.truncate(MAX_DIFF_BYTES);
+        let end = unified_diff.floor_char_boundary(MAX_DIFF_BYTES);
+        unified_diff.truncate(end);
         unified_diff.push_str("\n... [diff truncated — click a file for its full patch] ...\n");
     }
 
@@ -227,15 +257,29 @@ pub async fn file_patch(dir: &str, rel_path: &str) -> Result<GitFilePatch> {
         });
     }
 
-    // 3. Untracked new file: synthesize a clean unified `+` patch
+    // 3. Untracked new file: synthesize a clean unified `+` patch (bounded & confined to repo dir)
+    let dir_canon = std::fs::canonicalize(dir);
     let full_path = Path::new(dir).join(rel_path);
-    if full_path.is_file() {
-        match std::fs::read(&full_path) {
-            Ok(bytes) => {
+    if let (Ok(root), Ok(meta)) = (dir_canon, std::fs::symlink_metadata(&full_path))
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && let Ok(real) = std::fs::canonicalize(&full_path)
+        && real.starts_with(&root)
+    {
+        use std::io::Read;
+        let read_res: std::io::Result<(Vec<u8>, u64)> = (|| {
+            let f = std::fs::File::open(&real)?;
+            let total = f.metadata()?.len();
+            let mut buf = Vec::with_capacity(total.min(MAX_UNTRACKED_PREVIEW_BYTES) as usize);
+            f.take(MAX_UNTRACKED_PREVIEW_BYTES).read_to_end(&mut buf)?;
+            Ok((buf, total))
+        })();
+        match read_res {
+            Ok((bytes, total_len)) => {
                 if bytes.iter().take(4096).any(|&b| b == 0) {
                     return Ok(GitFilePatch {
                         path: rel_path.to_string(),
-                        patch: format!("Binary file {rel_path} ({} bytes)", bytes.len()),
+                        patch: format!("Binary file {rel_path} ({total_len} bytes)"),
                     });
                 }
                 let text = String::from_utf8_lossy(&bytes);
@@ -249,8 +293,8 @@ pub async fn file_patch(dir: &str, rel_path: &str) -> Result<GitFilePatch> {
                     patch.push_str(line);
                     patch.push('\n');
                 }
-                if lines.len() > 1500 {
-                    patch.push_str("... [file truncated at 1500 lines] ...\n");
+                if lines.len() > 1500 || total_len > MAX_UNTRACKED_PREVIEW_BYTES {
+                    patch.push_str("... [file truncated] ...\n");
                 }
                 return Ok(GitFilePatch {
                     path: rel_path.to_string(),
