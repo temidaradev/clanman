@@ -1248,6 +1248,7 @@ impl ClanmanApp {
                         ui::button("settings-reload-indicator", Some(IconName::RefreshCw), "Reload", Btn::Ghost, &t)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.indicator = crate::indicator::load_settings();
+                                this.push_settings(cx);
                                 this.set_banner("Reloaded indicator settings.", false);
                                 cx.notify();
                             })),

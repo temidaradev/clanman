@@ -191,33 +191,26 @@ impl TextInput {
             return;
         }
 
-        // Copy (Cmd/Ctrl+C)
+        // Copy (Cmd/Ctrl+C): only overwrite clipboard when text is actually selected.
         if shortcut && ks.key.eq_ignore_ascii_case("c") {
-            if !self.masked && !self.value.is_empty() {
-                let text = if let Some((s, e)) = self.selected_range() {
-                    self.value[self.byte_index(s)..self.byte_index(e)].to_owned()
-                } else {
-                    self.value.clone()
-                };
+            if !self.masked
+                && let Some((s, e)) = self.selected_range()
+            {
+                let text = self.value[self.byte_index(s)..self.byte_index(e)].to_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             cx.stop_propagation();
             return;
         }
 
-        // Cut (Cmd/Ctrl+X)
+        // Cut (Cmd/Ctrl+X): only cut when text is selected (avoid accidental full-prompt wipe).
         if shortcut && ks.key.eq_ignore_ascii_case("x") {
-            if !self.masked && !self.value.is_empty() {
-                if let Some((s, e)) = self.selected_range() {
-                    let text = self.value[self.byte_index(s)..self.byte_index(e)].to_owned();
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.delete_selection();
-                } else {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
-                    self.value.clear();
-                    self.cursor = 0;
-                    self.selection = None;
-                }
+            if !self.masked
+                && let Some((s, e)) = self.selected_range()
+            {
+                let text = self.value[self.byte_index(s)..self.byte_index(e)].to_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.delete_selection();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -226,24 +219,37 @@ impl TextInput {
 
         // Paste (Cmd/Ctrl+V)
         if shortcut && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let cleaned = if self.multiline {
-                    text.replace("\r\n", "\n").replace('\r', "\n")
-                } else {
-                    text.replace(['\r', '\n'], " ").trim_end().to_owned()
-                };
-                self.insert_str(&cleaned);
-                cx.notify();
-                cx.stop_propagation();
+            if let Some(item) = cx.read_from_clipboard() {
+                // If clipboard carries an image or file paths in multiline chat, let the parent attach them.
+                let has_media_or_files = self.multiline
+                    && item.entries().iter().any(|e| {
+                        matches!(
+                            e,
+                            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
+                        )
+                    });
+                if has_media_or_files {
+                    return;
+                }
+                if let Some(text) = item.text() {
+                    let cleaned = if self.multiline {
+                        text.replace("\r\n", "\n").replace('\r', "\n")
+                    } else {
+                        text.replace(['\r', '\n'], " ").trim_end().to_owned()
+                    };
+                    self.insert_str(&cleaned);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }
-            // No text (e.g. a copied image or file): let the parent handle it.
             return;
         }
 
-        // Clear / delete word (Cmd+Backspace or Ctrl+W)
-        if shortcut && ks.key.eq_ignore_ascii_case("backspace") {
+        // Clear to line start (Cmd+Backspace on macOS) or delete word (Ctrl+Backspace on Linux, Alt+Backspace, Ctrl+W)
+        if cfg!(target_os = "macos")
+            && ks.modifiers.platform
+            && ks.key.eq_ignore_ascii_case("backspace")
+        {
             if !self.delete_selection() {
                 let b = self.byte_index(self.cursor);
                 self.value.replace_range(..b, "");
@@ -254,6 +260,7 @@ impl TextInput {
             return;
         }
         if (ks.modifiers.alt && ks.key == "backspace")
+            || (!cfg!(target_os = "macos") && ks.modifiers.control && ks.key == "backspace")
             || (ks.modifiers.control && ks.key.eq_ignore_ascii_case("w"))
         {
             if !self.delete_selection() && self.cursor > 0 {

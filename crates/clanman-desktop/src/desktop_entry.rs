@@ -24,6 +24,12 @@ fn write_files() -> std::io::Result<()> {
         return Ok(());
     };
     let exe = std::env::current_exe()?;
+    // Nix packages install their own wrapped `.desktop` entry; writing the unwrapped
+    // `/nix/store/.../.clanman-desktop-wrapped` binary into `~/.local/share` would
+    // bypass the wrapper's library/PATH setup.
+    if exe.starts_with("/nix/store") {
+        return Ok(());
+    }
     let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\

@@ -333,10 +333,12 @@ impl ClanmanApp {
                             .child("Loading patch…")
                             .into_any_element()
                     } else if let Some(patch) = &self.active_file_patch {
+                        const MAX_RENDER_LINES: usize = 1500;
+                        let total_lines = patch.patch.lines().count();
                         div()
                             .flex()
                             .flex_col()
-                            .children(patch.patch.lines().map(|line| {
+                            .children(patch.patch.lines().take(MAX_RENDER_LINES).map(|line| {
                                 let (fg, bg) = if line.starts_with("+++") || line.starts_with("---")
                                 {
                                     (t.text_faint(), None)
@@ -365,6 +367,13 @@ impl ClanmanApp {
                                         line.to_string()
                                     })
                             }))
+                            .when(total_lines > MAX_RENDER_LINES, |el| {
+                                el.child(div().px_3().py_2().text_color(t.text_faint()).child(
+                                    format!(
+                                        "… showing first {MAX_RENDER_LINES} of {total_lines} lines"
+                                    ),
+                                ))
+                            })
                             .into_any_element()
                     } else {
                         div()
@@ -433,14 +442,17 @@ impl ClanmanApp {
         let Some(usage) = &self.usage else {
             return div()
                 .flex_1()
+                .min_h_0()
                 .flex()
-                .items_center()
-                .justify_center()
-                .child(ui::empty_state(
-                    IconName::Gauge,
-                    "Loading usage…",
-                    "Fetching token usage and rate limits.",
-                    &t,
+                .flex_col()
+                .child(header)
+                .child(div().flex_1().flex().items_center().justify_center().child(
+                    ui::empty_state(
+                        IconName::Gauge,
+                        "Loading usage…",
+                        "Fetching token usage and rate limits.",
+                        &t,
+                    ),
                 ))
                 .into_any_element();
         };

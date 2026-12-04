@@ -268,6 +268,7 @@ impl ClanmanApp {
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.session_view_mode = SessionViewMode::Terminal;
+                                        this.ensure_terminal_attached(cx);
                                         if let Some(term) = &this.active_terminal {
                                             let fh = term.read(cx).focus_handle();
                                             window.focus(&fh, cx);

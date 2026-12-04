@@ -2,13 +2,16 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term};
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::theme::ThemePalette;
 
@@ -48,10 +51,13 @@ struct TermSpan {
 
 /// Interactive GPU-rendered terminal view attached to a live `tmux -L clanman` session.
 pub struct TmuxTerminal {
+    instance_id: u64,
     tmux_session: String,
     term: Arc<Mutex<Term<VoidListener>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     resizer: Arc<Mutex<Resizer>>,
+    child: Option<Box<dyn Child + Send>>,
+    disconnected: Arc<AtomicBool>,
     focus_handle: FocusHandle,
     cols: u16,
     rows: u16,
@@ -64,6 +70,17 @@ pub struct TmuxTerminal {
     scroll_remainder: f32,
 }
 
+impl Drop for TmuxTerminal {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            std::thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
 /// Resizes the far end of the terminal: the local PTY, or the remote one via a
 /// WebSocket control frame.
 type Resizer = Box<dyn Fn(u16, u16) + Send>;
@@ -74,6 +91,7 @@ pub struct AttachedPty {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     resizer: Resizer,
+    child: Option<Box<dyn Child + Send>>,
     cols: u16,
     rows: u16,
 }
@@ -155,7 +173,7 @@ impl TmuxTerminal {
             cmd.env("LC_CTYPE", "en_US.UTF-8");
         }
 
-        let _child = pair.slave.spawn_command(cmd)?;
+        let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
         let reader = pair.master.try_clone_reader()?;
@@ -174,16 +192,14 @@ impl TmuxTerminal {
                     pixel_height: 0,
                 });
             }),
+            child: Some(child),
             cols,
             rows,
         })
     }
 
-    /// Attach to a session on another machine through its daemon's PTY WebSocket
-    /// (`ws://host/api/v1/sessions/{id}/pty?token=…`). Binary frames carry raw
-    /// terminal bytes both ways; resizes go as `{"type":"resize",…}` text frames.
-    pub fn open_ws(
-        rt: &tokio::runtime::Runtime,
+    /// Attach asynchronously to a daemon PTY/shell WebSocket without blocking the UI thread.
+    pub async fn open_ws_async(
         url: String,
         tmux_session: String,
         initial_cols: u16,
@@ -194,15 +210,12 @@ impl TmuxTerminal {
 
         let cols = initial_cols.clamp(40, 260);
         let rows = initial_rows.clamp(12, 120);
-        let (ws, _) = rt
-            .block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    tokio_tungstenite::connect_async(url.as_str()),
-                )
-                .await
-            })
-            .map_err(|_| anyhow::anyhow!("timed out connecting to the remote terminal"))??;
+        let (ws, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio_tungstenite::connect_async(url.as_str()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out connecting to the remote terminal"))??;
 
         let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsOut>();
@@ -214,8 +227,10 @@ impl TmuxTerminal {
                     .into(),
             )
         };
-        rt.spawn(async move {
+        tokio::spawn(async move {
             let _ = sink.send(resize_frame(cols, rows)).await;
+            let mut ping = tokio::time::interval(std::time::Duration::from_secs(20));
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     incoming = stream.next() => match incoming {
@@ -223,6 +238,10 @@ impl TmuxTerminal {
                             if in_tx.send(bytes.to_vec()).is_err() { break; }
                         }
                         Some(Ok(Message::Text(txt))) => {
+                            // Ignore JSON control frames (e.g. PtyControlMessage::Pong).
+                            if txt.trim_start().starts_with("{\"type\"") {
+                                continue;
+                            }
                             if in_tx.send(txt.as_bytes().to_vec()).is_err() { break; }
                         }
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -237,9 +256,14 @@ impl TmuxTerminal {
                         }
                         None => break,
                     },
+                    _ = ping.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), sink.close()).await;
         });
 
         let resize_tx = out_tx.clone();
@@ -254,6 +278,7 @@ impl TmuxTerminal {
             resizer: Box::new(move |c, r| {
                 let _ = resize_tx.send(WsOut::Resize(c, r));
             }),
+            child: None,
             cols,
             rows,
         })
@@ -273,8 +298,10 @@ impl TmuxTerminal {
             ..Default::default()
         };
         let term = Arc::new(Mutex::new(Term::new(cfg, &size, VoidListener)));
+        let disconnected = Arc::new(AtomicBool::new(false));
 
         let term_reader = term.clone();
+        let disc_reader = disconnected.clone();
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         std::thread::spawn(move || {
@@ -284,13 +311,15 @@ impl TmuxTerminal {
                 match attached.reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if let Ok(mut guard) = term_reader.lock() {
-                            parser.advance(&mut *guard, &buf[..n]);
-                        }
+                        let mut guard = term_reader.lock().unwrap_or_else(|e| e.into_inner());
+                        parser.advance(&mut *guard, &buf[..n]);
+                        drop(guard);
                         let _ = notify_tx.send(());
                     }
                 }
             }
+            disc_reader.store(true, Ordering::Relaxed);
+            let _ = notify_tx.send(());
         });
 
         cx.spawn(async move |this, cx| {
@@ -304,10 +333,13 @@ impl TmuxTerminal {
         .detach();
 
         Self {
+            instance_id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
             tmux_session: attached.tmux_session,
             term,
             writer: Arc::new(Mutex::new(attached.writer)),
             resizer: Arc::new(Mutex::new(attached.resizer)),
+            child: attached.child.take(),
+            disconnected,
             focus_handle: cx.focus_handle(),
             cols: attached.cols,
             rows: attached.rows,
@@ -402,7 +434,7 @@ impl TmuxTerminal {
         let reports = match event.delta {
             ScrollDelta::Lines(p) => {
                 self.scroll_remainder = 0.0;
-                p.y.signum() as i32
+                if p.y == 0.0 { 0 } else { p.y.signum() as i32 }
             }
             ScrollDelta::Pixels(p) => {
                 let per_report = 5.0 * LINE_HEIGHT_PX;
@@ -449,12 +481,23 @@ impl TmuxTerminal {
             return;
         }
 
-        // Paste
+        // Paste (honors bracketed paste mode when enabled by shell/TUI)
         if copy_paste_chord && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                self.write_bytes(text.as_bytes());
+                let bracketed = self
+                    .term
+                    .lock()
+                    .map(|g| g.mode().contains(TermMode::BRACKETED_PASTE))
+                    .unwrap_or(false);
+                if bracketed {
+                    self.write_bytes(b"\x1b[200~");
+                    self.write_bytes(text.as_bytes());
+                    self.write_bytes(b"\x1b[201~");
+                } else {
+                    self.write_bytes(text.as_bytes());
+                }
             }
             cx.stop_propagation();
             return;
@@ -476,13 +519,42 @@ impl TmuxTerminal {
         self.selection_start_row = None;
         self.selection_end_row = None;
 
-        if ks.modifiers.control
-            && let Some(ch) = ks.key.chars().next()
-        {
-            let lower = ch.to_ascii_lowercase();
-            if lower.is_ascii_alphabetic() {
-                let ctrl_byte = (lower as u8) - b'a' + 1;
-                self.write_bytes(&[ctrl_byte]);
+        if ks.modifiers.control {
+            // Single-character Ctrl combinations (letters and control punctuation)
+            if ks.key.len() == 1
+                && let Some(ch) = ks.key.chars().next()
+            {
+                let lower = ch.to_ascii_lowercase();
+                let ctrl_byte = match lower {
+                    'a'..='z' => Some((lower as u8) - b'a' + 1),
+                    '@' => Some(0x00),
+                    '[' => Some(0x1b),
+                    '\\' => Some(0x1c),
+                    ']' => Some(0x1d),
+                    '^' => Some(0x1e),
+                    '_' => Some(0x1f),
+                    _ => None,
+                };
+                if let Some(byte) = ctrl_byte {
+                    self.write_bytes(&[byte]);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let ctrl_seq: Option<&[u8]> = match ks.key.as_str() {
+                "left" => Some(b"\x1b[1;5D"),
+                "right" => Some(b"\x1b[1;5C"),
+                "up" => Some(b"\x1b[1;5A"),
+                "down" => Some(b"\x1b[1;5B"),
+                "home" => Some(b"\x1b[1;5H"),
+                "end" => Some(b"\x1b[1;5F"),
+                "delete" => Some(b"\x1b[3;5~"),
+                "backspace" => Some(b"\x17"),
+                "space" => Some(b"\x00"),
+                _ => None,
+            };
+            if let Some(bytes) = ctrl_seq {
+                self.write_bytes(bytes);
                 cx.stop_propagation();
                 return;
             }
@@ -541,21 +613,28 @@ impl TmuxTerminal {
     }
 
     fn snapshot_rows(&self) -> (Vec<Vec<TermSpan>>, usize) {
-        let guard = self.term.lock().unwrap();
+        let guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        let show_cursor = guard.mode().contains(TermMode::SHOW_CURSOR);
         let grid = guard.grid();
         let display_offset = grid.display_offset();
         let cursor = grid.cursor.point;
         let cursor_row = cursor.line.0;
         let cursor_col = cursor.column.0;
+        let max_rows = (self.rows as usize).min(grid.screen_lines());
+        let max_cols = (self.cols as usize).min(grid.columns());
 
-        let mut rows = Vec::with_capacity(self.rows as usize);
-        for row in 0..(self.rows as i32) {
+        let mut rows = Vec::with_capacity(max_rows);
+        for row in 0..(max_rows as i32) {
             let line_idx = Line(row - display_offset as i32);
             let mut spans: Vec<TermSpan> = Vec::new();
-            for col in 0..(self.cols as usize) {
+            for col in 0..max_cols {
                 let cell = &grid[line_idx][Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
                 let c = if cell.c == '\0' { ' ' } else { cell.c };
-                let is_cursor = display_offset == 0 && row == cursor_row && col == cursor_col;
+                let is_cursor =
+                    show_cursor && display_offset == 0 && row == cursor_row && col == cursor_col;
                 let inverse = cell.flags.contains(Flags::INVERSE);
 
                 let (fg, bg) = if is_cursor {
@@ -610,6 +689,8 @@ impl TmuxTerminal {
 impl Render for TmuxTerminal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (rows, display_offset) = self.snapshot_rows();
+        let is_disconnected = self.disconnected.load(Ordering::Relaxed);
+        let inst_id = self.instance_id;
         let focus_handle = self.focus_handle.clone();
         let sel_range = match (self.selection_start_row, self.selection_end_row) {
             (Some(a), Some(b)) => Some(a.min(b)..=a.max(b)),
@@ -617,7 +698,7 @@ impl Render for TmuxTerminal {
         };
 
         div()
-            .id("tmux-terminal")
+            .id(SharedString::from(format!("tmux-terminal-{inst_id}")))
             .track_focus(&focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -626,6 +707,12 @@ impl Render for TmuxTerminal {
                 }),
             )
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.selecting = false;
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.selecting = false;
@@ -643,10 +730,24 @@ impl Render for TmuxTerminal {
             .font_family(crate::ui::mono())
             .text_xs()
             .overflow_hidden()
+            .when(is_disconnected, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("term-disc-{inst_id}")))
+                        .mb_1()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(self.palette.soft(self.palette.red()))
+                        .text_xs()
+                        .text_color(self.palette.red())
+                        .child("Terminal connection closed — re-select the session or reopen the panel to reconnect"),
+                )
+            })
             .when(display_offset > 0, |el| {
                 el.child(
                     div()
-                        .id("scroll-bottom-pill")
+                        .id(SharedString::from(format!("scroll-bottom-pill-{inst_id}")))
                         .mb_1()
                         .px_2p5()
                         .py_0p5()
@@ -669,7 +770,7 @@ impl Render for TmuxTerminal {
                     .map(|r| r.contains(&row_idx))
                     .unwrap_or(false);
                 div()
-                    .id(SharedString::from(format!("trow-{row_idx}")))
+                    .id(SharedString::from(format!("trow-{inst_id}-{row_idx}")))
                     .h(px(LINE_HEIGHT_PX))
                     .w_full()
                     .flex()

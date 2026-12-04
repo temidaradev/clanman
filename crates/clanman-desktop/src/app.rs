@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::terminal::TmuxTerminal;
 use crate::text_input::TextInput;
-use crate::theme::{ActivePalette, ThemeKind, ThemePalette, load_saved_theme, save_theme};
+use crate::theme::{ActivePalette, ThemeKind, load_saved_theme, save_theme};
 use crate::ui::{self, TOOLBAR_H};
 use gpui_kit::assets::IconName;
 
@@ -121,7 +121,11 @@ pub struct AttachFailure {
 pub struct ClanmanApp {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub base_url: String,
+    pub local_client: ClanmanClient,
     pub client: ClanmanClient,
+    pub host_epoch: u64,
+    pub refresh_in_flight: bool,
+    pub sending_prompt: bool,
     pub daemon_online: bool,
     pub active_tab: ActiveTab,
     pub session_view_mode: SessionViewMode,
@@ -328,9 +332,14 @@ impl ClanmanApp {
         });
         let root_focus = cx.focus_handle();
 
+        let local_client = ClanmanClient::new(base_url.clone());
         let mut app = Self {
             rt,
-            client: ClanmanClient::new(base_url.clone()),
+            client: local_client.clone(),
+            local_client,
+            host_epoch: 1,
+            refresh_in_flight: false,
+            sending_prompt: false,
             base_url,
             daemon_online: false,
             active_tab: ActiveTab::Sessions,
@@ -532,9 +541,8 @@ impl ClanmanApp {
         {
             return;
         }
-        self.settings_pulled_at = Some(std::time::Instant::now());
         // Always the *local* daemon: it proxies to the sync server when signed in.
-        let local = ClanmanClient::new(self.base_url.clone());
+        let local = self.local_client.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -542,6 +550,7 @@ impl ClanmanApp {
                 .await;
             if let Ok(Ok(remote)) = res {
                 let _ = this.update(cx, |app, cx| {
+                    app.settings_pulled_at = Some(std::time::Instant::now());
                     // Only adopt non-empty shared settings. Never auto-push untouched defaults
                     // from a fresh machine before the user has signed in or edited a setting.
                     if remote.data.as_object().is_some_and(|m| !m.is_empty()) {
@@ -647,7 +656,7 @@ impl ClanmanApp {
         };
         self.synced_at = Some(settings.updated_at);
         self.synced_data = settings.data.clone();
-        let local = ClanmanClient::new(self.base_url.clone());
+        let local = self.local_client.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -713,20 +722,45 @@ impl ClanmanApp {
         let Some(sid) = self.selected_session_id else {
             return;
         };
+        let epoch = self.host_epoch;
         let palette = self.theme.palette();
-        let url = self.api_client().shell_ws_url(sid);
-        match TmuxTerminal::open_ws(&self.rt, url, "shell".into(), 100, 14) {
-            Ok(attached) => {
-                self.shell_terminal =
-                    Some(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)));
-                self.shell_for = Some(sid);
-            }
-            Err(e) => {
-                self.shell_open = false;
-                self.set_banner(format!("Couldn't open a shell: {e}"), true);
-            }
-        }
+        let url = self.client.shell_ws_url(sid);
+        let rt = self.rt.clone();
+        self.shell_terminal = None;
+        self.shell_for = Some(sid);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(
+                    async move { TmuxTerminal::open_ws_async(url, "shell".into(), 100, 14).await },
+                )
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch
+                    || !app.shell_open
+                    || app.selected_session_id != Some(sid)
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(attached)) => {
+                        app.shell_terminal =
+                            Some(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)));
+                        app.shell_for = Some(sid);
+                    }
+                    Ok(Err(e)) => {
+                        app.shell_open = false;
+                        app.set_banner(format!("Couldn't open a shell: {e}"), true);
+                    }
+                    Err(e) => {
+                        app.shell_open = false;
+                        app.set_banner(format!("Couldn't open a shell: {e}"), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Kill the session's shell (a fresh one starts next time).
@@ -736,7 +770,7 @@ impl ClanmanApp {
         };
         self.shell_open = false;
         self.shell_terminal = None;
-        let client = self.api_client();
+        let client = self.client.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |_, _| {
             let _ = rt.spawn(async move { client.close_shell(sid).await }).await;
@@ -806,9 +840,13 @@ impl ClanmanApp {
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_in_flight {
+            return;
+        }
+        self.refresh_in_flight = true;
+        let epoch = self.host_epoch;
         let rt = self.rt.clone();
-        let client = self.api_client();
-        self.client = client.clone();
+        let client = self.client.clone();
         self.fetch_subagents(cx);
         if self
             .hosts_fetched_at
@@ -846,25 +884,43 @@ impl ClanmanApp {
                             None,
                         );
                     }
-                    let sessions = client.list_sessions().await.unwrap_or_default();
-                    let harnesses = client.list_harnesses().await.unwrap_or_default();
-                    let profiles = client.list_profiles().await.unwrap_or_default();
-                    let cliproxy = client.cliproxy_status().await.ok();
-                    let remote = client.remote_status().await.ok();
-                    let usage = if usage_due {
-                        client.usage_overview().await.ok()
-                    } else {
-                        None
-                    };
-                    let orchestrations = client.list_orchestrations().await.unwrap_or_default();
-                    let diff = match requested_session_id {
-                        Some(id) => client.session_diff(id).await.ok(),
-                        None => None,
-                    };
-                    let chat = match requested_session_id {
-                        Some(id) => client.session_chat(id).await.ok(),
-                        None => None,
-                    };
+                    let (
+                        sessions,
+                        harnesses,
+                        profiles,
+                        cliproxy,
+                        remote,
+                        usage,
+                        orchestrations,
+                        diff,
+                        chat,
+                    ) = tokio::join!(
+                        async { client.list_sessions().await.unwrap_or_default() },
+                        async { client.list_harnesses().await.unwrap_or_default() },
+                        async { client.list_profiles().await.unwrap_or_default() },
+                        async { client.cliproxy_status().await.ok() },
+                        async { client.remote_status().await.ok() },
+                        async {
+                            if usage_due {
+                                client.usage_overview().await.ok()
+                            } else {
+                                None
+                            }
+                        },
+                        async { client.list_orchestrations().await.unwrap_or_default() },
+                        async {
+                            match requested_session_id {
+                                Some(id) => client.session_diff(id).await.ok(),
+                                None => None,
+                            }
+                        },
+                        async {
+                            match requested_session_id {
+                                Some(id) => client.session_chat(id).await.ok(),
+                                None => None,
+                            }
+                        },
+                    );
                     let orch_detail =
                         match selected_orch_id.or_else(|| orchestrations.first().map(|o| o.id)) {
                             Some(oid) => client.get_orchestration(oid).await.ok(),
@@ -886,30 +942,36 @@ impl ClanmanApp {
                 })
                 .await;
 
-            if let Ok((
-                online,
-                sessions,
-                harnesses,
-                profiles,
-                cliproxy,
-                remote,
-                usage,
-                orchestrations,
-                diff,
-                chat,
-                orch_detail,
-            )) = snapshot
-            {
-                let _ = this.update(cx, |app, cx| {
+            let _ = this.update(cx, |app, cx| {
+                app.refresh_in_flight = false;
+                if app.host_epoch != epoch {
+                    return;
+                }
+                if let Ok((
+                    online,
+                    sessions,
+                    harnesses,
+                    profiles,
+                    cliproxy,
+                    remote,
+                    usage,
+                    orchestrations,
+                    diff,
+                    chat,
+                    orch_detail,
+                )) = snapshot
+                {
                     app.daemon_online = online;
 
-                    // Merge session workspaces into recent projects
-                    for s in &sessions {
-                        if !app.recent_projects.contains(&s.workspace_path) {
-                            app.recent_projects.push(s.workspace_path.clone());
+                    // Merge local session workspaces into recent projects
+                    if app.active_host.is_none() {
+                        for s in &sessions {
+                            if !app.recent_projects.contains(&s.workspace_path) {
+                                app.recent_projects.push(s.workspace_path.clone());
+                            }
                         }
+                        app.recent_projects.truncate(8);
                     }
-                    app.recent_projects.truncate(8);
 
                     // Default to an installed harness on first discovery
                     if !app.harness_defaulted && !harnesses.is_empty() {
@@ -974,8 +1036,8 @@ impl ClanmanApp {
                         app.select_session(&first, cx);
                     }
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -985,6 +1047,7 @@ impl ClanmanApp {
         if self.usage_loading {
             return;
         }
+        let epoch = self.host_epoch;
         self.usage_loading = true;
         self.usage_fetched_at = Some(std::time::Instant::now());
         cx.notify();
@@ -995,6 +1058,9 @@ impl ClanmanApp {
                 .spawn(async move { client.usage_overview_with(force).await })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
                 app.usage_loading = false;
                 match res {
                     Ok(Ok(u)) => app.usage = Some(u),
@@ -1015,6 +1081,8 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            self.active_terminal = None;
+            self.attach_failure = None;
             self.shell_terminal = None;
             if self.shell_open {
                 self.connect_shell(cx);
@@ -1046,17 +1114,30 @@ impl ClanmanApp {
             self.fetch_chat_for_session(session.id, cx);
         }
 
+        if self.session_view_mode == SessionViewMode::Terminal {
+            self.ensure_terminal_attached(cx);
+        }
+        self.active_tab = ActiveTab::Sessions;
+        cx.notify();
+    }
+
+    /// Lazily attach the PTY/WebSocket terminal for the selected session when entering Terminal mode.
+    pub fn ensure_terminal_attached(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .cloned()
+        else {
+            return;
+        };
         let needs_reattach = self
             .active_terminal
             .as_ref()
             .map(|t| t.read(cx).tmux_session() != session.tmux_session)
             .unwrap_or(true);
-
         if needs_reattach {
-            self.attach_terminal_for_session(session.id, session.tmux_session.clone(), cx);
+            self.attach_terminal_for_session(session.id, session.tmux_session, cx);
         }
-        self.active_tab = ActiveTab::Sessions;
-        cx.notify();
     }
 
     pub fn attach_terminal_for_session(
@@ -1066,32 +1147,85 @@ impl ClanmanApp {
         cx: &mut Context<Self>,
     ) {
         self.attach_failure = None;
+        self.active_terminal = None;
+        let epoch = self.host_epoch;
         let palette = self.theme.palette();
+        let rt = self.rt.clone();
         // Remote hosts stream their tmux session over the daemon's PTY WebSocket.
         let remote_ws = self
             .active_host
             .as_ref()
-            .map(|_| self.api_client().pty_ws_url(session_id));
-        let result = match remote_ws {
-            Some(url) => TmuxTerminal::open_ws(&self.rt, url, tmux_session.clone(), 112, 36)
-                .map(|attached| cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx))),
-            None => try_create_terminal(tmux_session.clone(), 112, 36, palette, cx),
-        };
-        match result {
-            Ok(term) => {
-                self.active_terminal = Some(term);
-                self.attach_failure = None;
-            }
-            Err(err) => {
-                self.active_terminal = None;
-                self.attach_failure = Some(AttachFailure {
-                    session_id,
-                    tmux_session,
-                    error: err.to_string(),
-                });
-            }
-        }
+            .map(|_| self.client.pty_ws_url(session_id));
+        let tmux_name = tmux_session.clone();
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    match remote_ws {
+                        Some(url) => {
+                            TmuxTerminal::open_ws_async(url, tmux_name, 112, 36).await
+                        }
+                        None => {
+                            let check = tokio::process::Command::new("tmux")
+                                .args([
+                                    "-L",
+                                    clanman_protocol::TMUX_SOCKET_NAME,
+                                    "has-session",
+                                    "-t",
+                                    &tmux_name,
+                                ])
+                                .output()
+                                .await;
+                            match check {
+                                Ok(out) if !out.status.success() => {
+                                    return Err(anyhow::anyhow!(
+                                        "tmux session '{tmux_name}' is not running (it may have exited or been killed)."
+                                    ));
+                                }
+                                Err(e) => {
+                                    return Err(anyhow::anyhow!("failed to run tmux: {e}"));
+                                }
+                                _ => {}
+                            }
+                            tokio::task::spawn_blocking(move || {
+                                TmuxTerminal::open_pty(tmux_name, 112, 36)
+                            })
+                            .await?
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch || app.selected_session_id != Some(session_id) {
+                    return;
+                }
+                match res {
+                    Ok(Ok(attached)) => {
+                        app.active_terminal =
+                            Some(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)));
+                        app.attach_failure = None;
+                    }
+                    Ok(Err(err)) => {
+                        app.active_terminal = None;
+                        app.attach_failure = Some(AttachFailure {
+                            session_id,
+                            tmux_session,
+                            error: err.to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        app.active_terminal = None;
+                        app.attach_failure = Some(AttachFailure {
+                            session_id,
+                            tmux_session,
+                            error: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Client for whichever daemon this window drives: the local one, or another
@@ -1099,7 +1233,7 @@ impl ClanmanApp {
     pub fn api_client(&self) -> ClanmanClient {
         match &self.active_host {
             Some(h) => ClanmanClient::with_token(h.base_url.clone(), h.token.clone()),
-            None => ClanmanClient::new(self.base_url.clone()),
+            None => self.local_client.clone(),
         }
     }
 
@@ -1113,9 +1247,11 @@ impl ClanmanApp {
         else {
             return;
         };
+        let epoch = self.host_epoch;
         let viewing = self.viewing_subagent.clone();
+        let viewing_check = viewing.clone();
         let rt = self.rt.clone();
-        let client = self.api_client();
+        let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
@@ -1128,14 +1264,14 @@ impl ClanmanApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.selected_session_id != Some(session.id) {
+                if app.host_epoch != epoch || app.selected_session_id != Some(session.id) {
                     return;
                 }
                 if let Ok((list, chat)) = res {
                     if let Some(list) = list {
                         app.subagents = list;
                     }
-                    if app.viewing_subagent.is_some() && chat.is_some() {
+                    if app.viewing_subagent == viewing_check && chat.is_some() {
                         app.subagent_chat = chat;
                     }
                     cx.notify();
@@ -1148,6 +1284,9 @@ impl ClanmanApp {
     pub fn open_subagent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         self.viewing_subagent = Some(agent_id);
         self.subagent_chat = None;
+        self.chat_expanded.clear();
+        self.chat_seen_turns.set(0);
+        self.chat_seen_last_len.set(0);
         self.session_view_mode = SessionViewMode::Chat;
         self.active_tab = ActiveTab::Sessions;
         self.fetch_subagents(cx);
@@ -1158,7 +1297,7 @@ impl ClanmanApp {
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         self.hosts_fetched_at = Some(std::time::Instant::now());
         let rt = self.rt.clone();
-        let local = ClanmanClient::new(self.base_url.clone());
+        let local = self.local_client.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn(async move { local.remote_hosts().await }).await;
             let _ = this.update(cx, |app, cx| {
@@ -1244,16 +1383,38 @@ impl ClanmanApp {
     }
 
     fn reset_for_host_change(&mut self, cx: &mut Context<Self>) {
+        self.host_epoch = self.host_epoch.wrapping_add(1);
+        self.refresh_in_flight = false;
+        self.sending_prompt = false;
         self.selected_session_id = None;
         self.sessions.clear();
         self.active_terminal = None;
+        self.shell_terminal = None;
+        self.shell_for = None;
         self.active_chat = None;
         self.working = None;
         self.active_diff = None;
         self.active_diff_session_id = None;
         self.active_file_patch = None;
         self.selected_diff_file = None;
+        self.loading_file_patch = false;
         self.attach_failure = None;
+        self.subagents.clear();
+        self.viewing_subagent = None;
+        self.subagent_chat = None;
+        self.pending_attachments.clear();
+        self.confirming_end_session = None;
+        self.handoff_menu_for = None;
+        self.pairing = None;
+        self.pending_oauth = None;
+        self.orchestrations.clear();
+        self.selected_orch = None;
+        self.harnesses.clear();
+        self.profiles.clear();
+        self.cliproxy = None;
+        self.remote = None;
+        self.harness_defaulted = false;
+        self.settings_hydrated = false;
         self.usage = None;
         self.usage_fetched_at = None;
         self.client = self.api_client();
@@ -1320,7 +1481,7 @@ impl ClanmanApp {
                             .await;
                         let alive = this
                             .update(cx, |app, cx| {
-                                let alive = app.working.is_some();
+                                let alive = app.working.as_ref().is_some_and(|w| w.seed == seed);
                                 if alive {
                                     cx.notify();
                                 }
@@ -1364,6 +1525,9 @@ impl ClanmanApp {
         let Some(session_id) = self.selected_session_id else {
             return;
         };
+        if self.sending_prompt {
+            return;
+        }
         let prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
         if self.sessions.iter().any(|s| {
             s.id == session_id
@@ -1397,8 +1561,10 @@ impl ClanmanApp {
         if prompt.is_empty() && attachments.is_empty() {
             return;
         }
+        self.sending_prompt = true;
+        let epoch = self.host_epoch;
         let draft_backup = prompt.clone();
-        self.pending_attachments.clear();
+        let attachments_backup = std::mem::take(&mut self.pending_attachments);
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
         // Show the working indicator immediately rather than on the next poll.
@@ -1415,25 +1581,42 @@ impl ClanmanApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.sending_prompt = false;
+                if app.host_epoch != epoch {
+                    return;
+                }
+                let same_session = app.selected_session_id == Some(session_id);
                 match res {
                     Ok(Ok(())) => app.fetch_chat_for_session(session_id, cx),
                     Ok(Err(e)) => {
-                        app.sync_working(false, cx);
-                        if app.input_chat_prompt.read(cx).value().is_empty()
-                            && !draft_backup.is_empty()
-                        {
-                            app.input_chat_prompt
-                                .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                        if same_session {
+                            app.sync_working(false, cx);
+                            if app.input_chat_prompt.read(cx).value().is_empty()
+                                && !draft_backup.is_empty()
+                            {
+                                app.input_chat_prompt
+                                    .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                            }
+                            if app.pending_attachments.is_empty() && !attachments_backup.is_empty()
+                            {
+                                app.pending_attachments = attachments_backup;
+                            }
                         }
                         app.set_banner(format!("Send prompt failed: {e}"), true);
                     }
                     Err(e) => {
-                        app.sync_working(false, cx);
-                        if app.input_chat_prompt.read(cx).value().is_empty()
-                            && !draft_backup.is_empty()
-                        {
-                            app.input_chat_prompt
-                                .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                        if same_session {
+                            app.sync_working(false, cx);
+                            if app.input_chat_prompt.read(cx).value().is_empty()
+                                && !draft_backup.is_empty()
+                            {
+                                app.input_chat_prompt
+                                    .update(cx, |i, cx| i.set_value(draft_backup.clone(), cx));
+                            }
+                            if app.pending_attachments.is_empty() && !attachments_backup.is_empty()
+                            {
+                                app.pending_attachments = attachments_backup;
+                            }
                         }
                         app.set_banner(format!("Task error: {e}"), true);
                     }
@@ -1498,21 +1681,47 @@ impl ClanmanApp {
     }
 
     pub fn add_attachment_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        const MAX_BYTES: u64 = 25 * 1024 * 1024;
+        let rt = self.rt.clone();
         for path in paths {
-            if path.is_dir() {
-                continue;
-            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".into());
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let mime = mime_for(&name);
-                    self.add_attachment(name, mime, bytes, cx);
-                }
-                Err(e) => self.set_banner(format!("Couldn't read {name}: {e}"), true),
-            }
+            let rt_clone = rt.clone();
+            cx.spawn(async move |this, cx| {
+                let read_res = rt_clone
+                    .spawn(async move {
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
+                            let meta = std::fs::metadata(&path)?;
+                            if meta.is_dir() {
+                                return Ok(None);
+                            }
+                            if meta.len() > MAX_BYTES {
+                                anyhow::bail!("is larger than 25 MB");
+                            }
+                            Ok(Some(std::fs::read(&path)?))
+                        })
+                        .await?
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| match read_res {
+                    Ok(Ok(Some(bytes))) => {
+                        let mime = mime_for(&name);
+                        app.add_attachment(name, mime, bytes, cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        app.set_banner(format!("Couldn't read {name}: {e}"), true);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.set_banner(format!("Couldn't read {name}: {e}"), true);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -1745,7 +1954,9 @@ impl ClanmanApp {
                     let profiles = client.list_profiles().await.unwrap_or_default();
                     let mut models: Vec<String> = Vec::new();
                     if let Ok(cat) = client.list_models().await {
-                        for g in cat.groups.into_iter().filter(|g| g.available) {
+                        for g in cat.groups.into_iter().filter(|g| {
+                            g.available && g.harness.is_none() && g.profile_id != "native"
+                        }) {
                             for m in g.models {
                                 if !models.contains(&m) {
                                     models.push(m);
@@ -1922,9 +2133,20 @@ impl ClanmanApp {
                         if app.selected_session_id == Some(id) {
                             app.selected_session_id = None;
                             app.active_terminal = None;
+                            app.shell_terminal = None;
+                            app.shell_for = None;
                             app.attach_failure = None;
+                            app.active_chat = None;
+                            app.working = None;
                             app.active_diff = None;
+                            app.active_diff_session_id = None;
+                            app.selected_diff_file = None;
                             app.active_file_patch = None;
+                            app.loading_file_patch = false;
+                            app.subagents.clear();
+                            app.viewing_subagent = None;
+                            app.subagent_chat = None;
+                            app.pending_attachments.clear();
                         }
                         app.set_banner("Session ended.", false);
                         app.refresh_all(cx);
@@ -2125,8 +2347,13 @@ impl ClanmanApp {
                             ),
                             false,
                         );
-                        app.session_view_mode = SessionViewMode::Terminal;
                         app.select_session(&session, cx);
+                        app.session_view_mode = SessionViewMode::Terminal;
+                        app.attach_terminal_for_session(
+                            session.id,
+                            session.tmux_session.clone(),
+                            cx,
+                        );
                         app.refresh_all(cx);
                     }
                     Ok(Err(e)) => app.set_banner(format!("Login launch failed: {e}"), true),
@@ -2162,6 +2389,12 @@ impl ClanmanApp {
                             false,
                         );
                         app.select_session(&session, cx);
+                        app.session_view_mode = SessionViewMode::Terminal;
+                        app.attach_terminal_for_session(
+                            session.id,
+                            session.tmux_session.clone(),
+                            cx,
+                        );
                         app.refresh_all(cx);
                     }
                     Ok(Err(e)) => app.set_banner(format!("OAuth launch failed: {e}"), true),
@@ -2220,6 +2453,16 @@ impl ClanmanApp {
         cx.spawn(async move |this, cx| {
             for _ in 0..90 {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                let still_matching = this
+                    .update(cx, |app, _| {
+                        app.pending_oauth
+                            .as_ref()
+                            .is_some_and(|p| p.device_code == device_code)
+                    })
+                    .unwrap_or(false);
+                if !still_matching {
+                    return;
+                }
                 let c = client.clone();
                 let dc = device_code.clone();
                 let res = rt
@@ -2229,6 +2472,13 @@ impl ClanmanApp {
                     && polled.completed
                 {
                     let _ = this.update(cx, |app, cx| {
+                        if !app
+                            .pending_oauth
+                            .as_ref()
+                            .is_some_and(|p| p.device_code == device_code)
+                        {
+                            return;
+                        }
                         app.pending_oauth = None;
                         let who = polled
                             .account
@@ -2247,7 +2497,11 @@ impl ClanmanApp {
             }
             // Never approved within the window (3 minutes): stop waiting and say so.
             let _ = this.update(cx, |app, cx| {
-                if app.pending_oauth.is_some() {
+                if app
+                    .pending_oauth
+                    .as_ref()
+                    .is_some_and(|p| p.device_code == device_code)
+                {
                     app.pending_oauth = None;
                     app.set_banner(
                         "Sign-in wasn't approved in time. Press Sign in to try again.",
@@ -2484,9 +2738,26 @@ impl Render for ClanmanApp {
             .text_sm()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // App shortcuts on the platform modifier (⌘ on macOS, Ctrl elsewhere).
+                // Skip global shortcuts while the New Session modal is open.
                 let m = ev.keystroke.modifiers;
-                if m.secondary(cx) {
-                    let key = ev.keystroke.key.as_str();
+                if m.secondary(cx) && !this.show_new_session_panel {
+                    let raw_key = ev.keystroke.key.as_str();
+                    // Normalize shifted punctuation/digits reported on Linux/X11/Wayland.
+                    let key_owned = match raw_key {
+                        "~" => "`".to_string(),
+                        "<" => ",".to_string(),
+                        "!" => "1".to_string(),
+                        "@" => "2".to_string(),
+                        "#" => "3".to_string(),
+                        "$" => "4".to_string(),
+                        "%" => "5".to_string(),
+                        "^" => "6".to_string(),
+                        "&" => "7".to_string(),
+                        "*" => "8".to_string(),
+                        "(" => "9".to_string(),
+                        other => other.to_ascii_lowercase(),
+                    };
+                    let key = key_owned.as_str();
                     // Off macOS, Ctrl+Shift also reaches the plain-Ctrl shortcuts: the
                     // terminal keeps plain Ctrl+letter for the program it runs.
                     let shift_alias = !cfg!(target_os = "macos")
@@ -2526,6 +2797,7 @@ impl Render for ClanmanApp {
                         ("t", true, false) => {
                             this.session_view_mode = match this.session_view_mode {
                                 SessionViewMode::Chat => {
+                                    this.ensure_terminal_attached(cx);
                                     if let Some(term) = &this.active_terminal {
                                         let fh = term.read(cx).focus_handle();
                                         window.focus(&fh, cx);
@@ -2697,39 +2969,6 @@ impl Render for ClanmanApp {
                 )
             })
     }
-}
-
-fn try_create_terminal(
-    tmux_session: String,
-    cols: u16,
-    rows: u16,
-    palette: ThemePalette,
-    cx: &mut Context<ClanmanApp>,
-) -> anyhow::Result<Entity<TmuxTerminal>> {
-    // Validate tmux session exists before spawning PTY attach so errors are clean and never panic.
-    let check = std::process::Command::new("tmux")
-        .args([
-            "-L",
-            clanman_protocol::TMUX_SOCKET_NAME,
-            "has-session",
-            "-t",
-            &tmux_session,
-        ])
-        .output();
-    match check {
-        Ok(out) if !out.status.success() => {
-            return Err(anyhow::anyhow!(
-                "tmux session '{tmux_session}' is not running (it may have exited or been killed)."
-            ));
-        }
-        Err(e) => {
-            return Err(anyhow::anyhow!("failed to run tmux: {e}"));
-        }
-        _ => {}
-    }
-
-    let attached = TmuxTerminal::open_pty(tmux_session, cols, rows)?;
-    Ok(cx.new(|cx| TmuxTerminal::from_pty(attached, palette, cx)))
 }
 
 /// Best-effort MIME type from a file name (the daemon re-checks).

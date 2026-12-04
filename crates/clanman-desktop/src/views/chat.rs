@@ -136,7 +136,7 @@ impl ClanmanApp {
             let max_y = f32::from(self.chat_scroll.max_offset().y);
             let y = -f32::from(self.chat_scroll.offset().y);
             let near_bottom = max_y - y < 160.0;
-            if seen == 0 || count < seen || near_bottom {
+            if seen == 0 || near_bottom {
                 self.chat_scroll.scroll_to_bottom();
             }
             self.chat_seen_turns.set(count);
@@ -183,6 +183,9 @@ impl ClanmanApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.viewing_subagent = None;
                                     this.subagent_chat = None;
+                                    this.chat_expanded.clear();
+                                    this.chat_seen_turns.set(0);
+                                    this.chat_seen_last_len.set(0);
                                     cx.notify();
                                 })),
                         )
@@ -245,9 +248,14 @@ impl ClanmanApp {
                                 )
                             })
                             .children(rendered)
-                            .when(is_working || self.working.is_some(), |el| {
-                                el.child(self.render_working_indicator())
-                            }),
+                            .when(
+                                if subagent.is_some() {
+                                    is_working
+                                } else {
+                                    is_working || self.working.is_some()
+                                },
+                                |el| el.child(self.render_working_indicator()),
+                            ),
                     ),
             )
             .when_some(input_card.filter(|_| subagent.is_none()), |el, card| {
@@ -883,7 +891,15 @@ impl ClanmanApp {
                                             .text_color(t.text())
                                             .child(
                                                 gpui_kit::component::text::TextView::markdown(
-                                                    SharedString::from(format!("md-{idx}")),
+                                                    SharedString::from(format!(
+                                                        "md-{}-{}-{idx}",
+                                                        self.selected_session_id
+                                                            .map(|u| u.simple().to_string())
+                                                            .unwrap_or_default(),
+                                                        self.viewing_subagent
+                                                            .as_deref()
+                                                            .unwrap_or("main"),
+                                                    )),
                                                     turn.content,
                                                 )
                                                 .selectable(true),
