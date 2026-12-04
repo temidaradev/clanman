@@ -137,6 +137,9 @@ class SettingsSync(
             val known = SyncedSettings.parseTime(st.updatedAt) ?: Instant.EPOCH
             val remoteAt = remote.instant
             when {
+                // First sync on a brand-new device: adopt the account's existing settings
+                // instead of overwriting them with pre-sign-in local changes/defaults.
+                st.updatedAt == null && remote.data.isNotEmpty() -> apply(remote)
                 st.dirty && remoteAt.toEpochMilli() > st.changedAt -> apply(remote)
                 st.dirty -> {
                     pushLocked(remoteBase = remote.data)

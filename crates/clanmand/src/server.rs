@@ -860,6 +860,20 @@ async fn remote_hosts(
 }
 
 const SETTINGS_KV: &str = "synced_settings";
+/// Account id that `SETTINGS_KV` last synced with. Pre-sign-in defaults on a brand-new
+/// machine have no synced account id and must never overwrite an existing account's copy.
+const SETTINGS_ACCOUNT_KV: &str = "synced_settings_account";
+
+fn signed_in_account_id(st: &DaemonState) -> Option<String> {
+    st.store
+        .get_kv("sync_account_json")
+        .and_then(|raw| serde_json::from_str::<clanman_protocol::SyncAccount>(&raw).ok())
+        .map(|a| a.id)
+}
+
+fn is_non_empty_settings(s: &clanman_protocol::SyncedSettings) -> bool {
+    s.data.as_object().is_some_and(|m| !m.is_empty())
+}
 
 fn local_settings(st: &DaemonState) -> clanman_protocol::SyncedSettings {
     st.store
@@ -877,21 +891,48 @@ fn save_local_settings(st: &DaemonState, s: &clanman_protocol::SyncedSettings) {
     }
 }
 
+fn mark_settings_synced_account(st: &DaemonState, account_id: Option<&str>) {
+    if let Some(id) = account_id {
+        let _ = st.store.set_kv(SETTINGS_ACCOUNT_KV, id);
+    }
+}
+
 /// Settings shared across the account's devices. Comes from the sync server when
 /// signed in (and is cached here); otherwise this machine's own copy, so local
 /// apps still agree with each other.
 async fn get_account_settings(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     let local = local_settings(&st);
+    let account_id = signed_in_account_id(&st);
+    let local_belongs_to_account = account_id.is_some()
+        && st.store.get_kv(SETTINGS_ACCOUNT_KV).as_deref() == account_id.as_deref();
+
     let merged = match st.remote.fetch_settings().await {
-        Some(remote) if remote.updated_at > local.updated_at => {
+        Some(remote) if !local_belongs_to_account && is_non_empty_settings(&remote) => {
+            // First sync after signing in on a new computer: always adopt the account's
+            // existing settings instead of clobbering them with pre-sign-in local defaults.
             save_local_settings(&st, &remote);
+            mark_settings_synced_account(&st, account_id.as_deref());
             remote
         }
-        Some(remote) if local.updated_at > remote.updated_at => {
-            // Changed here while offline: publish it now.
-            st.remote.push_settings(&local).await.unwrap_or(local)
+        Some(remote) if remote.updated_at > local.updated_at => {
+            save_local_settings(&st, &remote);
+            mark_settings_synced_account(&st, account_id.as_deref());
+            remote
         }
-        Some(remote) => remote,
+        Some(remote) if local_belongs_to_account && local.updated_at > remote.updated_at => {
+            // Changed here while offline after already syncing this account: publish it now.
+            let pushed = st.remote.push_settings(&local).await.unwrap_or(local);
+            save_local_settings(&st, &pushed);
+            mark_settings_synced_account(&st, account_id.as_deref());
+            pushed
+        }
+        Some(remote) => {
+            if is_non_empty_settings(&remote) {
+                save_local_settings(&st, &remote);
+                mark_settings_synced_account(&st, account_id.as_deref());
+            }
+            remote
+        }
         None => local,
     };
     Json(merged)
@@ -914,8 +955,10 @@ async fn put_account_settings(
     } else {
         local
     };
+    let account_id = signed_in_account_id(&st);
     if let Some(remote) = st.remote.push_settings(&current).await {
         current = remote;
+        mark_settings_synced_account(&st, account_id.as_deref());
     }
     save_local_settings(&st, &current);
     (StatusCode::OK, Json(serde_json::json!(current)))
@@ -954,10 +997,22 @@ async fn remote_oauth_poll(
                 if let Some(tok) = &resp.access_token {
                     let _ = st.store.set_kv("sync_access_token", tok);
                 }
-                if let Some(acct) = &resp.account
-                    && let Ok(json) = serde_json::to_string(acct)
+                let mut signed_in_id = None;
+                if let Some(acct) = &resp.account {
+                    signed_in_id = Some(acct.id.clone());
+                    if let Ok(json) = serde_json::to_string(acct) {
+                        let _ = st.store.set_kv("sync_account_json", &json);
+                    }
+                }
+                // Immediately adopt the account's existing settings so a newly added
+                // computer syncs *from* the account rather than overwriting it.
+                if let Some(remote) = st.remote.fetch_settings().await
+                    && is_non_empty_settings(&remote)
                 {
-                    let _ = st.store.set_kv("sync_account_json", &json);
+                    save_local_settings(&st, &remote);
+                    mark_settings_synced_account(&st, signed_in_id.as_deref());
+                } else {
+                    let _ = st.store.delete_kv(SETTINGS_ACCOUNT_KV);
                 }
             }
             (StatusCode::OK, Json(serde_json::json!(resp)))
@@ -973,6 +1028,7 @@ async fn remote_oauth_logout(State(st): State<Arc<DaemonState>>) -> impl IntoRes
     st.remote.sync_logout();
     let _ = st.store.delete_kv("sync_access_token");
     let _ = st.store.delete_kv("sync_account_json");
+    let _ = st.store.delete_kv(SETTINGS_ACCOUNT_KV);
     Json(serde_json::json!({ "ok": true }))
 }
 

@@ -134,14 +134,26 @@ public final class SettingsSync: ObservableObject {
         do {
             let raw = try await transport.fetch()
             guard let remote = Self.parse(raw) else { throw URLError(.cannotParseResponse) }
-            if let dirty = dirtyAt, dirty > remote.updatedAt {
+            if appliedAt == nil && !remote.data.isEmpty {
+                // First sync on a newly signed-in device: adopt the account's existing settings
+                // rather than overwriting them with pre-sign-in local defaults.
+                guard changeCounter == counter else {
+                    lastData = remote.data
+                    return
+                }
+                dirtyAt = nil
+                adopt(remote)
+            } else if let dirty = dirtyAt, dirty > remote.updatedAt {
                 // Changed here (offline or signed out) after the account's copy: publish it.
                 lastData = remote.data
                 try await push(using: transport)
             } else if remote.data.isEmpty {
-                // Nothing stored yet: seed it with this device's settings.
-                lastData = remote.data
-                try await push(using: transport)
+                // Only seed an empty store once actually signed in; never stamp untouched
+                // local defaults on a fresh machine before sign-in.
+                if isAccountSynced {
+                    lastData = remote.data
+                    try await push(using: transport)
+                }
             } else if appliedAt.map({ remote.updatedAt > $0 }) ?? true {
                 guard changeCounter == counter else {
                     // Edited while the request was in flight; the pending push wins.

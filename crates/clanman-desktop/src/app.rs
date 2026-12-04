@@ -542,10 +542,9 @@ impl ClanmanApp {
                 .await;
             if let Ok(Ok(remote)) = res {
                 let _ = this.update(cx, |app, cx| {
-                    // Nothing shared yet: seed it with this machine's settings.
-                    if remote.data.as_object().is_none_or(|m| m.is_empty()) {
-                        app.push_settings(cx);
-                    } else {
+                    // Only adopt non-empty shared settings. Never auto-push untouched defaults
+                    // from a fresh machine before the user has signed in or edited a setting.
+                    if remote.data.as_object().is_some_and(|m| !m.is_empty()) {
                         app.adopt_settings(remote, cx);
                     }
                 });
@@ -2237,6 +2236,9 @@ impl ClanmanApp {
                             .map(|a| format!("{} ({})", a.name, a.email))
                             .unwrap_or_else(|| "account".into());
                         app.set_banner(format!("Signed in & syncing devices as {who}."), false);
+                        app.synced_at = None;
+                        app.settings_pulled_at = None;
+                        app.maybe_pull_settings(cx);
                         app.refresh_all(cx);
                         cx.notify();
                     });
