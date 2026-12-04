@@ -78,7 +78,11 @@ struct NewSessionSheet: View {
             Rectangle().fill(t.border.opacity(0.6)).frame(height: 1)
             footer
         }
+        #if os(macOS)
         .frame(width: 560)
+        #else
+        .frame(maxWidth: 560)
+        #endif
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(t.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(t.borderStrong))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

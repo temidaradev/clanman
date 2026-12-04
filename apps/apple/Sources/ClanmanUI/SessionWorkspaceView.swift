@@ -46,8 +46,13 @@ struct SessionWorkspaceView: View {
 
     private func toolbar(for sess: ClanmanSession) -> some View {
         ViewToolbar(sess.name) {
-            ModelPickerChip(vm: vm, session: sess, isPresented: $showToolbarModelPicker, compact: true)
-                .fixedSize()
+            ModelPickerChip(
+                vm: vm,
+                session: sess,
+                isPresented: vm.displayMode == .chat ? $showToolbarModelPicker : $vm.showModelPicker,
+                compact: true
+            )
+            .fixedSize()
             ViewThatFits(in: .horizontal) {
                 contextChips(for: sess, showBranch: true)
                 contextChips(for: sess, showBranch: false)

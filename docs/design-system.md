@@ -60,9 +60,9 @@ Derived tints (use these instead of new colours):
 | borderStrong | `2F333D` | `504945` | `45475A`   | `3B4261`    | `403D52`  | `4C566A` |
 | text         | `ECEDEF` | `EBDBB2` | `CDD6F4`   | `C0CAF5`    | `E0DEF4`  | `ECEFF4` |
 | textMuted    | `9399A4` | `A89984` | `A6ADC8`   | `9AA5CE`    | `908CAA`  | `C2C9D6` |
-| textFaint    | `5F6570` | `7C6F64` | `7F849C`   | `565F89`    | `6E6A86`  | `7B88A1` |
+| textFaint    | `7A8190` | `8E8073` | `8B90A8`   | `737CA6`    | `827D9C`  | `8F9DB5` |
 | accent       | `7C8CFF` | `FABD2F` | `89B4FA`   | `7AA2F7`    | `C4A7E7`  | `88C0D0` |
-| onAccent     | `FFFFFF` | `1D2021` | `11111B`   | `16161E`    | `191724`  | `2E3440` |
+| onAccent     | `0F1014` | `1D2021` | `11111B`   | `16161E`    | `191724`  | `2E3440` |
 | green        | `4ADE80` | `B8BB26` | `A6E3A1`   | `9ECE6A`    | `9CCFD8`  | `A3BE8C` |
 | yellow       | `FBBF24` | `FE8019` | `F9E2AF`   | `E0AF68`    | `F6C177`  | `EBCB8B` |
 | red          | `F87171` | `FB4934` | `F38BA8`   | `F7768E`    | `EB6F92`  | `BF616A` |

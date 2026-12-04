@@ -257,7 +257,7 @@ struct CommandPalette: View {
                                 .padding(.vertical, 28)
                         }
                         ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
-                            if i == 0 || items[i - 1].section != item.section {
+                            if query.trimmingCharacters(in: .whitespaces).isEmpty && (i == 0 || items[i - 1].section != item.section) {
                                 SectionLabel(item.section)
                                     .padding(.horizontal, 10)
                                     .padding(.top, i == 0 ? 4 : 10)
@@ -284,7 +284,11 @@ struct CommandPalette: View {
             .frame(height: 30)
             .overlay(alignment: .top) { Rectangle().fill(t.border.opacity(0.5)).frame(height: 1) }
         }
+        #if os(macOS)
         .frame(width: 580)
+        #else
+        .frame(maxWidth: 580)
+        #endif
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(t.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(t.borderStrong))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

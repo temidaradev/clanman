@@ -183,6 +183,29 @@ struct ChatTranscript<Intro: View, Footer: View>: View {
                 isAtBottom = true
                 withAnimation(.snappy) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if !isAtBottom && !items.isEmpty {
+                    Button {
+                        isAtBottom = true
+                        withAnimation(.snappy) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(t.text)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(t.elevated))
+                            .overlay(Circle().strokeBorder(t.borderStrong, lineWidth: 1))
+                            .shadow(color: t.shadow, radius: 10, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Jump to latest")
+                    .accessibilityLabel("Jump to latest")
+                    .padding(.trailing, 20)
+                    .padding(.bottom, bottomSpace + 6)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            .animation(.snappy(duration: 0.18), value: isAtBottom)
         }
     }
 
@@ -1303,40 +1326,68 @@ private struct HarnessInputCard: View {
     @State private var sending = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(reason).font(.headline)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.yellow)
+                Text(reason)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 4)
+                if sending {
+                    ProgressView().controlSize(.small)
+                }
+            }
             if !prompt.isEmpty {
                 ScrollView {
                     Text(prompt)
-                        .font(ClanFont.mono(12))
+                        .font(ClanFont.mono(11.5))
+                        .foregroundStyle(theme.text)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 140)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.canvas.opacity(0.6)))
             }
-            ForEach(input.choices) { choice in
-                Button(choice.label) { send(choice.id) }
-                    .buttonStyle(ClanButtonStyle(.ghost))
+            if !input.choices.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(input.choices) { choice in
+                        Button(choice.label) { send(choice.id) }
+                            .buttonStyle(ClanButtonStyle(.secondary))
+                    }
+                }
             }
             if input.accepts_text {
-                HStack {
+                HStack(spacing: 8) {
                     Group {
                         if input.secret == true {
-                            SecureField("Reply to harness", text: $reply)
+                            SecureField("", text: $reply, prompt: Text("Reply to harness…").foregroundStyle(theme.textFaint))
                         } else {
-                            TextField("Reply to harness", text: $reply)
+                            TextField("", text: $reply, prompt: Text("Reply to harness…").foregroundStyle(theme.textFaint))
                         }
                     }
+                    .textFieldStyle(.plain)
+                    .font(ClanFont.body)
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.panel))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderStrong, lineWidth: 1))
                     .onSubmit { sendReply() }
                     Button("Reply") { sendReply() }
+                        .buttonStyle(ClanButtonStyle(.primary))
                         .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 16).fill(theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(theme.yellow.opacity(0.3)))
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(theme.yellow.opacity(0.3), lineWidth: 1))
+        .shadow(color: theme.shadow, radius: 18, y: 6)
         .disabled(sending)
     }
 

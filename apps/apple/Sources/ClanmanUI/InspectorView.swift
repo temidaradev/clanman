@@ -354,6 +354,14 @@ struct PatchLine: View {
     @Environment(\.clanTheme) private var t
     @State private var hovering = false
 
+    private var showAddButton: Bool {
+        #if os(macOS)
+        return hovering
+        #else
+        return onAdd != nil
+        #endif
+    }
+
     var body: some View {
         let (fg, bg, rule) = style
         HStack(spacing: 0) {
@@ -361,8 +369,8 @@ struct PatchLine: View {
                 Text(number.map(String.init) ?? "")
                     .font(ClanFont.mono(9.5))
                     .foregroundStyle(hasComment ? t.accent : t.textFaint.opacity(0.7))
-                    .opacity(hovering && onAdd != nil ? 0 : 1)
-                if hovering, let onAdd {
+                    .opacity(showAddButton && onAdd != nil ? 0 : 1)
+                if showAddButton, let onAdd {
                     Button(action: onAdd) {
                         Image(systemName: "plus")
                             .font(.system(size: 9, weight: .bold))
@@ -373,6 +381,7 @@ struct PatchLine: View {
                     }
                     .buttonStyle(.plain)
                     .help("Comment on this line")
+                    .accessibilityLabel("Comment on line \(number ?? 0)")
                 }
             }
             .frame(width: 34, alignment: .trailing)
@@ -477,7 +486,7 @@ struct UsagePanel: View {
     private var header: some View {
         HStack(spacing: 6) {
             if let updated = vm.usage?.generatedDate ?? vm.usageFetchedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                TimelineView(.periodic(from: .now, by: 15)) { ctx in
                     Text("Updated \(agoText(updated, now: ctx.date))")
                         .font(ClanFont.meta.monospacedDigit())
                         .foregroundStyle(t.textFaint)
@@ -510,10 +519,15 @@ struct UsagePanel: View {
     }
 
     private func totals(_ u: UsageOverview) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            stat("Input", formatTokens(u.total_input_tokens))
-            stat("Output", formatTokens(u.total_output_tokens))
-            stat("Cost", formatCost(u.total_cost_usd))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                stat("Input", formatTokens(u.total_input_tokens))
+                stat("Output", formatTokens(u.total_output_tokens))
+                stat("Cost", formatCost(u.total_cost_usd))
+            }
+            Text("Last 24h across active providers")
+                .font(.system(size: 11))
+                .foregroundStyle(t.textFaint)
         }
     }
 

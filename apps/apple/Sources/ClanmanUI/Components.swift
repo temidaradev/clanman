@@ -162,6 +162,7 @@ public struct IconButton: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
         .onHover { hovering = $0 }
         .animation(.snappy(duration: 0.15), value: hovering)
         .animation(.snappy(duration: 0.15), value: isActive)
@@ -427,6 +428,7 @@ public struct StatusDot: View {
             )
             .frame(width: size + 6, height: size + 6)
             .help(kind.label)
+            .accessibilityLabel(kind.label)
     }
 }
 

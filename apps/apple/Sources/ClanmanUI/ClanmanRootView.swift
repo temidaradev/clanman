@@ -21,7 +21,6 @@ public struct ClanmanRootView: View {
             .environment(\.clanTheme, vm.theme)
             .tint(t.accent)
             .foregroundStyle(t.text)
-            .focusEffectDisabled()
             .preferredColorScheme(.dark)
             .focusedSceneObject(vm)
             .task { vm.startPolling() }
@@ -120,7 +119,6 @@ public struct ClanmanRootView: View {
         } detail: {
             MainContentView(vm: vm)
                 .background(t.canvas)
-                .toolbar(.hidden, for: .navigationBar)
                 .inspector(isPresented: $vm.showInspector) {
                     InspectorView(vm: vm)
                         .environment(\.clanTheme, vm.theme)
@@ -218,7 +216,7 @@ struct DaemonOfflineView: View {
             icon: "bolt.horizontal.circle",
             title: vm.isLocalHost ? "Daemon offline" : "\(vm.currentHostName) is unreachable",
             message: vm.isLocalHost
-                ? "Clanman can't reach clanmand on \(vm.connectedEndpoint ?? ClanmanAPI.localBaseURLString). Run “just daemon” and this window reconnects automatically."
+                ? "Clanman can't reach clanmand on \(vm.connectedEndpoint ?? ClanmanAPI.localBaseURLString). Start clanmand and this window reconnects automatically."
                 : "None of \(vm.currentHostName)'s addresses answered. Check that its daemon is running and reachable over Tailscale, LAN or its tunnel.",
             actionTitle: "Retry now",
             actionIcon: "arrow.clockwise"
