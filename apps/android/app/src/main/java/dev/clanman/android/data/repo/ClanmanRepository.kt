@@ -499,7 +499,12 @@ class ClanmanRepository(
     fun approve(session: Session, yes: Boolean, hostId: String? = null) {
         val (host, api) = apiOrCurrent(hostId) ?: return
         scope.launch {
-            runCatching { api.sendKeys(session.id, if (yes) "y" else "n", enter = true) }
+            runCatching {
+                val answer = if (yes) "y" else "n"
+                val input = session.needsAttention?.input
+                if (input != null) api.respondToInput(session.id, input.id, answer)
+                else api.sendKeys(session.id, answer, enter = true)
+            }
                 .onSuccess { delay(400); fetchHost(host) }
                 .onFailure { _messages.tryEmit("Couldn't send ${if (yes) "approval" else "denial"}: ${it.message}") }
         }

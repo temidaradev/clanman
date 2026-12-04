@@ -300,6 +300,13 @@ class SessionDetailViewModel(
         }
     }
 
+    suspend fun respondToInput(inputId: String, answer: String) {
+        val api = api() ?: return
+        runCatching { api.respondToInput(sessionId, inputId, answer) }
+            .onSuccess { repo.refreshSessions(); loadChat() }
+            .onFailure { repo.post("Couldn't send reply: ${it.message}") }
+    }
+
     fun approve(yes: Boolean) {
         (hostId?.let { repo.session(it, sessionId) } ?: repo.session(sessionId))?.let { repo.approve(it, yes, hostId) }
         viewModelScope.launch { delay(700); loadChat() }

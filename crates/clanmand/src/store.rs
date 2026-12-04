@@ -255,6 +255,25 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_session_status(
+        &self,
+        id: Uuid,
+        status: &SessionStatus,
+    ) -> Result<Option<Session>> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE sessions SET status_json = ?2, last_activity_at = ?3 WHERE id = ?1",
+            params![
+                id.to_string(),
+                serde_json::to_string(status)?,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_session(id)
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

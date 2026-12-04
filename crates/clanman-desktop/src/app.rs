@@ -142,6 +142,7 @@ pub struct ClanmanApp {
     pub active_terminal: Option<Entity<TmuxTerminal>>,
     pub active_chat: Option<SessionChatSnapshot>,
     pub input_chat_prompt: Entity<TextInput>,
+    pub input_harness_reply: Entity<TextInput>,
     pub attach_failure: Option<AttachFailure>,
     pub confirming_end_session: Option<Uuid>,
     pub end_remove_worktree: bool,
@@ -342,6 +343,8 @@ impl ClanmanApp {
             active_terminal: None,
             active_chat: None,
             input_chat_prompt,
+            input_harness_reply: cx
+                .new(|cx| TextInput::new("in-harness-reply", "Reply to harness…", "", cx)),
             attach_failure: None,
             confirming_end_session: None,
             end_remove_worktree: false,
@@ -999,6 +1002,8 @@ impl ClanmanApp {
     pub fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
         let changed = self.selected_session_id != Some(session.id);
         self.selected_session_id = Some(session.id);
+        self.input_harness_reply
+            .update(cx, |field, cx| field.set_value("", cx));
         self.confirming_end_session = None;
 
         if changed {
@@ -1351,6 +1356,15 @@ impl ClanmanApp {
             return;
         };
         let prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
+        if self.sessions.iter().any(|s| {
+            s.id == session_id
+                && matches!(
+                    s.status,
+                    clanman_protocol::SessionStatus::NeedsAttention { input: Some(_), .. }
+                )
+        }) {
+            return;
+        }
         if self
             .pending_attachments
             .iter()
@@ -1895,10 +1909,57 @@ impl ClanmanApp {
         .detach();
     }
 
+    pub fn send_harness_reply(&mut self, session: Uuid, input: Uuid, cx: &mut Context<Self>) {
+        let answer = self.input_harness_reply.read(cx).value().to_owned();
+        if answer.trim().is_empty() {
+            return;
+        }
+        self.input_harness_reply
+            .update(cx, |field, cx| field.set_value("", cx));
+        self.respond_to_chat_input(session, input, answer, cx);
+    }
+
+    pub fn respond_to_chat_input(
+        &mut self,
+        session: Uuid,
+        input: Uuid,
+        answer: String,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { client.respond_to_input(session, input, answer).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(())) => {
+                        app.refresh_all(cx);
+                        app.fetch_chat_for_session(session, cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Couldn't send reply: {e}"), true),
+                    Err(e) => app.set_banner(format!("Couldn't send reply: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn send_quick_keys(&mut self, keys: &'static str, enter: bool, cx: &mut Context<Self>) {
         let Some(id) = self.selected_session_id else {
             return;
         };
+        if matches!(keys, "y" | "n")
+            && let Some(clanman_protocol::SessionStatus::NeedsAttention {
+                input: Some(input), ..
+            }) = self.sessions.iter().find(|s| s.id == id).map(|s| &s.status)
+            && input.choices.iter().any(|choice| choice.id == keys)
+        {
+            self.respond_to_chat_input(id, input.id, keys.to_owned(), cx);
+            return;
+        }
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {

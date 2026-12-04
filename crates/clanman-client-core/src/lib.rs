@@ -288,6 +288,16 @@ impl ClanmanClient {
         Self::check_ok(resp).await
     }
 
+    pub async fn respond_to_input(&self, id: Uuid, input_id: Uuid, answer: String) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/input", self.base_url))
+            .json(&clanman_protocol::ChatInputResponse { input_id, answer })
+            .send()
+            .await?;
+        Self::check_ok(resp).await
+    }
+
     pub async fn send_prompt(&self, id: Uuid, prompt: &str) -> Result<()> {
         self.send_prompt_with(id, prompt, &[]).await
     }

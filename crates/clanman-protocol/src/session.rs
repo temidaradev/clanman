@@ -22,10 +22,33 @@ pub enum SessionStatus {
         prompt_snippet: String,
         #[serde(default)]
         response_format: Option<ApprovalFormat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<ChatInput>,
     },
     Exited {
         code: i32,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInput {
+    pub id: Uuid,
+    pub choices: Vec<ChatInputChoice>,
+    pub accepts_text: bool,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInputChoice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatInputResponse {
+    pub input_id: Uuid,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

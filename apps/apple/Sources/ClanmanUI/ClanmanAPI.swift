@@ -56,9 +56,16 @@ public struct ClanmanSession: Codable, Identifiable, Hashable {
         )
     }
 
+    public var pendingInput: (reason: String, snippet: String, input: HarnessInput)? {
+        if case let .needsAttention(reason, snippet, _, input?) = status {
+            return (reason, snippet, input)
+        }
+        return nil
+    }
+
     /// The attention payload when the agent is waiting on a yes/no approval.
     public var pendingApproval: (reason: String, snippet: String)? {
-        if case let .needsAttention(reason, snippet, format) = status, format == "yes_no" {
+        if case let .needsAttention(reason, snippet, format, _) = status, format == "yes_no" {
             return (reason, snippet)
         }
         return nil
@@ -83,12 +90,24 @@ public func parseRFC3339(_ raw: String?) -> Date? {
 /// Mirrors the externally-tagged Rust `SessionStatus` enum:
 /// `"running"` or `{"needs_attention": {"reason": ..., "prompt_snippet": ...}}` / `{"exited": {"code": 0}}`.
 /// Decoding never throws; unknown shapes become `.unknown`.
+public struct HarnessInput: Codable, Hashable {
+    public struct Choice: Codable, Hashable, Identifiable {
+        public let id: String
+        public let label: String
+    }
+
+    public let id: String
+    public let choices: [Choice]
+    public let accepts_text: Bool
+    public let secret: Bool?
+}
+
 public enum SessionStatusInfo: Codable, Hashable {
     case starting
     case running
     case idle
     /// `responseFormat` is e.g. `"yes_no"` when the prompt is a simple approval.
-    case needsAttention(reason: String, promptSnippet: String, responseFormat: String?)
+    case needsAttention(reason: String, promptSnippet: String, responseFormat: String?, input: HarnessInput?)
     case exited(code: Int)
     case unknown
 
@@ -103,6 +122,7 @@ public enum SessionStatusInfo: Codable, Hashable {
         let reason: String?
         let prompt_snippet: String?
         let response_format: String?
+        let input: HarnessInput?
     }
 
     private struct ExitedPayload: Decodable {
@@ -115,7 +135,7 @@ public enum SessionStatusInfo: Codable, Hashable {
             case "starting": self = .starting
             case "running": self = .running
             case "idle": self = .idle
-            case "needs_attention": self = .needsAttention(reason: "", promptSnippet: "", responseFormat: nil)
+            case "needs_attention": self = .needsAttention(reason: "", promptSnippet: "", responseFormat: nil, input: nil)
             case "exited": self = .exited(code: 0)
             default: self = .unknown
             }
@@ -129,7 +149,8 @@ public enum SessionStatusInfo: Codable, Hashable {
             self = .needsAttention(
                 reason: payload.reason ?? "",
                 promptSnippet: payload.prompt_snippet ?? "",
-                responseFormat: payload.response_format
+                responseFormat: payload.response_format,
+                input: payload.input
             )
         } else if let payload = try? keyed.decode(ExitedPayload.self, forKey: AnyKey(stringValue: "exited")) {
             self = .exited(code: payload.code ?? 0)
@@ -620,6 +641,13 @@ public final class ClanmanAPI: @unchecked Sendable {
     }
 
     /// Sends keystrokes into the session's tmux pane (e.g. "y" + Enter to approve).
+    public func respondToInput(id: String, inputID: String, answer: String) async throws {
+        let _: AnyCodable = try await request(
+            "/api/v1/sessions/\(id)/input", method: "POST",
+            body: ["input_id": inputID, "answer": answer]
+        )
+    }
+
     public func sendKeys(id: String, keys: String, enter: Bool = true) async throws {
         let _: AnyCodable = try await request(
             "/api/v1/sessions/\(id)/keys",

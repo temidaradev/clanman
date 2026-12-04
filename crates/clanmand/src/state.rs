@@ -1,9 +1,8 @@
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use clanman_protocol::{
-    ApprovalFormat, CliProxyAutoConfigResponse, CliProxyConnectRequest, CreateSessionRequest,
-    DaemonEvent, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session,
-    SessionStatus,
+    CliProxyAutoConfigResponse, CliProxyConnectRequest, CreateSessionRequest, DaemonEvent,
+    HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session, SessionStatus,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -80,7 +79,7 @@ impl DaemonState {
     }
 
     pub async fn create_session_internal(
-        &self,
+        self: &Arc<Self>,
         req: CreateSessionRequest,
         orch_ctx: Option<OrchestrationLaunchCtx>,
         forced_session_id: Option<Uuid>,
@@ -125,6 +124,7 @@ impl DaemonState {
             None => None,
         };
 
+        let in_orchestration = orch_ctx.is_some();
         let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
             id,
             &req.harness,
@@ -165,12 +165,26 @@ impl DaemonState {
                 .clone()
                 .unwrap_or_else(|| id.to_string());
             let _ = self.store.set_provider_session_id(id, &conversation);
+        } else if matches!(session.harness, HarnessKind::Agy | HarnessKind::Codex)
+            && let Some(conversation) = &req.resume_conversation
+        {
+            self.store.set_provider_session_id(id, conversation)?;
         }
         self.emit(DaemonEvent::SessionCreated {
             session: session.clone(),
         });
 
         if let Some(prompt) = req.initial_prompt.filter(|p| !p.trim().is_empty()) {
+            if !in_orchestration && matches!(session.harness, HarnessKind::Agy | HarnessKind::Codex)
+            {
+                crate::chat_runner::spawn_structured_turn(
+                    self.clone(),
+                    session.clone(),
+                    profile,
+                    prompt,
+                )?;
+                return Ok(session);
+            }
             let tmux = self.tmux.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -217,6 +231,7 @@ impl DaemonState {
         if let Some(session) = self.store.get_session(id)? {
             let _ = self.tmux.kill_session(&Self::shell_tmux_name(id)).await;
             self.tmux.kill_session(&session.tmux_session).await?;
+            self.chat.cancel(id);
             if remove_worktree && let Some(wt) = &session.worktree_path {
                 let _ = git::remove_worktree(&session.workspace_path, Path::new(wt)).await;
             }
@@ -315,13 +330,22 @@ impl DaemonState {
             HarnessKind::Codex => ("codex", "login"),
             HarnessKind::Autolith => ("autolith", "auth"),
             HarnessKind::OpenCode => ("opencode", "auth login"),
-            HarnessKind::Agy => ("agy", ""),
+            HarnessKind::Agy => ("agy", "acp --login"),
             HarnessKind::Custom(name) => (name.as_str(), "login"),
         };
 
         let bin = resolve_binary(bin_name)
             .ok_or_else(|| anyhow!("'{bin_name}' is not installed or not found in PATH."))?;
-        let bin_str = bin.display().to_string();
+        let bin_str = if matches!(kind, HarnessKind::Agy) {
+            let (launcher, args) = crate::agy::launch();
+            std::iter::once(launcher)
+                .chain(args)
+                .map(|arg| crate::harness::shell_escape(&arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            crate::harness::shell_escape(&bin.display().to_string())
+        };
 
         let id = Uuid::new_v4();
         let short = &id.simple().to_string()[..8];
@@ -331,18 +355,15 @@ impl DaemonState {
             .display()
             .to_string();
 
-        let cmd = if login_args.is_empty() {
-            format!("sh -lc \"{bin_str}\"")
-        } else if matches!(kind, HarnessKind::Claude) {
-            // Unset proxy vars so native Claude OAuth login works cleanly
-            format!(
-                "sh -lc \"env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL {bin_str} {login_args}; echo ''; echo 'Authentication finished. Press Enter to close.'; read\""
-            )
+        let native_env = if matches!(kind, HarnessKind::Claude) {
+            "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL "
         } else {
-            format!(
-                "sh -lc \"{bin_str} {login_args}; echo ''; echo 'Authentication finished. Press Enter to close.'; read\""
-            )
+            ""
         };
+        let script = format!(
+            "{native_env}{bin_str} {login_args}; printf '\nPress Enter to close.\n'; read -r reply"
+        );
+        let cmd = format!("sh -lc {}", crate::harness::shell_escape(&script));
 
         let mut env = BTreeMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
@@ -445,39 +466,44 @@ impl DaemonState {
 
         for mut session in sessions {
             let previous = session.status.clone();
-            if let Some(info) = live.iter().find(|t| t.name == session.tmux_session) {
+            if let Some(status) = self.chat.input.status(session.id) {
+                session.status = status;
+            } else if self.chat.is_working(session.id) {
+                session.status = SessionStatus::Running;
+            } else if let Some(info) = live.iter().find(|t| t.name == session.tmux_session) {
                 if info.dead {
                     session.status = SessionStatus::Exited {
                         code: info.exit_status.unwrap_or(0),
                     };
                 } else {
-                    let tail = self.tmux.capture_pane(&session.tmux_session, 15).await?;
-                    if let Some((reason, snippet, response_format)) = detect_attention_prompt(&tail)
-                    {
-                        session.status = SessionStatus::NeedsAttention {
-                            reason: reason.clone(),
-                            prompt_snippet: snippet.clone(),
-                            response_format,
-                        };
-                        if previous != session.status {
-                            self.emit(DaemonEvent::AttentionRequired {
-                                session_id: session.id,
-                                reason,
-                                snippet,
-                            });
-                        }
-                    } else {
-                        session.status = SessionStatus::Running;
+                    session.status = match self.tmux.capture_pane(&session.tmux_session, 0).await {
+                        Ok(pane) => self.chat.input.terminal_status(session.id, &pane).await,
+                        Err(_) => None,
                     }
+                    .unwrap_or(SessionStatus::Running);
                 }
             } else {
                 session.status = SessionStatus::Exited { code: 0 };
             }
 
-            if session.status != previous {
-                session.last_activity_at = Utc::now();
-                self.store.upsert_session(&session)?;
-                self.emit(DaemonEvent::SessionUpdated { session });
+            if session.status != previous
+                && let Some(updated) = self
+                    .store
+                    .update_session_status(session.id, &session.status)?
+            {
+                if let SessionStatus::NeedsAttention {
+                    reason,
+                    prompt_snippet,
+                    ..
+                } = &updated.status
+                {
+                    self.emit(DaemonEvent::AttentionRequired {
+                        session_id: updated.id,
+                        reason: reason.clone(),
+                        snippet: prompt_snippet.clone(),
+                    });
+                }
+                self.emit(DaemonEvent::SessionUpdated { session: updated });
             }
         }
         Ok(())
@@ -517,47 +543,4 @@ fn expand_path(raw: &str) -> String {
         return cwd.display().to_string();
     }
     raw.to_string()
-}
-
-fn detect_attention_prompt(tail: &str) -> Option<(String, String, Option<ApprovalFormat>)> {
-    let non_empty: Vec<&str> = tail
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return None;
-    }
-    let recent: Vec<&str> = non_empty
-        .iter()
-        .rev()
-        .take(6)
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let snippet = recent.join("\n");
-    let lower = snippet.to_ascii_lowercase();
-
-    if lower.contains("[y/n]")
-        || lower.contains("(y/n)")
-        || lower.contains("do you want to proceed?")
-        || lower.contains("allow this tool")
-    {
-        return Some((
-            "Waiting for confirmation (y/n)".into(),
-            snippet,
-            Some(ApprovalFormat::YesNo),
-        ));
-    }
-
-    if lower.contains("press enter to continue")
-        || lower.contains("waiting for input")
-        || lower.contains("enter your")
-        || lower.contains("select an option")
-    {
-        return Some(("Waiting for input".into(), snippet, None));
-    }
-    None
 }

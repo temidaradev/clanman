@@ -403,11 +403,17 @@ struct ChatView: View {
     /// Approval card + composer, floating over the transcript.
     private var composerStack: some View {
         VStack(spacing: 10) {
-            if session.pendingApproval != nil {
-                ApprovalCard(vm: vm, session: session, showOpenTerminal: true)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if let pending = session.pendingInput {
+                HarnessInputCard(reason: pending.reason, prompt: pending.snippet, input: pending.input) { answer in
+                    await vm.respondToInput(session, inputID: pending.input.id, answer: answer)
+                }
+                .id(pending.input.id)
+            } else {
+                if session.pendingApproval != nil {
+                    ApprovalCard(vm: vm, session: session, showOpenTerminal: true)
+                }
+                composer
             }
-            composer
         }
         .frame(maxWidth: 760)
         .padding(.horizontal, Self.gutter - 12)
@@ -1283,5 +1289,68 @@ struct CodeBlockView: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.panel))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.border.opacity(0.6)))
+    }
+}
+
+
+private struct HarnessInputCard: View {
+    let reason: String
+    let prompt: String
+    let input: HarnessInput
+    let respond: (String) async -> Void
+    @Environment(\.clanTheme) private var theme
+    @State private var reply = ""
+    @State private var sending = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(reason).font(.headline)
+            if !prompt.isEmpty {
+                ScrollView {
+                    Text(prompt)
+                        .font(ClanFont.mono(12))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 140)
+            }
+            ForEach(input.choices) { choice in
+                Button(choice.label) { send(choice.id) }
+                    .buttonStyle(ClanButtonStyle(.ghost))
+            }
+            if input.accepts_text {
+                HStack {
+                    Group {
+                        if input.secret == true {
+                            SecureField("Reply to harness", text: $reply)
+                        } else {
+                            TextField("Reply to harness", text: $reply)
+                        }
+                    }
+                    .onSubmit { sendReply() }
+                    Button("Reply") { sendReply() }
+                        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(theme.yellow.opacity(0.3)))
+        .disabled(sending)
+    }
+
+    private func sendReply() {
+        let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { send(text) }
+    }
+
+    private func send(_ answer: String) {
+        guard !sending else { return }
+        sending = true
+        Task {
+            await respond(answer)
+            sending = false
+        }
     }
 }

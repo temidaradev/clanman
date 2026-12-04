@@ -39,6 +39,12 @@ Grab the latest build from [Releases](https://github.com/temidaradev/clanman/rel
 
 `clanmand` must be running for the apps to connect (`just ensure-daemon`, or run `clanmand` directly). Sessions run in `tmux`, so install it too.
 
+## Harness chat
+
+Use an Antigravity CLI with `agy acp` support or a Codex CLI with `codex app-server` support. Sign in on the machine running `clanmand`. Chat shows permission choices and supported questions above the message composer. Terminal sessions can surface recognizable numbered menus, yes/no confirmations, and text prompts there too.
+
+On NixOS, Clanman's flake package and development shell provide the loader for Google's generic Linux `agy` binary. When running a standalone daemon build, set `CLANMAN_AGY_LOADER` to your compatible glibc dynamic loader if the binary fails with a `stub-ld` error.
+
 ## Use it from another computer
 
 Sign in on each machine with Clanman Connect, then switch machines from the sidebar. Every session (chat, terminal, diffs) works remotely over Tailscale or LAN. Setup: [`docs/remote.md`](docs/remote.md).

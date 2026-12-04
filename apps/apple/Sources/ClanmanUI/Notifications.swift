@@ -101,7 +101,7 @@ extension ClanmanViewModel {
             let agent = HarnessStyle.shortName(s.harness)
             if wantAttention, new.needsAttention, !old.needsAttention {
                 var body = "\(agent) needs your attention."
-                if case let .needsAttention(reason, snippet, _) = new {
+                if case let .needsAttention(reason, snippet, _, _) = new {
                     let text = (snippet.isEmpty ? reason : snippet).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty { body = String(text.suffix(160)) }
                 }

@@ -831,7 +831,7 @@ struct SessionRow: View {
     @FocusState private var renameFocused: Bool
 
     private var snippet: String? {
-        if case let .needsAttention(reason, prompt, _) = session.status {
+        if case let .needsAttention(reason, prompt, _, _) = session.status {
             let s = prompt.isEmpty ? reason : prompt
             return s.isEmpty ? nil : s
         }

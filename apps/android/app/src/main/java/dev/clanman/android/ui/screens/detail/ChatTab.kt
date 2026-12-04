@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -36,6 +38,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -58,8 +61,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.clanman.android.data.model.ChatInput
 import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.ui.components.ButtonKind
@@ -197,18 +203,21 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
         }
 
         val attention = session.needsAttention
+        val input = attention?.input
         AnimatedVisibility(attention != null) {
             if (attention != null) ApprovalCard(
                 reason = attention.reason,
                 snippet = attention.promptSnippet,
                 yesNo = attention.isYesNo,
+                input = input,
+                onReply = vm::respondToInput,
                 onApprove = { vm.approve(true) },
                 onDeny = { vm.approve(false) },
                 onTerminal = { vm.selectTab(DetailTab.Terminal) },
             )
         }
 
-        Composer(
+        if (input == null) Composer(
             session = session,
             text = draft,
             attachments = attachments,
@@ -279,12 +288,29 @@ private fun ApprovalCard(
     reason: String,
     snippet: String,
     yesNo: Boolean,
+    input: ChatInput?,
+    onReply: suspend (String, String) -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onTerminal: () -> Unit,
 ) {
     val c = Clan.colors
     val shape = RoundedCornerShape(ClanRadius.approval)
+    val scope = rememberCoroutineScope()
+    var reply by remember(input?.id) { mutableStateOf("") }
+    var replying by remember(input?.id) { mutableStateOf(false) }
+    val send: (String) -> Unit = { answer ->
+        if (input != null && !replying) {
+            replying = true
+            scope.launch {
+                try {
+                    onReply(input.id, answer)
+                } finally {
+                    replying = false
+                }
+            }
+        }
+    }
     Column(
         Modifier
             .fillMaxWidth()
@@ -293,6 +319,8 @@ private fun ApprovalCard(
             .clip(shape)
             .background(c.surface)
             .border(1.dp, c.yellow.copy(alpha = 0.3f), shape)
+            .heightIn(max = 320.dp)
+            .verticalScroll(rememberScrollState())
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -305,11 +333,23 @@ private fun ApprovalCard(
                 snippet,
                 color = c.textMuted,
                 fontSize = 13.sp,
-                maxLines = 6,
                 modifier = Modifier.padding(top = 6.dp),
             )
         }
-        Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (input != null) {
+            Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                input.choices.forEach { choice ->
+                    ClanButton(choice.label, { send(choice.id) }, enabled = !replying, kind = ButtonKind.Secondary)
+                }
+                if (input.acceptsText) {
+                    OutlinedTextField(
+                        reply, { reply = it }, label = { Text("Reply to harness") }, singleLine = true,
+                        visualTransformation = if (input.secret) PasswordVisualTransformation() else VisualTransformation.None,
+                    )
+                    ClanButton("Reply", { send(reply.trim()) }, enabled = !replying && reply.isNotBlank())
+                }
+            }
+        } else Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (yesNo) {
                 ClanButton("Approve  y", onApprove, kind = ButtonKind.Success)
                 ClanButton("Deny  n", onDeny, kind = ButtonKind.Danger)

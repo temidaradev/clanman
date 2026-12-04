@@ -3,11 +3,12 @@ use clanman_protocol::{
     ChatRole, HarnessKind, ProviderBackend, ProviderProfile, ProxyProtocol, Session,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::harness::resolve_binary;
@@ -16,165 +17,120 @@ use crate::state::DaemonState;
 /// Tracks which sessions currently have an active structured streaming turn in flight.
 #[derive(Default)]
 pub struct ChatTracker {
-    working: Mutex<HashSet<Uuid>>,
+    working: Mutex<HashMap<Uuid, Option<oneshot::Sender<()>>>>,
+    pub input: crate::chat_input::InputTracker,
 }
 
 impl ChatTracker {
     pub fn is_working(&self, id: Uuid) -> bool {
-        self.working.lock().unwrap().contains(&id)
+        self.working.lock().unwrap().contains_key(&id)
     }
 
-    pub fn set_working(&self, id: Uuid, active: bool) {
-        let mut guard = self.working.lock().unwrap();
-        if active {
-            guard.insert(id);
-        } else {
-            guard.remove(&id);
+    fn begin(&self, id: Uuid) -> Result<oneshot::Receiver<()>> {
+        let mut working = self.working.lock().unwrap();
+        if working.contains_key(&id) {
+            return Err(anyhow!(
+                "Agent is already processing a turn for this session."
+            ));
+        }
+        let (cancel, cancelled) = oneshot::channel();
+        working.insert(id, Some(cancel));
+        Ok(cancelled)
+    }
+
+    fn finish(&self, id: Uuid) {
+        self.input.clear(id);
+        self.working.lock().unwrap().remove(&id);
+    }
+
+    pub fn cancel(&self, id: Uuid) {
+        if let Some(cancel) = self
+            .working
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .and_then(Option::take)
+        {
+            let _ = cancel.send(());
         }
     }
 }
 
-/// Spawn a structured NDJSON streaming turn for Claude Code or OpenAI Codex.
-/// Zero TUI scraping: parses real JSON events and persists clean User / Tool / Assistant / Status turns to SQLite.
+/// Send a chat turn to the live harness or its structured chat transport.
 pub fn spawn_structured_turn(
     state: Arc<DaemonState>,
     session: Session,
     profile: Option<ProviderProfile>,
     prompt: String,
 ) -> Result<()> {
-    if state.chat.is_working(session.id) {
-        return Err(anyhow!(
-            "Agent is already processing a turn for this session."
-        ));
+    let sid = session.id;
+    let cancelled = state.chat.begin(sid)?;
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            _ = cancelled => None,
+            result = run_turn(&state, &session, profile.as_ref(), &prompt) => Some(result),
+        };
+        if let Some(Err(err)) = result {
+            let _ = state.store.append_chat_turn(
+                sid,
+                ChatRole::Status,
+                Some("Error"),
+                &format!("{err:#}"),
+            );
+        }
+        state.chat.finish(sid);
+    });
+    Ok(())
+}
+
+async fn run_turn(
+    state: &Arc<DaemonState>,
+    session: &Session,
+    profile: Option<&ProviderProfile>,
+    prompt: &str,
+) -> Result<()> {
+    // Use Claude's live conversation while its TUI is running. Its transcript
+    // feeds chat, so a separate headless turn would race the interactive one.
+    if matches!(session.harness, HarnessKind::Claude)
+        && state.tmux.pane_alive(&session.tmux_session).await
+    {
+        let pane = state.tmux.capture_pane(&session.tmux_session, 0).await?;
+        if !tui_input_ready(&pane) || crate::chat_input::terminal_input(&pane).is_some() {
+            return Err(anyhow!(
+                "Claude is waiting for terminal input. Check the prompt in chat."
+            ));
+        }
+        return state
+            .tmux
+            .paste_and_submit(&session.tmux_session, prompt)
+            .await;
     }
 
-    // Claude sessions run an interactive TUI in tmux whose transcript the Chat view
-    // already renders. Send the message *into that TUI* so Chat and Terminal are the
-    // same conversation. Running `claude -p --resume <id>` instead would fork it into
-    // a second, headless agent working on the same repo at the same time.
-    if matches!(session.harness, HarnessKind::Claude) {
-        let tmux = state.tmux.clone();
-        let tmux_name = session.tmux_session.clone();
-        let sid = session.id;
-        let st = state.clone();
-        tokio::spawn(async move {
-            if tmux.pane_alive(&tmux_name).await {
-                // Never type into a dialog (folder trust, permission menu…): Enter
-                // would pick its highlighted option, e.g. "No, exit".
-                let pane = tmux.capture_pane(&tmux_name, 40).await.unwrap_or_default();
-                if !tui_input_ready(&pane) {
-                    let _ = st
-                        .store
-                        .append_chat_turn(sid, ChatRole::User, None, &prompt);
-                    let _ = st.store.append_chat_turn(
-                        sid,
-                        ChatRole::Status,
-                        Some("Error"),
-                        "Claude is waiting on a dialog in the terminal (folder trust or a permission prompt). Answer it in Terminal, then send your message again.",
-                    );
-                    return;
-                }
-                if let Err(e) = tmux.paste_and_submit(&tmux_name, &prompt).await {
-                    let _ = st
-                        .store
-                        .append_chat_turn(sid, ChatRole::User, None, &prompt);
-                    let _ = st.store.append_chat_turn(
-                        sid,
-                        ChatRole::Status,
-                        Some("Error"),
-                        &format!("Couldn't send to the terminal session: {e}"),
-                    );
-                }
-                return;
-            }
-            // TUI has exited: fall back to a structured headless turn.
-            let _ = st
-                .store
-                .append_chat_turn(sid, ChatRole::User, None, &prompt);
-            st.chat.set_working(sid, true);
-            let profile = profile;
-            if let Err(e) = run_claude_stream(&st, &session, profile.as_ref(), &prompt).await {
-                let _ =
-                    st.store
-                        .append_chat_turn(sid, ChatRole::Status, Some("Error"), &e.to_string());
-            }
-            st.chat.set_working(sid, false);
-        });
-        return Ok(());
-    }
-
-    // Record the user message immediately
     state
         .store
-        .append_chat_turn(session.id, ChatRole::User, None, &prompt)?;
-
+        .append_chat_turn(session.id, ChatRole::User, None, prompt)?;
     match session.harness {
-        HarnessKind::Claude => {
-            state.chat.set_working(session.id, true);
-            tokio::spawn(async move {
-                if let Err(e) = run_claude_stream(&state, &session, profile.as_ref(), &prompt).await
-                {
-                    let _ = state.store.append_chat_turn(
-                        session.id,
-                        ChatRole::Status,
-                        Some("Error"),
-                        &e.to_string(),
-                    );
-                }
-                state.chat.set_working(session.id, false);
-            });
-            Ok(())
-        }
-        HarnessKind::Codex => {
-            state.chat.set_working(session.id, true);
-            tokio::spawn(async move {
-                if let Err(e) = run_codex_stream(&state, &session, profile.as_ref(), &prompt).await
-                {
-                    let _ = state.store.append_chat_turn(
-                        session.id,
-                        ChatRole::Status,
-                        Some("Error"),
-                        &e.to_string(),
-                    );
-                }
-                state.chat.set_working(session.id, false);
-            });
-            Ok(())
-        }
-        HarnessKind::Agy => {
-            state.chat.set_working(session.id, true);
-            tokio::spawn(async move {
-                if let Err(e) = run_agy_stream(&state, &session, &prompt).await {
-                    let _ = state.store.append_chat_turn(
-                        session.id,
-                        ChatRole::Status,
-                        Some("Error"),
-                        &e.to_string(),
-                    );
-                }
-                state.chat.set_working(session.id, false);
-            });
-            Ok(())
-        }
+        HarnessKind::Claude => run_claude_stream(state, session, profile, prompt).await,
+        HarnessKind::Agy => crate::agy::run(state, session, profile, prompt).await,
+        HarnessKind::Codex => crate::codex::run(state, session, profile, prompt).await,
         _ => {
-            // For harnesses without a structured JSON stream mode (agy, autolith, opencode, custom),
-            // forward the prompt to their live tmux session and let the user know they can view it in Terminal (tmux).
-            let tmux = state.tmux.clone();
-            let tmux_name = session.tmux_session.clone();
-            let sid = session.id;
-            let harness_name = session.harness.display_name().to_string();
-            tokio::spawn(async move {
-                let _ = tmux.send_keys(&tmux_name, &prompt, true).await;
-                let _ = state.store.append_chat_turn(
-                    sid,
-                    ChatRole::Status,
-                    Some("Forwarded to tmux"),
-                    &format!(
-                        "Sent to {harness_name} in tmux. Switch to 'Terminal (tmux)' to view its interactive output."
-                    ),
-                );
-            });
-            Ok(())
+            let pane = state.tmux.capture_pane(&session.tmux_session, 0).await?;
+            if crate::chat_input::terminal_input(&pane).is_some() {
+                return Err(anyhow!("Answer the pending harness prompt in chat first"));
+            }
+            state
+                .tmux
+                .paste_and_submit(&session.tmux_session, prompt)
+                .await?;
+            state.store.append_chat_turn(
+                session.id,
+                ChatRole::Status,
+                Some("Forwarded to tmux"),
+                &format!(
+                    "Sent to {}. Live output is in Terminal.",
+                    session.harness.display_name()
+                ),
+            )
         }
     }
 }
@@ -283,7 +239,9 @@ async fn run_claude_turn(
         cmd.arg("--model").arg(model);
     }
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
@@ -435,361 +393,6 @@ fn handle_claude_event(state: &DaemonState, session_id: Uuid, val: &Value) {
                     &format!("Completed in {secs:.1}s{toks}{cost}"),
                 );
             }
-        }
-        _ => {}
-    }
-}
-
-async fn run_agy_stream(state: &DaemonState, session: &Session, prompt: &str) -> Result<()> {
-    let bin = resolve_binary("agy")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "agy".into());
-
-    let cwd = session
-        .worktree_path
-        .as_deref()
-        .unwrap_or(&session.workspace_path);
-
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(cwd)
-        .arg("-p")
-        .arg(prompt)
-        .arg("--output-format")
-        .arg("stream-json")
-        .arg("--mode")
-        .arg("accept-edits");
-
-    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
-        cmd.arg("--resume").arg(prev_id);
-    }
-    if let Some(model) = &session.model_override {
-        cmd.arg("--model").arg(model);
-    }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to capture agy stdout"))?;
-    let stderr = child.stderr.take();
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut response_buf = String::new();
-    let mut thinking_buf = String::new();
-    let mut emitted_assistant = false;
-
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        let event = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
-        match event {
-            "init" => {
-                if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
-                    let _ = state.store.set_provider_session_id(session.id, cid);
-                }
-            }
-            "step_update" => {
-                if let Some(su) = val.get("step_update") {
-                    if let Some(cid) = su.get("conversation_id").and_then(|v| v.as_str()) {
-                        let _ = state.store.set_provider_session_id(session.id, cid);
-                    }
-                    let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
-                    let state_str = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
-
-                    if let Some(td) = su
-                        .get("thinking_delta")
-                        .or_else(|| su.get("thought_delta"))
-                        .and_then(|v| v.as_str())
-                    {
-                        thinking_buf.push_str(td);
-                    }
-                    if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
-                        response_buf.push_str(delta);
-                    }
-
-                    // Emit tool calls when a non-response tool step completes
-                    if state_str == "DONE"
-                        && !matches!(step_type, "user_input" | "agent_response" | "")
-                    {
-                        let summary = su
-                            .get("summary")
-                            .or_else(|| su.get("command"))
-                            .or_else(|| su.get("path"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(step_type);
-                        let _ = state.store.append_chat_turn(
-                            session.id,
-                            ChatRole::Tool,
-                            Some(step_type),
-                            summary,
-                        );
-                    }
-
-                    if state_str == "DONE" && step_type == "agent_response" {
-                        let th = thinking_buf.trim().to_string();
-                        if !th.is_empty() {
-                            let _ = state.store.append_chat_turn(
-                                session.id,
-                                ChatRole::Thinking,
-                                Some("Thinking"),
-                                &th,
-                            );
-                            thinking_buf.clear();
-                        }
-                        let resp = response_buf.trim().to_string();
-                        if !resp.is_empty() {
-                            let _ = state.store.append_chat_turn(
-                                session.id,
-                                ChatRole::Assistant,
-                                None,
-                                &resp,
-                            );
-                            emitted_assistant = true;
-                            response_buf.clear();
-                        }
-                    }
-                }
-            }
-            "result" => {
-                if let Some(res) = val.get("result") {
-                    if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
-                        let _ = state.store.set_provider_session_id(session.id, cid);
-                    }
-                    if !emitted_assistant
-                        && let Some(resp) = res.get("response").and_then(|v| v.as_str())
-                    {
-                        let trimmed_resp = resp.trim();
-                        if !trimmed_resp.is_empty() {
-                            let _ = state.store.append_chat_turn(
-                                session.id,
-                                ChatRole::Assistant,
-                                None,
-                                trimmed_resp,
-                            );
-                        }
-                    }
-                    let dur = res
-                        .get("duration_seconds")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let usage = res.get("usage");
-                    let in_tok = usage
-                        .and_then(|u| u.get("input_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let out_tok = usage
-                        .and_then(|u| u.get("output_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let _ = state
-                        .store
-                        .record_usage("agy", session.id, in_tok, out_tok, 0.0);
-                    let _ = state.store.append_chat_turn(
-                        session.id,
-                        ChatRole::Status,
-                        None,
-                        &format!("Completed in {dur:.1}s · {in_tok} in / {out_tok} out tok"),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let status = child.wait().await?;
-    if !status.success() {
-        let mut err_msg = format!("agy exited with {status}");
-        if let Some(err_stream) = stderr {
-            let mut err_lines = BufReader::new(err_stream).lines();
-            let mut collected = Vec::new();
-            while let Ok(Some(l)) = err_lines.next_line().await {
-                if !l.trim().is_empty() {
-                    collected.push(l);
-                }
-            }
-            if !collected.is_empty() {
-                err_msg = collected.join("\n");
-            }
-        }
-        return Err(anyhow!("{err_msg}"));
-    }
-    Ok(())
-}
-
-async fn run_codex_stream(
-    state: &DaemonState,
-    session: &Session,
-    profile: Option<&ProviderProfile>,
-    prompt: &str,
-) -> Result<()> {
-    let bin = resolve_binary("codex")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "codex".into());
-
-    let cwd = session
-        .worktree_path
-        .as_deref()
-        .unwrap_or(&session.workspace_path);
-
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(cwd).arg("exec");
-
-    if let Some(prev_id) = state.store.get_provider_session_id(session.id) {
-        cmd.arg("resume").arg(prev_id);
-    }
-
-    cmd.arg("--json");
-
-    let mut effective_model = session.model_override.clone();
-    if let Some(p) = profile {
-        for (k, v) in &p.extra_env {
-            cmd.env(k, v);
-        }
-        match &p.backend {
-            ProviderBackend::Native => {}
-            ProviderBackend::CliProxy {
-                base_url,
-                api_key,
-                default_model,
-                ..
-            }
-            | ProviderBackend::CustomEndpoint {
-                base_url,
-                api_key,
-                default_model,
-                ..
-            } => {
-                if effective_model.is_none() {
-                    effective_model = default_model.clone();
-                }
-                let trimmed = base_url.trim_end_matches('/');
-                cmd.env("OPENAI_BASE_URL", format!("{trimmed}/v1"));
-                cmd.env("OPENAI_API_KEY", api_key);
-            }
-        }
-    }
-
-    if let Some(model) = effective_model {
-        cmd.arg("-m").arg(model);
-    }
-    cmd.arg(prompt);
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to capture codex stdout"))?;
-
-    let mut lines = BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            handle_codex_event(state, session.id, &val);
-        }
-    }
-
-    let status = child.wait().await?;
-    if !status.success() {
-        return Err(anyhow!("codex exec exited with {status}"));
-    }
-    Ok(())
-}
-
-fn handle_codex_event(state: &DaemonState, session_id: Uuid, val: &Value) {
-    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match ev_type {
-        "thread.started" => {
-            if let Some(tid) = val.get("thread_id").and_then(|v| v.as_str()) {
-                let _ = state.store.set_provider_session_id(session_id, tid);
-            }
-        }
-        "item.completed" => {
-            if let Some(item) = val.get("item") {
-                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match itype {
-                    "reasoning" => {
-                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                            let t = txt.trim();
-                            if !t.is_empty() {
-                                let _ = state.store.append_chat_turn(
-                                    session_id,
-                                    ChatRole::Thinking,
-                                    Some("Reasoning"),
-                                    t,
-                                );
-                            }
-                        }
-                    }
-                    "agent_message" => {
-                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                            let t = txt.trim();
-                            if !t.is_empty() {
-                                let _ = state.store.append_chat_turn(
-                                    session_id,
-                                    ChatRole::Assistant,
-                                    None,
-                                    t,
-                                );
-                            }
-                        }
-                    }
-                    "command_execution" => {
-                        let cmd_str = item
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("shell command");
-                        let _ = state.store.append_chat_turn(
-                            session_id,
-                            ChatRole::Tool,
-                            Some("Bash"),
-                            cmd_str,
-                        );
-                    }
-                    "file_change" => {
-                        let summary = format_tool_input(item.get("changes"));
-                        let _ = state.store.append_chat_turn(
-                            session_id,
-                            ChatRole::Tool,
-                            Some("Edit"),
-                            &summary,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "turn.completed" => {
-            let usage = val.get("usage");
-            let in_tok = usage
-                .and_then(|u| u.get("input_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let out_tok = usage
-                .and_then(|u| u.get("output_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let _ = state
-                .store
-                .record_usage("codex", session_id, in_tok, out_tok, 0.0);
-            let note = if in_tok + out_tok > 0 {
-                format!("Turn completed · {in_tok} in / {out_tok} out tok")
-            } else {
-                "Turn completed".into()
-            };
-            let _ = state
-                .store
-                .append_chat_turn(session_id, ChatRole::Status, None, &note);
         }
         _ => {}
     }

@@ -206,27 +206,37 @@ impl ClanmanApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(yes_no, |el| {
-                        el.child(
-                            ui::button(
-                                "btn-approve",
-                                Some(IconName::Check),
-                                "Approve",
-                                Btn::Success,
-                                &t,
+                    .when(
+                        yes_no
+                            && (!is_chat
+                                || matches!(
+                                    &s.status,
+                                    SessionStatus::NeedsAttention { input: None, .. }
+                                )),
+                        |el| {
+                            el.child(
+                                ui::button(
+                                    "btn-approve",
+                                    Some(IconName::Check),
+                                    "Approve",
+                                    Btn::Success,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.send_quick_keys("y", true, cx);
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_quick_keys("y", true, cx);
-                            })),
-                        )
-                        .child(
-                            ui::button("btn-deny", Some(IconName::X), "Deny", Btn::Danger, &t)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send_quick_keys("n", true, cx);
-                                })),
-                        )
-                        .child(div().w(px(6.0)))
-                    })
+                            .child(
+                                ui::button("btn-deny", Some(IconName::X), "Deny", Btn::Danger, &t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_quick_keys("n", true, cx);
+                                    })),
+                            )
+                            .child(div().w(px(6.0)))
+                        },
+                    )
                     .child(
                         ui::segmented_track(&t)
                             .child(

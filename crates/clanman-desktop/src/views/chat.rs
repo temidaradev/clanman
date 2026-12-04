@@ -1,4 +1,4 @@
-use clanman_protocol::{ChatRole, ChatTurn};
+use clanman_protocol::{ChatRole, ChatTurn, SessionStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -33,6 +33,84 @@ impl ClanmanApp {
         let session = self
             .selected_session_id
             .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+        let input_card = session.and_then(|session| {
+            let SessionStatus::NeedsAttention {
+                reason,
+                prompt_snippet,
+                input: Some(input),
+                ..
+            } = &session.status
+            else {
+                return None;
+            };
+            let session_id = session.id;
+            let input_id = input.id;
+            let mut card = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .bg(t.surface())
+                .rounded_lg()
+                .border_1()
+                .border_color(t.border_strong())
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(reason.clone()),
+                )
+                .child(
+                    div()
+                        .id("harness-prompt")
+                        .max_h(px(150.0))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .text_color(t.text_muted())
+                        .whitespace_normal()
+                        .child(prompt_snippet.clone()),
+                );
+            for (index, choice) in input.choices.iter().enumerate() {
+                let answer = choice.id.clone();
+                card = card.child(
+                    ui::button(
+                        ("harness-choice", index as u64),
+                        None,
+                        choice.label.clone(),
+                        ui::Btn::Secondary,
+                        &t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.respond_to_chat_input(session_id, input_id, answer.clone(), cx);
+                    })),
+                );
+            }
+            if input.accepts_text {
+                let field = self.input_harness_reply.clone();
+                field.update(cx, |field, _| field.set_prompt(input_id, input.secret));
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "enter" {
+                                this.send_harness_reply(session_id, input_id, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(div().flex_1().child(field))
+                        .child(
+                            ui::button("send-harness-reply", None, "Reply", ui::Btn::Primary, &t)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_harness_reply(session_id, input_id, cx);
+                                })),
+                        ),
+                );
+            }
+            Some(card)
+        });
+        let show_composer = input_card.is_none();
         let harness_label = session
             .map(|s| s.harness.display_name().to_string())
             .unwrap_or_else(|| "Agent".into());
@@ -163,8 +241,12 @@ impl ClanmanApp {
                             }),
                     ),
             )
+            .when_some(input_card.filter(|_| subagent.is_none()), |el, card| {
+                el.child(div().flex_none().w_full().px_6().pb_3().flex().justify_center()
+                    .child(div().w_full().max_w(px(COLUMN_W)).child(card)))
+            })
             // Floating composer (hidden for read-only subagent transcripts)
-            .when(subagent.is_none(), |el| el.child(
+            .when(subagent.is_none() && show_composer, |el| el.child(
                 div()
                     .flex_none()
                     .w_full()

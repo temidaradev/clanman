@@ -80,6 +80,20 @@ object Harness {
 // ---------------------------------------------------------------- Sessions
 
 /** Externally tagged serde enum: `"running"` or `{"needs_attention":{…}}` / `{"exited":{"code":0}}`. */
+@Serializable
+data class ChatInput(
+    val id: String,
+    val choices: List<ChatInputChoice>,
+    @SerialName("accepts_text") val acceptsText: Boolean,
+    val secret: Boolean = false,
+)
+
+@Serializable
+data class ChatInputChoice(val id: String, val label: String)
+
+@Serializable
+data class ChatInputResponse(@SerialName("input_id") val inputId: String, val answer: String)
+
 @Serializable(with = SessionStatusSerializer::class)
 sealed interface SessionStatus {
     data object Starting : SessionStatus
@@ -89,6 +103,7 @@ sealed interface SessionStatus {
         val reason: String,
         val promptSnippet: String,
         val responseFormat: String?,
+        val input: ChatInput? = null,
     ) : SessionStatus {
         val isYesNo get() = responseFormat == "yes_no"
     }
@@ -100,7 +115,8 @@ object SessionStatusSerializer : KSerializer<SessionStatus> {
     override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("SessionStatus", PrimitiveKind.STRING)
 
     override fun deserialize(decoder: Decoder): SessionStatus {
-        val el = (decoder as JsonDecoder).decodeJsonElement()
+        val json = decoder as JsonDecoder
+        val el = json.decodeJsonElement()
         return when (el) {
             is JsonPrimitive -> when (val s = el.contentOrNull) {
                 "starting" -> SessionStatus.Starting
@@ -116,6 +132,9 @@ object SessionStatusSerializer : KSerializer<SessionStatus> {
                         reason = obj?.get("reason").str() ?: "",
                         promptSnippet = obj?.get("prompt_snippet").str() ?: "",
                         responseFormat = obj?.get("response_format").str(),
+                        input = obj?.get("input")?.let {
+                            runCatching { json.json.decodeFromJsonElement(ChatInput.serializer(), it) }.getOrNull()
+                        },
                     )
                     "exited" -> SessionStatus.Exited((obj?.get("code") as? JsonPrimitive)?.intOrNull ?: 0)
                     else -> SessionStatus.Unknown(tag)
@@ -136,6 +155,7 @@ object SessionStatusSerializer : KSerializer<SessionStatus> {
                     put("reason", value.reason)
                     put("prompt_snippet", value.promptSnippet)
                     value.responseFormat?.let { put("response_format", it) }
+                    value.input?.let { put("input", json.json.encodeToJsonElement(ChatInput.serializer(), it)) }
                 })
             }
             is SessionStatus.Exited -> buildJsonObject { put("exited", buildJsonObject { put("code", value.code) }) }

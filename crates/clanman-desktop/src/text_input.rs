@@ -9,6 +9,7 @@ pub struct TextInput {
     value: String,
     placeholder: String,
     masked: bool,
+    prompt_id: Option<uuid::Uuid>,
     borderless: bool,
     focus_handle: FocusHandle,
 }
@@ -25,8 +26,17 @@ impl TextInput {
             value: initial.into(),
             placeholder: placeholder.into(),
             masked: false,
+            prompt_id: None,
             borderless: false,
             focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn set_prompt(&mut self, id: uuid::Uuid, secret: bool) {
+        if self.prompt_id != Some(id) {
+            self.prompt_id = Some(id);
+            self.value.clear();
+            self.masked = secret;
         }
     }
 

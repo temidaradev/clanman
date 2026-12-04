@@ -74,6 +74,13 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
         request("DELETE", "api/v1/sessions/$id")
     }
 
+    suspend fun respondToInput(id: String, inputId: String, answer: String) {
+        val reply = dev.clanman.android.data.model.ChatInputResponse(inputId, answer)
+        request("POST", "api/v1/sessions/$id/input", ClanJson.encodeToString(
+            dev.clanman.android.data.model.ChatInputResponse.serializer(), reply,
+        ))
+    }
+
     suspend fun sendKeys(id: String, keys: String, enter: Boolean = true) {
         request("POST", "api/v1/sessions/$id/keys", ClanJson.encodeToString(SendKeysRequest.serializer(), SendKeysRequest(keys, enter)))
     }

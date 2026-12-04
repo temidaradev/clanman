@@ -934,9 +934,23 @@ public final class ClanmanViewModel: ObservableObject {
         }
     }
 
+    func respondToInput(_ session: ClanmanSession, inputID: String, answer: String) async {
+        let target = client(for: session)
+        do {
+            try await target.api.respondToInput(id: session.id, inputID: inputID, answer: answer)
+            await refreshAfterChange(onHost: target.hostID)
+        } catch {
+            showToast("Couldn't send reply: \(error.localizedDescription)", error: true)
+        }
+    }
+
     /// Answers a yes/no approval prompt by typing into the session's tmux pane (on whichever
     /// machine runs it).
     public func respondToApproval(_ session: ClanmanSession, approve: Bool) async {
+        if let pending = session.pendingInput {
+            await respondToInput(session, inputID: pending.input.id, answer: approve ? "y" : "n")
+            return
+        }
         let target = client(for: session)
         do {
             try await target.api.sendKeys(id: session.id, keys: approve ? "y" : "n", enter: true)

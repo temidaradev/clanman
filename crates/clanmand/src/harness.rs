@@ -120,12 +120,13 @@ impl HarnessRegistry {
                     .unwrap_or_else(|| "codex".into()),
                 Vec::new(),
             ),
-            HarnessKind::Agy => (
-                resolve_binary("agy")
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "agy".into()),
-                Vec::new(),
-            ),
+            HarnessKind::Agy => {
+                let (bin, mut args) = crate::agy::launch();
+                if let Some(id) = resume_conversation {
+                    args.extend(["--conversation".into(), id.to_owned()]);
+                }
+                (bin, args)
+            }
             HarnessKind::Autolith => (
                 resolve_binary("autolith")
                     .map(|p| p.display().to_string())
@@ -210,7 +211,7 @@ impl HarnessRegistry {
                     args.push("--model".into());
                     args.push(model);
                 }
-                HarnessKind::Codex => {
+                HarnessKind::Codex | HarnessKind::Agy => {
                     args.push("--model".into());
                     args.push(model);
                 }
@@ -342,7 +343,7 @@ pub fn resolve_binary(bin: &str) -> Option<PathBuf> {
     None
 }
 
-fn shell_escape(s: &str) -> String {
+pub(crate) fn shell_escape(s: &str) -> String {
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '='))
     {

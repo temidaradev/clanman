@@ -64,7 +64,8 @@
             cargoPackage = "clanmand";
             postFixup = ''
               wrapProgram $out/bin/clanmand \
-                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.tmux pkgs.git ]}
+                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.tmux pkgs.git ]} ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+                  "--set-default CLANMAN_AGY_LOADER ${pkgs.stdenv.cc.bintools.dynamicLinker}"}
             '';
           };
           clanman-cli = (rustPackage { pname = "clanman"; cargoPackage = "clanman-cli"; });
@@ -92,11 +93,13 @@
         in
         {
           # `nix develop`: everything for the Rust workspace (daemon, CLI, sync, GPUI app).
-          default = pkgs.mkShell {
+          default = pkgs.mkShell ({
             packages = rustTools ++ common ++ guiLibs pkgs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs pkgs);
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-          };
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            CLANMAN_AGY_LOADER = pkgs.stdenv.cc.bintools.dynamicLinker;
+          });
 
           # `nix develop .#android`: JDK 17 + Android SDK for apps/android.
           android =

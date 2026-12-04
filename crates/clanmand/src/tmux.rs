@@ -169,23 +169,37 @@ impl TmuxManager {
     }
 
     pub async fn send_keys(&self, session_name: &str, keys: &str, enter: bool) -> Result<()> {
-        let mut c = self.cmd();
-        c.args(["send-keys", "-t", session_name, "-l", keys]);
-        let out = c.output().await?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("tmux send-keys failed: {stderr}"));
-        }
-        if enter {
+        if !keys.is_empty() {
             let out = self
                 .cmd()
-                .args(["send-keys", "-t", session_name, "Enter"])
+                .args(["send-keys", "-t", session_name, "-l", "--", keys])
                 .output()
                 .await?;
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(anyhow!("tmux send-keys Enter failed: {stderr}"));
+                return Err(anyhow!(
+                    "tmux send-keys failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
             }
+        }
+        if enter {
+            self.send_named_keys(session_name, &["Enter"]).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_named_keys(&self, session_name: &str, keys: &[&str]) -> Result<()> {
+        let out = self
+            .cmd()
+            .args(["send-keys", "-t", session_name])
+            .args(keys)
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "tmux send-keys failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
         }
         Ok(())
     }

@@ -40,6 +40,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
                 .delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
+        .route("/api/v1/sessions/{id}/input", post(respond_to_input))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
         .route("/api/v1/sessions/{id}/export", get(export_session))
         .route(
@@ -332,6 +333,20 @@ async fn send_keys(
     }
 }
 
+async fn respond_to_input(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::ChatInputResponse>,
+) -> impl IntoResponse {
+    match crate::chat_input::respond(&st, id, req).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": e.to_string()})),
+        ),
+    }
+}
+
 async fn send_prompt(
     State(st): State<Arc<DaemonState>>,
     Path(id): Path<Uuid>,
@@ -343,6 +358,24 @@ async fn send_prompt(
             Json(serde_json::json!({ "error": "session not found" })),
         );
     };
+    if matches!(
+        session.status,
+        clanman_protocol::SessionStatus::NeedsAttention { .. }
+    ) || (!st.chat.is_working(id)
+        && st
+            .tmux
+            .capture_pane(&session.tmux_session, 0)
+            .await
+            .ok()
+            .as_deref()
+            .and_then(crate::chat_input::terminal_input)
+            .is_some())
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Answer the pending harness prompt in chat first" })),
+        );
+    }
     let workspace = session
         .worktree_path
         .clone()
@@ -479,7 +512,12 @@ async fn session_chat(
     let snap = clanman_protocol::SessionChatSnapshot {
         session_id: id,
         turns,
-        is_working: st.chat.is_working(id) || tui.busy,
+        is_working: !session.as_ref().is_some_and(|s| {
+            matches!(
+                s.status,
+                clanman_protocol::SessionStatus::NeedsAttention { .. }
+            )
+        }) && (st.chat.is_working(id) || tui.busy),
         activity: tui.activity,
         tip: tui.tip,
     };
