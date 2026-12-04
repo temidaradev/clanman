@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ViewAgenda
@@ -321,6 +323,8 @@ private fun ClanToast(message: String, action: String?, onAction: () -> Unit, on
         Spacer(Modifier.width(12.dp))
         Text(message, color = c.text, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(vertical = 12.dp))
         if (action != null) TextButton(onClick = onAction) { Text(action, color = c.accent, fontSize = 13.sp) }
-        TextButton(onClick = onClose) { Text("✕", color = c.textFaint, fontSize = 13.sp) }
+        TextButton(onClick = onClose) {
+            Icon(Icons.Outlined.Close, "Dismiss", tint = c.textFaint, modifier = Modifier.size(16.dp))
+        }
     }
 }

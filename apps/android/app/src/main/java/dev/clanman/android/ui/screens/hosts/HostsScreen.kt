@@ -35,11 +35,13 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -212,6 +214,7 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
     val routes by repo.connect.routes.collectAsState()
     val connectRefreshing by repo.connect.refreshing.collectAsState()
     var editing by remember { mutableStateOf<Host?>(null) }
+    var deleting by remember { mutableStateOf<Host?>(null) }
     var adding by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }
     var discovered by remember { mutableStateOf<List<RemoteHost>?>(null) }
@@ -231,7 +234,10 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
         }
         PullToRefreshBox(
             isRefreshing = connectRefreshing,
-            onRefresh = { repo.refreshConnect() },
+            onRefresh = {
+                repo.refreshConnect()
+                repo.checkHosts()
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
         Column(
@@ -263,7 +269,7 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
                                 detail = status[host.id]?.message,
                                 onSelect = { repo.selectHost(host.id) },
                                 onEdit = { editing = host },
-                                onRemove = { repo.removeHost(host.id) },
+                                onRemove = { deleting = host },
                             )
                         }
                     }
@@ -318,6 +324,25 @@ fun HostsScreen(repo: ClanmanRepository, onBack: () -> Unit) {
 
     if (adding) HostEditorSheet(repo, existing = null, onDismiss = { adding = false })
     editing?.let { h -> HostEditorSheet(repo, existing = h, onDismiss = { editing = null }) }
+    deleting?.let { h ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            containerColor = c.surface,
+            titleContentColor = c.text,
+            textContentColor = c.textMuted,
+            title = { Text("Remove ${h.name}?") },
+            text = { Text("Removes ${h.baseUrl.trimEnd('/')} and its saved token from this device.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    repo.removeHost(h.id)
+                    deleting = null
+                }) { Text("Remove", color = c.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) { Text("Cancel", color = c.textMuted) }
+            },
+        )
+    }
 }
 
 @Composable
@@ -355,6 +380,7 @@ private fun HostRow(
         }
         if (selected) Icon(Icons.Outlined.Check, "Current host", tint = c.accent, modifier = Modifier.size(18.dp))
         ClanIconButton(Icons.Outlined.Edit, "Edit ${host.name}", onEdit)
+        Spacer(Modifier.width(4.dp))
         ClanIconButton(Icons.Outlined.Delete, "Remove ${host.name}", onRemove)
     }
 }
@@ -442,12 +468,17 @@ fun HostEditorSheet(repo: ClanmanRepository, existing: Host?, onDismiss: () -> U
                 visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 trailing = {
-                    Icon(
-                        if (showToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                        if (showToken) "Hide token" else "Show token",
-                        tint = c.textFaint,
-                        modifier = Modifier.size(18.dp).clickable { showToken = !showToken },
-                    )
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape).clickable { showToken = !showToken },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (showToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            if (showToken) "Hide token" else "Show token",
+                            tint = c.textFaint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 },
             )
             Text(

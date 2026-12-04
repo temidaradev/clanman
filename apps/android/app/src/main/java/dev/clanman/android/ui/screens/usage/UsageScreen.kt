@@ -54,17 +54,21 @@ import dev.clanman.android.ui.components.harnessIcon
 import dev.clanman.android.ui.components.relativeAgo
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanType
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.runtime.mutableIntStateOf
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UsageScreen(repo: ClanmanRepository) {
+fun UsageScreen(repo: ClanmanRepository, embedded: Boolean = false) {
     val c = Clan.colors
     val host by repo.currentHost.collectAsState()
     var usage by remember { mutableStateOf<UsageOverview?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     var showInactive by rememberSaveable { mutableStateOf(false) }
+    var ageTick by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
     suspend fun load(refresh: Boolean) {
@@ -75,14 +79,26 @@ fun UsageScreen(repo: ClanmanRepository) {
     }
     LaunchedEffect(host?.id) {
         usage = null
-        load(false)
+        load(true)
+        while (true) {
+            delay(30_000)
+            load(false)
+        }
+    }
+    LaunchedEffect(usage?.generatedAt) {
+        while (usage?.generatedAt != null) {
+            delay(5_000)
+            ageTick++
+        }
     }
 
-    Column(Modifier.fillMaxSize().background(c.canvas)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Usage", style = ClanType.pageTitle, color = c.text)
-            Spacer(Modifier.weight(1f))
-            host?.let { Text(it.name, color = c.textFaint, fontSize = 12.sp) }
+    Column(Modifier.fillMaxSize().background(if (embedded) c.panel else c.canvas)) {
+        if (!embedded) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Usage", style = ClanType.pageTitle, color = c.text)
+                Spacer(Modifier.weight(1f))
+                host?.let { Text(it.name, color = c.textFaint, fontSize = 12.sp) }
+            }
         }
         PullToRefreshBox(
             isRefreshing = refreshing,
@@ -135,8 +151,9 @@ fun UsageScreen(repo: ClanmanRepository) {
                         }
                         u.generatedAt?.let { t ->
                             item("generated") {
+                                val ago = remember(t, ageTick) { relativeAgo(t).ifBlank { "just now" } }
                                 Text(
-                                    "Updated ${relativeAgo(t).ifBlank { "just now" }} · pull to refresh",
+                                    "Updated $ago · pull to refresh",
                                     color = c.textFaint,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(start = 4.dp, top = 16.dp, bottom = 24.dp),
@@ -160,7 +177,7 @@ private fun Totals(u: UsageOverview) {
             Stat("Cost", formatCost(u.totalCostUsd), highlight = true)
         }
         Spacer(Modifier.height(4.dp))
-        Text("Across ${u.providers.count { it.hasActivity }} active providers", color = c.textFaint, fontSize = 11.sp)
+        Text("Last 24h · ${u.providers.count { it.hasActivity }} active providers", color = c.textFaint, fontSize = 11.sp)
     }
 }
 
@@ -184,6 +201,7 @@ private fun providerHarness(provider: String): String? = when {
 private fun ProviderRow(p: ProviderUsage) {
     val c = Clan.colors
     var expanded by rememberSaveable(p.provider) { mutableStateOf(false) }
+    val chevronAngle by animateFloatAsState(if (expanded) 90f else 0f, label = "providerChevron")
     Column(
         Modifier
             .fillMaxWidth()
@@ -197,13 +215,20 @@ private fun ProviderRow(p: ProviderUsage) {
             Spacer(Modifier.width(10.dp))
             Text(p.label.ifBlank { p.provider }, color = c.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
             val pct = p.usedPercent
+            val totalToks = p.inputTokens + p.outputTokens
             if (pct != null) {
                 ProgressBar(pct, Modifier.width(80.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("${pct.toInt()}%", color = c.textMuted, style = ClanType.monoStyle(12))
             } else {
+                val summary = when {
+                    p.costUsd > 0 -> formatCost(p.costUsd)
+                    totalToks > 0 -> formatTokens(totalToks)
+                    p.sessionsCount > 0 -> "${p.sessionsCount} session" + if (p.sessionsCount == 1L) "" else "s"
+                    else -> "—"
+                }
                 Text(
-                    if (p.costUsd > 0) formatCost(p.costUsd) else formatTokens(p.inputTokens + p.outputTokens),
+                    summary,
                     color = c.textMuted,
                     style = ClanType.monoStyle(12),
                 )
@@ -212,7 +237,7 @@ private fun ProviderRow(p: ProviderUsage) {
                 Icons.Outlined.ChevronRight,
                 null,
                 tint = c.textFaint,
-                modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f),
+                modifier = Modifier.size(16.dp).rotate(chevronAngle),
             )
         }
         if (expanded) {
@@ -237,15 +262,15 @@ private fun Detail(label: String, value: String) {
     }
 }
 
-/** 4dp progress bar; colour shifts accent → yellow → red as the limit nears. */
+/** 4dp progress bar; colour shifts green → yellow → red as the limit nears. */
 @Composable
 fun ProgressBar(percent: Double, modifier: Modifier = Modifier) {
     val c = Clan.colors
     val frac = (percent / 100.0).coerceIn(0.0, 1.0).toFloat()
     val color = when {
-        percent >= 90 -> c.red
-        percent >= 70 -> c.yellow
-        else -> c.accent
+        percent >= 85 -> c.red
+        percent >= 60 -> c.yellow
+        else -> c.green
     }
     Box(modifier.height(4.dp).clip(RoundedCornerShape(50)).background(c.elevated)) {
         Box(Modifier.fillMaxWidth(frac).height(4.dp).clip(RoundedCornerShape(50)).background(color))

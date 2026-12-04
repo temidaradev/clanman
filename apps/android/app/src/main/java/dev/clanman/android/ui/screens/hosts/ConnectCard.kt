@@ -1,6 +1,8 @@
 package dev.clanman.android.ui.screens.hosts
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
@@ -23,6 +25,7 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.LaptopMac
 import androidx.compose.material.icons.outlined.Terminal
@@ -244,22 +247,40 @@ private fun WaitingForBrowser(st: SignInState.Waiting, onOpen: () -> Unit, onCan
             delay(1_000)
         }
     }
+    val ctx = LocalContext.current
+    var copied by remember(st.userCode) { mutableStateOf(false) }
     val left = st.expiresAt?.let { Duration.between(Instant.ofEpochMilli(now), it).seconds.coerceAtLeast(0) }
     val shape = RoundedCornerShape(ClanRadius.panelBox)
     Text("Your code", style = ClanType.meta, color = c.textMuted)
     Spacer(Modifier.size(6.dp))
-    Text(
-        st.userCode,
-        style = ClanType.monoStyle(30).copy(fontWeight = FontWeight.SemiBold, letterSpacing = 4.sp),
-        color = c.accent,
-        textAlign = TextAlign.Center,
-        modifier = Modifier
+    Row(
+        Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(c.accentSoft)
-            .border(1.dp, c.accentLine, shape)
-            .padding(vertical = 14.dp),
-    )
+            .background(c.panel)
+            .border(1.dp, c.borderStrong, shape)
+            .clickable {
+                ctx.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("Clanman code", st.userCode))
+                copied = true
+            }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            st.userCode,
+            style = ClanType.monoStyle(30).copy(fontWeight = FontWeight.SemiBold, letterSpacing = 4.sp),
+            color = c.accent,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+            if (copied) "Copied" else "Copy code",
+            tint = if (copied) c.green else c.textMuted,
+            modifier = Modifier.size(18.dp),
+        )
+    }
     Spacer(Modifier.size(10.dp))
     Text(
         "Open the sign-in page, check it shows this code, and enter your username and password.",

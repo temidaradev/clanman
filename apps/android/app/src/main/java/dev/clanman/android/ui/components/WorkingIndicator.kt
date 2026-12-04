@@ -12,11 +12,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
@@ -49,7 +49,10 @@ fun WorkingIndicator(
     val c = Clan.colors
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
-        while (true) withFrameMillis { now = System.currentTimeMillis() }
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(120L)
+        }
     }
     val elapsedMs = (now - startedAtMillis).coerceAtLeast(0)
     val elapsed = elapsedMs / 1000.0

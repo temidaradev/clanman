@@ -38,7 +38,7 @@ fun Inspector(
                 when (tab) {
                     InspectorTab.Changes -> ChangesTab(vm)
                     InspectorTab.Agents -> AgentsTab(vm, onOpenSubagent)
-                    InspectorTab.Usage -> UsageScreen(vm.repo)
+                    InspectorTab.Usage -> UsageScreen(vm.repo, embedded = true)
                 }
             }
         }

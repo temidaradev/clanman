@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -351,8 +352,8 @@ private fun ApprovalCard(
             }
         } else Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (yesNo) {
-                ClanButton("Approve  y", onApprove, kind = ButtonKind.Success)
-                ClanButton("Deny  n", onDeny, kind = ButtonKind.Danger)
+                ClanButton("Approve", onApprove, kind = ButtonKind.Success)
+                ClanButton("Deny", onDeny, kind = ButtonKind.Danger)
             } else {
                 ClanButton("Open terminal", onTerminal, kind = ButtonKind.Secondary)
             }
@@ -384,73 +385,76 @@ private fun Composer(
     val failed = attachments.any { it.state == UploadState.Failed }
     val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !sending && !failed
     val shape = RoundedCornerShape(ClanRadius.composer)
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 10.dp)
-            .shadow(if (focused) 18.dp else 10.dp, shape, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
-            .clip(shape)
-            .background(c.surface)
-            .border(1.dp, if (focused) c.borderStrong else Color.Transparent, shape),
-    ) {
-        if (attachments.isNotEmpty()) PendingAttachmentsRow(attachments, onRemoveAttachment, onRetryAttachment)
-        BasicTextField(
-            value = text,
-            onValueChange = onTextChange,
-            textStyle = TextStyle(color = c.text, fontSize = 15.sp, lineHeight = 21.sp),
-            cursorBrush = SolidColor(c.accent),
-            minLines = 1,
-            maxLines = 8,
-            modifier = Modifier
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier
+                .widthIn(max = 760.dp)
                 .fillMaxWidth()
-                .heightIn(min = 44.dp)
-                .onFocusChanged { focused = it.isFocused }
-                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
-            decorationBox = { inner ->
+                .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 10.dp)
+                .shadow(if (focused) 18.dp else 10.dp, shape, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
+                .clip(shape)
+                .background(c.surface)
+                .border(1.dp, if (focused) c.borderStrong else Color.Transparent, shape),
+        ) {
+            if (attachments.isNotEmpty()) PendingAttachmentsRow(attachments, onRemoveAttachment, onRetryAttachment)
+            BasicTextField(
+                value = text,
+                onValueChange = onTextChange,
+                textStyle = TextStyle(color = c.text, fontSize = 15.sp, lineHeight = 21.sp),
+                cursorBrush = SolidColor(c.accent),
+                minLines = 1,
+                maxLines = 8,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .onFocusChanged { focused = it.isFocused }
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                decorationBox = { inner ->
+                    Box {
+                        if (text.isEmpty()) Text("Ask ${Harness.shortName(session.harness)} anything…", color = c.textFaint, fontSize = 15.sp)
+                        inner()
+                    }
+                },
+            )
+            Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box {
-                    if (text.isEmpty()) Text("Ask ${Harness.shortName(session.harness)} anything…", color = c.textFaint, fontSize = 15.sp)
-                    inner()
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape).clickable { attachMenu = true },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(Icons.Outlined.AttachFile, "Attach", tint = c.textMuted, modifier = Modifier.size(19.dp)) }
+                    DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }, containerColor = c.surface) {
+                        DropdownMenuItem(
+                            text = { Text("Photos", color = c.text) },
+                            leadingIcon = { Icon(Icons.Outlined.Image, null, tint = c.textMuted) },
+                            onClick = { attachMenu = false; onPickPhotos() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Files", color = c.text) },
+                            leadingIcon = { Icon(Icons.Outlined.Description, null, tint = c.textMuted) },
+                            onClick = { attachMenu = false; onPickFiles() },
+                        )
+                    }
                 }
-            },
-        )
-        Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box {
+                Box(Modifier.weight(1f)) { ModelChip(session, onModel) }
                 Box(
-                    Modifier.size(34.dp).clip(CircleShape).clickable { attachMenu = true },
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) c.accent else c.elevated)
+                        .clickable(enabled = canSend, onClick = onSend),
                     contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Outlined.AttachFile, "Attach", tint = c.textMuted, modifier = Modifier.size(19.dp)) }
-                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }, containerColor = c.surface) {
-                    DropdownMenuItem(
-                        text = { Text("Photos", color = c.text) },
-                        leadingIcon = { Icon(Icons.Outlined.Image, null, tint = c.textMuted) },
-                        onClick = { attachMenu = false; onPickPhotos() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Files", color = c.text) },
-                        leadingIcon = { Icon(Icons.Outlined.Description, null, tint = c.textMuted) },
-                        onClick = { attachMenu = false; onPickFiles() },
-                    )
-                }
-            }
-            Box(Modifier.weight(1f)) { ModelChip(session, onModel) }
-            Box(
-                Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(if (canSend) c.accent else c.elevated)
-                    .clickable(enabled = canSend, onClick = onSend),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (sending) {
-                    // Waiting for uploads (or the daemon) before the prompt goes out.
-                    CircularProgressIndicator(color = c.textMuted, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                } else {
-                    Icon(
-                        Icons.Outlined.ArrowUpward,
-                        "Send",
-                        tint = if (canSend) c.onAccent else c.textFaint,
-                        modifier = Modifier.size(18.dp),
-                    )
+                ) {
+                    if (sending) {
+                        // Waiting for uploads (or the daemon) before the prompt goes out.
+                        CircularProgressIndicator(color = c.textMuted, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    } else {
+                        Icon(
+                            Icons.Outlined.ArrowUpward,
+                            "Send",
+                            tint = if (canSend) c.onAccent else c.textFaint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }

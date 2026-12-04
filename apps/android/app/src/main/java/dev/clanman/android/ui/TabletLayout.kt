@@ -172,7 +172,7 @@ fun TabletRoot(
                         description = "Pick a session on the left, or start a new one with +.",
                     )
                 }
-                is TabletPage.Session -> ScopedViewModels(page) {
+                is TabletPage.Session -> ScopedViewModels(page.hostId to page.id) {
                     Box(Modifier.navigationBarsPadding()) {
                         SessionDetailScreen(
                             repo = repo,
@@ -200,8 +200,8 @@ fun TabletRoot(
                     page.title,
                     onBack = { go(TabletPage.Session(page.hostId, page.sessionId)) },
                 )
-                TabletPage.Usage -> Box(Modifier.statusBarsPadding()) { UsageScreen(repo) }
-                TabletPage.Settings -> Box(Modifier.fillMaxSize().statusBarsPadding(), contentAlignment = Alignment.TopCenter) {
+                TabletPage.Usage -> Box(Modifier.statusBarsPadding().navigationBarsPadding()) { UsageScreen(repo) }
+                TabletPage.Settings -> Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.fillMaxHeight().widthIn(max = 620.dp)) {
                         SettingsScreen(repo, onManageHosts = { go(TabletPage.Hosts) }, updater = updater)
                     }

@@ -187,10 +187,9 @@ fun TerminalPane(
         view.onResize = connection::resize
         view.onModifiersChanged = { cs, a -> ctrl = cs; alt = a }
         view.onSelectionChanged = { hasSelection = it }
-        view.onFontSizeChanged = { sp, commit ->
+        view.onFontSizeChanged = { sp, _ ->
             zoomLabel = sp
             zoomTick++
-            if (commit) currentRepo.updateSettings { setTerminalFontSize(sp) }
         }
         val (cols, rows) = view.currentSize()
         connection.resize(cols, rows)
@@ -437,28 +436,36 @@ private fun KeyRow(
     Column(Modifier.fillMaxWidth().background(c.panel)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
         Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            KeyCap("Esc", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_ESCAPE) }
-            KeyCap("Tab", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_TAB) }
-            KeyCap("Ctrl", mod = ctrl, onTick = ::tick) { onModifier(true) }
-            KeyCap("Alt", mod = alt, onTick = ::tick) { onModifier(false) }
-            KeyCap("↑", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_UP) }
-            KeyCap("↓", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_DOWN) }
-            KeyCap("←", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_LEFT) }
-            KeyCap("→", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT) }
-            KeyCap("Home", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_MOVE_HOME) }
-            KeyCap("End", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_MOVE_END) }
-            KeyCap("PgUp", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_PAGE_UP) }
-            KeyCap("PgDn", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_PAGE_DOWN) }
-            listOf("|", "~", "/", "-", "_").forEach { s -> KeyCap(s, accent = true, onTick = ::tick) { onText(s) } }
-            KeyCap("^C", onTick = ::tick) { onText("\u0003") }
-            IconKey(Icons.Outlined.ContentPaste, "Paste") { tick(); onPaste() }
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KeyCap("Esc", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_ESCAPE) }
+                KeyCap("Tab", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_TAB) }
+                KeyCap("⇧Tab", onTick = ::tick) { onText("\u001b[Z") }
+                KeyCap("Ctrl", mod = ctrl, onTick = ::tick) { onModifier(true) }
+                KeyCap("Alt", mod = alt, onTick = ::tick) { onModifier(false) }
+                KeyCap("^C", onTick = ::tick) { onText("\u0003") }
+                KeyCap("↑", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_UP) }
+                KeyCap("↓", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_DOWN) }
+                KeyCap("←", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_LEFT) }
+                KeyCap("→", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT) }
+                KeyCap("Home", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_MOVE_HOME) }
+                KeyCap("End", onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_MOVE_END) }
+                KeyCap("PgUp", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_PAGE_UP) }
+                KeyCap("PgDn", repeat = true, onTick = ::tick) { onKeyCode(KeyEvent.KEYCODE_PAGE_DOWN) }
+                listOf("|", "~", "/", "-", "_").forEach { s -> KeyCap(s, accent = true, onTick = ::tick) { onText(s) } }
+                IconKey(Icons.Outlined.ContentPaste, "Paste") { tick(); onPaste() }
+            }
+            Spacer(Modifier.width(4.dp))
+            Box(Modifier.width(1.dp).height(24.dp).background(c.hairline))
+            Spacer(Modifier.width(4.dp))
             IconKey(Icons.Outlined.Keyboard, "Show keyboard") { tick(); onKeyboard() }
             if (fullscreen != null) {
                 IconKey(

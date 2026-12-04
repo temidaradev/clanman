@@ -111,6 +111,7 @@ class TerminalSurfaceView(context: Context) : View(context) {
     // ---------------------------------------------------------------- Touch state
 
     private var scrollRemainder = 0f
+    private var topRow = 0
     private val scroller = OverScroller(context)
     private var flingLastY = 0
     private var scaling = false
@@ -229,8 +230,21 @@ class TerminalSurfaceView(context: Context) : View(context) {
         return col to row
     }
 
-    /** Turns finger travel into wheel reports; one report per [WHEEL_STEP_LINES] lines of travel. */
+    /** Turns finger travel into either local Termux scrollback (plain shell) or SGR wheel reports (tmux / mouse-tracking TUIs). */
     private fun wheel(distanceY: Float, maxEvents: Int) {
+        val useLocalScrollback = !emulator.isMouseTrackingActive && !emulator.isAlternateBufferActive
+        if (useLocalScrollback) {
+            scrollRemainder += distanceY
+            val lineH = renderer.fontLineSpacing.toFloat().coerceAtLeast(1f)
+            val lines = (scrollRemainder / lineH).toInt()
+            if (lines != 0) {
+                scrollRemainder -= lines * lineH
+                val minTop = -emulator.screen.activeTranscriptRows
+                topRow = (topRow + lines).coerceIn(minTop, 0)
+                invalidate()
+            }
+            return
+        }
         scrollRemainder += distanceY
         val step = (renderer.fontLineSpacing * WHEEL_STEP_LINES).coerceAtLeast(1f)
         var sent = 0
@@ -461,12 +475,14 @@ class TerminalSurfaceView(context: Context) : View(context) {
     }
 
     private fun drawContent(canvas: Canvas) {
+        val clampedTop = topRow.coerceIn(-emulator.screen.activeTranscriptRows, 0)
+        topRow = clampedTop
         val sel = orderedSelection()
         if (sel == null) {
-            renderer.render(emulator, canvas, 0, -1, -1, -1, -1)
+            renderer.render(emulator, canvas, clampedTop, -1, -1, -1, -1)
         } else {
             val (a, b) = sel
-            renderer.render(emulator, canvas, 0, a.second, b.second, a.first, b.first)
+            renderer.render(emulator, canvas, clampedTop, a.second, b.second, a.first, b.first)
         }
         if (composing.isNotEmpty()) drawComposing(canvas)
     }
