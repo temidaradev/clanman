@@ -1,6 +1,7 @@
 mod agy;
 mod attachments;
 mod auth;
+mod autolith;
 mod chat_input;
 mod chat_runner;
 mod cliproxy;

@@ -118,8 +118,13 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
     val profiles = remember(setup) {
         listOf("native" to "Native") + setup?.profiles.orEmpty().filter { it.id != "native" }.map { it.id to it.name.ifBlank { it.id } }
     }
-    val suggestions = remember(catalog, harness) {
-        catalog?.groups?.firstOrNull { it.isNative && it.harness == harness }?.models.orEmpty().take(8)
+    val suggestions = remember(catalog, harness, profile) {
+        val group = if (profile != "native") {
+            catalog?.groups?.firstOrNull { it.profileId == profile }
+        } else {
+            catalog?.groups?.firstOrNull { it.isNative && it.harness == harness }
+        }
+        group?.models.orEmpty().take(8)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = c.surface, scrimColor = c.scrim) {

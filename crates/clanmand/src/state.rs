@@ -127,6 +127,11 @@ impl DaemonState {
         };
 
         let is_orchestration = orch_ctx.is_some();
+        let autolith_cliproxy = if matches!(req.harness, HarnessKind::Autolith) {
+            self.autolith_cliproxy_context().await
+        } else {
+            None
+        };
         let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
             id,
             &req.harness,
@@ -135,6 +140,7 @@ impl DaemonState {
             orch_ctx,
             req.resume_conversation.as_deref(),
             req.skip_permissions,
+            autolith_cliproxy.as_ref(),
         );
         // Only pass auth token to orchestration sessions that need `clanman orch ...`.
         if is_orchestration {
@@ -368,10 +374,12 @@ impl DaemonState {
             .display()
             .to_string();
 
-        let native_env = if matches!(kind, HarnessKind::Claude) {
-            "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL "
-        } else {
-            ""
+        let native_env = match kind {
+            HarnessKind::Claude => {
+                "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL "
+            }
+            HarnessKind::Autolith => "env -u AUTOLITH_MODEL_PROVIDER -u AUTOLITH_MODEL ",
+            _ => "",
         };
         let script = format!(
             "{native_env}{bin_str} {login_args}; printf '\nPress Enter to close.\n'; read -r reply"
@@ -380,6 +388,17 @@ impl DaemonState {
 
         let mut env = BTreeMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
+        if matches!(kind, HarnessKind::Autolith)
+            && let Some(ctx) = self.autolith_cliproxy_context().await
+        {
+            let auto_cfg = crate::autolith::prepare_launch(
+                None,
+                None,
+                Some(&ctx),
+                &crate::autolith::default_site_config_base_dir(),
+            );
+            env.extend(auto_cfg.env);
+        }
         self.tmux
             .create_session(&tmux_session, &cwd, &env, &cmd)
             .await?;
@@ -473,6 +492,37 @@ impl DaemonState {
     }
 
     /// Reconcile live tmux sessions with SQLite metadata and detect attention/idle states.
+    async fn autolith_cliproxy_context(&self) -> Option<crate::autolith::CliProxyContext> {
+        let status = self.cliproxy.status().await;
+        let stored = self.store.get_profile("cliproxy-default").ok().flatten();
+        match stored.as_ref().map(|p| &p.backend) {
+            Some(ProviderBackend::CliProxy {
+                base_url,
+                api_key,
+                default_model,
+                ..
+            }) => Some(crate::autolith::CliProxyContext {
+                base_url: if status.running && !status.base_url.is_empty() {
+                    status.base_url
+                } else {
+                    base_url.clone()
+                },
+                api_key: api_key.clone(),
+                default_model: default_model.clone(),
+                available_models: status.available_models,
+            }),
+            _ if status.running && !status.base_url.is_empty() => {
+                Some(crate::autolith::CliProxyContext {
+                    base_url: status.base_url,
+                    api_key: "clanman-local-key".into(),
+                    default_model: None,
+                    available_models: status.available_models,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub async fn poll_sessions(&self) -> Result<()> {
         let live = self.tmux.list_sessions().await?;
         let sessions = self.store.list_sessions()?;

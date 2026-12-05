@@ -118,6 +118,7 @@ impl HarnessRegistry {
         orchestration_ctx: Option<OrchestrationLaunchCtx>,
         resume_conversation: Option<&str>,
         skip_permissions: Option<bool>,
+        autolith_cliproxy: Option<&crate::autolith::CliProxyContext>,
     ) -> (String, BTreeMap<String, String>) {
         let mut env = BTreeMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
@@ -225,31 +226,48 @@ impl HarnessRegistry {
                     if effective_model.is_none() {
                         effective_model = default_model.clone();
                     }
-                    let trimmed = base_url.trim_end_matches('/');
-                    match (protocol, harness) {
-                        (ProxyProtocol::Anthropic, _)
-                        | (ProxyProtocol::Auto, HarnessKind::Claude) => {
-                            env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
-                            // Claude Code warns if both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are set;
-                            // use ANTHROPIC_AUTH_TOKEN only for CLIProxyAPI compatibility.
-                            env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
-                        }
-                        (ProxyProtocol::OpenAi, _) | (ProxyProtocol::Auto, HarnessKind::Codex) => {
-                            env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
-                            env.insert("OPENAI_API_KEY".into(), api_key.clone());
-                        }
-                        (ProxyProtocol::Auto, _) => {
-                            env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
-                            env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
-                            env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
-                            env.insert("OPENAI_API_KEY".into(), api_key.clone());
+                    // Autolith routes CLIProxyAPI / custom endpoints via its own site
+                    // `init.lisp` + `CLANMAN_AUTOLITH_*_API_KEY`; injecting dummy
+                    // `OPENAI_API_KEY` / `ANTHROPIC_AUTH_TOKEN` would shadow stored keys.
+                    if !matches!(harness, HarnessKind::Autolith) {
+                        let trimmed = base_url.trim_end_matches('/');
+                        match (protocol, harness) {
+                            (ProxyProtocol::Anthropic, _)
+                            | (ProxyProtocol::Auto, HarnessKind::Claude) => {
+                                env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
+                                // Claude Code warns if both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are set;
+                                // use ANTHROPIC_AUTH_TOKEN only for CLIProxyAPI compatibility.
+                                env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
+                            }
+                            (ProxyProtocol::OpenAi, _)
+                            | (ProxyProtocol::Auto, HarnessKind::Codex) => {
+                                env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
+                                env.insert("OPENAI_API_KEY".into(), api_key.clone());
+                            }
+                            (ProxyProtocol::Auto, _) => {
+                                env.insert("ANTHROPIC_BASE_URL".into(), trimmed.into());
+                                env.insert("ANTHROPIC_AUTH_TOKEN".into(), api_key.clone());
+                                env.insert("OPENAI_BASE_URL".into(), format!("{trimmed}/v1"));
+                                env.insert("OPENAI_API_KEY".into(), api_key.clone());
+                            }
                         }
                     }
                 }
             }
         }
 
-        if let Some(model) = effective_model {
+        if matches!(harness, HarnessKind::Autolith) {
+            let auto_cfg = crate::autolith::prepare_launch(
+                profile,
+                model_override,
+                autolith_cliproxy,
+                &crate::autolith::default_site_config_base_dir(),
+            );
+            args.extend(auto_cfg.args);
+            for (k, v) in auto_cfg.env {
+                env.entry(k).or_insert(v);
+            }
+        } else if let Some(model) = effective_model {
             match harness {
                 HarnessKind::Claude => {
                     env.insert("ANTHROPIC_MODEL".into(), model.clone());
@@ -348,23 +366,7 @@ fn detect_existing_login(kind: &HarnessKind) -> (bool, Option<String>) {
             }
             (false, None)
         }
-        HarnessKind::Autolith => {
-            let candidates = [
-                home.join(".config").join("autolith").join("auth.json"),
-                home.join(".config")
-                    .join("autolith")
-                    .join("credentials.json"),
-                home.join(".local")
-                    .join("share")
-                    .join("autolith")
-                    .join("auth.json"),
-                home.join(".autolith").join("auth.json"),
-            ];
-            if candidates.iter().any(|p| p.is_file()) {
-                return (true, Some("Autolith".into()));
-            }
-            (false, None)
-        }
+        HarnessKind::Autolith => crate::autolith::detect_existing_login(),
         HarnessKind::Custom(_) => (false, None),
     }
 }
@@ -438,6 +440,7 @@ mod tests {
                     None,
                     None,
                     Some(enabled),
+                    None,
                 );
                 assert_eq!(command.contains(flag), enabled, "{command}");
             }
@@ -458,6 +461,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             !default_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
@@ -473,6 +477,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             opt_in_cmd.contains(crate::agy::DANGEROUSLY_SKIP_PERMISSIONS_FLAG),
@@ -483,6 +488,7 @@ mod tests {
             session_id,
             &HarnessKind::Codex,
             Some(&on_profile),
+            None,
             None,
             None,
             None,
