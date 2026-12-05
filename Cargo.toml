@@ -42,7 +42,7 @@ alacritty_terminal = "0.26"
 gpui-kit = "0.10"
 base64 = "0.22"
 rand = "0.9"
-qrcode = "0.14"
+qrcode = "0.15"
 
 [patch.crates-io]
 # gpui's renderer with a branchless hsla_to_rgba, so the quad shader compiles on
