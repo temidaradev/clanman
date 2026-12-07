@@ -352,27 +352,128 @@ impl ClanmanApp {
                     }),
             );
 
-        let models = cp.map(|st| {
-            let count = st.available_models.len();
+        let accounts_card = cp.as_ref().map(|st| {
+            let oauth_providers = [
+                ("claude", "Claude"),
+                ("codex", "Codex"),
+                ("gemini", "Gemini"),
+                ("antigravity", "Antigravity"),
+            ];
             ui::card(&t)
                 .child(ui::card_header(
-                    Some((IconName::Cpu, t.purple())),
-                    format!("Discovered models · {count}"),
-                    Some("Click a model to start a session routed through CLIProxyAPI.".into()),
+                    Some((IconName::CircleUser, t.cyan())),
+                    format!("Subscriptions · {}", st.accounts.len()),
+                    Some("Sign into subscription accounts via CLIProxyAPI OAuth.".into()),
                     &t,
                 ))
+                .when(!st.accounts.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(st.accounts.iter().map(|a| {
+                                let ok = a.status.eq_ignore_ascii_case("active")
+                                    || a.status.eq_ignore_ascii_case("ok")
+                                    || a.status.eq_ignore_ascii_case("connected");
+                                div()
+                                    .py_1p5()
+                                    .border_b_1()
+                                    .border_color(t.border_hairline())
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui::badge(a.provider.clone(), t.accent(), &t))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(t.text())
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(a.label.clone()),
+                                    )
+                                    .child(ui::status_pill(
+                                        a.status.clone(),
+                                        if ok { t.green() } else { t.yellow() },
+                                        &t,
+                                    ))
+                            })),
+                    )
+                })
+                .child(div().flex().flex_wrap().gap_1p5().children(
+                    oauth_providers.into_iter().map(|(id, label)| {
+                        ui::button(
+                            SharedString::from(format!("cp-oauth-{id}")),
+                            Some(IconName::LogIn),
+                            format!("Sign in {label}"),
+                            Btn::Secondary,
+                            &t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cliproxy_launch_oauth(id, cx);
+                        }))
+                    }),
+                ))
+        });
+
+        let model_filter = self
+            .input_cliproxy_model_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let models = cp.map(|st| {
+            let count = st.available_models.len();
+            let filtered: Vec<String> = st
+                .available_models
+                .iter()
+                .filter(|m| model_filter.is_empty() || m.to_lowercase().contains(&model_filter))
+                .cloned()
+                .collect();
+            ui::card(&t)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(ui::card_header(
+                            Some((IconName::Cpu, t.purple())),
+                            format!("Discovered models · {count}"),
+                            Some(
+                                "Click a model to start a session routed through CLIProxyAPI."
+                                    .into(),
+                            ),
+                            &t,
+                        ))
+                        .when(count > 8, |el| {
+                            el.child(
+                                div()
+                                    .w(px(220.0))
+                                    .child(self.input_cliproxy_model_filter.clone()),
+                            )
+                        }),
+                )
                 .child(if count == 0 {
                     div()
                         .text_xs()
                         .text_color(t.text_faint())
                         .child("No models discovered yet. Connect to a running proxy to list them.")
                         .into_any_element()
+                } else if filtered.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(t.text_faint())
+                        .child("No models match your filter.")
+                        .into_any_element()
                 } else {
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_1p5()
-                        .children(st.available_models.iter().map(|m| {
+                        .children(filtered.iter().map(|m| {
                             let model_name = m.clone();
                             div()
                                 .id(SharedString::from(format!("model-{model_name}")))
@@ -381,7 +482,7 @@ impl ClanmanApp {
                                 .rounded(px(6.0))
                                 .bg(t.panel())
                                 .border_1()
-                                .border_color(t.border())
+                                .border_color(t.border_card())
                                 .flex()
                                 .items_center()
                                 .font_family(ui::mono())
@@ -421,6 +522,7 @@ impl ClanmanApp {
                             &t,
                         ))
                         .child(connection)
+                        .children(accounts_card)
                         .children(models),
                 ),
             )
@@ -432,6 +534,12 @@ impl ClanmanApp {
     pub(super) fn render_orchestration_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.palette();
 
+        let avail_harnesses: Vec<_> = self
+            .harnesses
+            .iter()
+            .filter(|h| h.available)
+            .cloned()
+            .collect();
         let launcher = ui::card(&t)
             .child(ui::card_header(
                 Some((IconName::Workflow, t.purple())),
@@ -439,6 +547,29 @@ impl ClanmanApp {
                 Some("A Chief agent plans the work and auto-spawns Agents & Subagents.".into()),
                 &t,
             ))
+            .when(!avail_harnesses.is_empty(), |el| {
+                el.child(ui::field(
+                    "Chief agent",
+                    div().flex().flex_wrap().gap_1p5().children(
+                        avail_harnesses.iter().enumerate().map(|(i, h)| {
+                            let kind = h.kind.clone();
+                            ui::chip(
+                                SharedString::from(format!("orch-god-h-{i}")),
+                                h.display_name.clone(),
+                                self.orch_god_harness == h.kind,
+                                &t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.orch_god_harness = kind.clone();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ),
+                    &t,
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -468,6 +599,24 @@ impl ClanmanApp {
                         })),
                     ),
             );
+
+        let mission_switcher = (self.orchestrations.len() > 1).then(|| {
+            let active_id = self.selected_orch.as_ref().map(|d| d.orchestration.id);
+            div().flex().items_center().flex_wrap().gap_1p5().children(
+                self.orchestrations.iter().map(|o| {
+                    let oid = o.id;
+                    ui::chip(
+                        SharedString::from(format!("orch-tab-{oid}")),
+                        o.name.clone(),
+                        active_id == Some(oid),
+                        &t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_orchestration(oid, cx);
+                    }))
+                }),
+            )
+        });
 
         let tree = self.selected_orch.as_ref().map(|detail| {
             let nodes: Vec<AnyElement> = detail
@@ -567,66 +716,123 @@ impl ClanmanApp {
                     div()
                         .pt_3()
                         .border_t_1()
-                        .border_color(t.border())
+                        .border_color(t.border_hairline())
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .when(!avail_harnesses.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(ui::section_label("Worker harness:", &t))
+                                    .children(avail_harnesses.iter().enumerate().map(|(i, h)| {
+                                        let kind = h.kind.clone();
+                                        ui::chip(
+                                            SharedString::from(format!("spawn-h-{i}")),
+                                            h.display_name.clone(),
+                                            self.spawn_harness == h.kind,
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.spawn_harness = kind.clone();
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(div().w(px(180.0)).child(ui::field(
+                                    "Title",
+                                    self.input_spawn_title.clone(),
+                                    &t,
+                                )))
+                                .child(div().flex_1().child(ui::field(
+                                    "Task",
+                                    self.input_spawn_task.clone(),
+                                    &t,
+                                )))
+                                .child(
+                                    div().h(px(32.0)).flex().items_center().child(
+                                        ui::segmented_track(&t)
+                                            .child(
+                                                ui::segment(
+                                                    "spawn-role-agent",
+                                                    None,
+                                                    "Agent",
+                                                    self.spawn_role != AgentRole::Subagent,
+                                                    &t,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.spawn_role = AgentRole::Agent;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                ui::segment(
+                                                    "spawn-role-sub",
+                                                    None,
+                                                    "Subagent",
+                                                    self.spawn_role == AgentRole::Subagent,
+                                                    &t,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.spawn_role = AgentRole::Subagent;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    ui::button(
+                                        "spawn-child-submit",
+                                        Some(IconName::Plus),
+                                        "Spawn",
+                                        Btn::Secondary,
+                                        &t,
+                                    )
+                                    .h(px(32.0))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.spawn_child_agent_from_form(cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                // Direct message to Chief / selected agent
+                .child(
+                    div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(t.border_hairline())
                         .flex()
                         .items_end()
                         .gap_2()
-                        .child(div().w(px(180.0)).child(ui::field(
-                            "Title",
-                            self.input_spawn_title.clone(),
-                            &t,
-                        )))
                         .child(div().flex_1().child(ui::field(
-                            "Task",
-                            self.input_spawn_task.clone(),
+                            "Message Chief agent",
+                            self.input_orch_msg.clone(),
                             &t,
                         )))
-                        .child(
-                            div().h(px(32.0)).flex().items_center().child(
-                                ui::segmented_track(&t)
-                                    .child(
-                                        ui::segment(
-                                            "spawn-role-agent",
-                                            None,
-                                            "Agent",
-                                            self.spawn_role != AgentRole::Subagent,
-                                            &t,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.spawn_role = AgentRole::Agent;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        ui::segment(
-                                            "spawn-role-sub",
-                                            None,
-                                            "Subagent",
-                                            self.spawn_role == AgentRole::Subagent,
-                                            &t,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.spawn_role = AgentRole::Subagent;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                        )
                         .child(
                             ui::button(
-                                "spawn-child-submit",
-                                Some(IconName::Plus),
-                                "Spawn",
+                                "orch-send-msg",
+                                Some(IconName::ArrowUp),
+                                "Send",
                                 Btn::Secondary,
                                 &t,
                             )
                             .h(px(32.0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.spawn_child_agent_from_form(cx);
+                                this.send_orch_message_from_form(cx);
                             })),
                         ),
                 )
@@ -646,6 +852,7 @@ impl ClanmanApp {
                             &t,
                         ))
                         .child(launcher)
+                        .children(mission_switcher)
                         .child(match tree {
                             Some(card) => card.into_any_element(),
                             None => div()
@@ -834,6 +1041,26 @@ impl ClanmanApp {
                                         .text_color(t.accent())
                                         .child(pend.verification_url.clone()),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child({
+                                    let code = pend.user_code.clone();
+                                    ui::button("oauth-copy-code", Some(IconName::Copy), "Copy code", Btn::Secondary, &t)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                            this.set_banner("Copied device code.", false);
+                                            cx.notify();
+                                        }))
+                                })
+                                .child({
+                                    let url = pend.verification_url.clone();
+                                    ui::button("oauth-open-browser", Some(IconName::ExternalLink), "Open browser", Btn::Primary, &t)
+                                        .on_click(move |_, _, cx| cx.open_url(&url))
+                                }),
                         ),
                 )
             })
@@ -1047,15 +1274,44 @@ impl ClanmanApp {
                 ))
                 .child(
                     div()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .bg(t.panel())
-                        .border_1()
-                        .border_color(t.border())
-                        .font_family(ui::mono())
-                        .text_xs()
-                        .text_color(t.text())
-                        .child(pair.pairing_token.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(t.panel())
+                                .border_1()
+                                .border_color(t.border_card())
+                                .font_family(ui::mono())
+                                .text_xs()
+                                .text_color(t.text())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(pair.pairing_token.clone()),
+                        )
+                        .child({
+                            let tok = pair.pairing_token.clone();
+                            ui::button(
+                                "copy-pair-token",
+                                Some(IconName::Copy),
+                                "Copy",
+                                Btn::Secondary,
+                                &t,
+                            )
+                            .h(px(34.0))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(tok.clone()));
+                                    this.set_banner("Copied pairing token.", false);
+                                    cx.notify();
+                                },
+                            ))
+                        }),
                 )
                 .child(
                     div()
@@ -1313,6 +1569,7 @@ impl ClanmanApp {
                         "Account",
                         mono(
                             account
+                                .as_ref()
                                 .map(|a| format!("{} ({})", a.name, a.email))
                                 .unwrap_or_else(|| "Not signed in".into()),
                         ),
@@ -1372,6 +1629,159 @@ impl ClanmanApp {
                     )),
             );
 
+        let synced_status = match self.synced_at {
+            Some(at) => format!("Last synced {}", super::relative_time(at)),
+            None => "Local settings only".into(),
+        };
+        let sync_status_card = ui::card(&t).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(ui::card_header(
+                    Some((
+                        IconName::Cloud,
+                        if account.is_some() {
+                            t.green()
+                        } else {
+                            t.text_faint()
+                        },
+                    )),
+                    if account.is_some() {
+                        "Synced with your account"
+                    } else {
+                        "This machine only"
+                    },
+                    Some(synced_status.into()),
+                    &t,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::status_dot(
+                            if account.is_some() {
+                                t.green()
+                            } else {
+                                t.text_faint()
+                            },
+                            false,
+                        ))
+                        .child(
+                            ui::button(
+                                "settings-sync-now",
+                                Some(IconName::RefreshCw),
+                                "Sync now",
+                                Btn::Secondary,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_pulled_at = None;
+                                this.push_settings(cx);
+                                this.maybe_pull_settings(cx);
+                                this.set_banner("Synced settings.", false);
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        );
+
+        let chat_term_card = ui::card(&t)
+            .child(ui::card_header(
+                Some((IconName::SquareTerminal, t.accent())),
+                "Chat & Terminal",
+                Some("Defaults synced across your devices.".into()),
+                &t,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_6()
+                    .child(
+                        ui::switch(
+                            "settings-show-thinking",
+                            self.show_thinking,
+                            "Show thinking blocks in chat",
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_thinking = !this.show_thinking;
+                            this.push_settings(cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::switch(
+                            "settings-mirror-status",
+                            ind.mirror_status,
+                            "Mirror agent's own status & tips",
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.indicator.mirror_status = !this.indicator.mirror_status;
+                            crate::indicator::save_settings(&this.indicator);
+                            this.push_settings(cx);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(ui::field(
+                        "Integrated shell dock",
+                        ui::segmented_track(&t)
+                            .child(
+                                ui::segment(
+                                    "settings-shell-bottom",
+                                    Some(IconName::PanelBottom),
+                                    "Bottom",
+                                    self.shell_dock == crate::app::ShellDock::Bottom,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_shell_dock(crate::app::ShellDock::Bottom, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::segment(
+                                    "settings-shell-right",
+                                    Some(IconName::PanelRight),
+                                    "Right",
+                                    self.shell_dock == crate::app::ShellDock::Right,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_shell_dock(crate::app::ShellDock::Right, cx);
+                                    },
+                                )),
+                            ),
+                        &t,
+                    ))
+                    .child(
+                        ui::button(
+                            "settings-open-shortcuts",
+                            Some(IconName::Keyboard),
+                            "Keyboard shortcuts",
+                            Btn::Secondary,
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_shortcuts_modal = true;
+                            cx.notify();
+                        })),
+                    ),
+            );
+
         div()
             .size_full()
             .flex()
@@ -1382,9 +1792,10 @@ impl ClanmanApp {
                     page_column()
                         .child(ui::page_header(
                             "Settings",
-                            "Appearance, chat, connection and app info.",
+                            "Sync, appearance, chat, terminal, connection and app info.",
                             &t,
                         ))
+                        .child(sync_status_card)
                         .child(
                             ui::card(&t)
                                 .child(ui::card_header(
@@ -1395,6 +1806,7 @@ impl ClanmanApp {
                                 ))
                                 .child(themes),
                         )
+                        .child(chat_term_card)
                         .child(indicator_card)
                         .child(connection_card)
                         .child(about_card),

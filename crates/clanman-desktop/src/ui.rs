@@ -239,7 +239,7 @@ pub fn code_chip(text: impl Into<SharedString>, t: &ThemePalette) -> Div {
         .rounded(px(5.0))
         .bg(t.surface())
         .border_1()
-        .border_color(t.border())
+        .border_color(t.border_card())
         .font_family(mono())
         .text_xs()
         .text_color(t.text_muted())
@@ -247,6 +247,63 @@ pub fn code_chip(text: impl Into<SharedString>, t: &ThemePalette) -> Div {
         .overflow_hidden()
         .text_ellipsis()
         .child(text.into())
+}
+
+/// Borderless monospace context chip (path / branch in toolbars per design-system.md).
+pub fn mono_chip(
+    leading: Option<IconName>,
+    text: impl Into<SharedString>,
+    t: &ThemePalette,
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_family(mono())
+        .text_xs()
+        .text_color(t.text_muted())
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .when_some(leading, |el, name| {
+            el.child(icon(name, 12.0, t.text_faint()))
+        })
+        .child(text.into())
+}
+
+/// Crisp keyboard shortcut hint badge ("Ctrl+K", "esc", "⏎").
+pub fn kbd(label: impl Into<SharedString>, t: &ThemePalette) -> Div {
+    div()
+        .flex_none()
+        .h(px(19.0))
+        .px_1p5()
+        .rounded(px(4.0))
+        .bg(t.elevated())
+        .border_1()
+        .border_color(t.border_card())
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(mono())
+        .text_color(t.text_faint())
+        .text_size(px(10.5))
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+/// Subtle 1px horizontal hairline divider (`border @ 50%`).
+pub fn hairline(t: &ThemePalette) -> Div {
+    div().w_full().h_px().bg(t.border_hairline())
+}
+
+/// Platform modifier display prefix (`⌘` on macOS, `Ctrl+` elsewhere).
+pub fn mod_key(suffix: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{suffix}")
+    } else {
+        format!("Ctrl+{suffix}")
+    }
 }
 
 // ---------------------------------------------------------------------------------------

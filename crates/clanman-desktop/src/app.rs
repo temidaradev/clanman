@@ -112,6 +112,31 @@ pub const SHELL_PANEL_W: f32 = 460.0;
 const SETTINGS_PULL_EVERY: Duration = Duration::from_secs(60);
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteMode {
+    Root,
+    Themes,
+    Hosts,
+    Subagents,
+    ContinueOn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeTarget {
+    Inspector,
+    ShellBottom,
+    ShellRight,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatchComment {
+    pub id: u64,
+    pub file: String,
+    pub line: usize,
+    pub snippet: String,
+    pub text: String,
+}
+
 pub struct AttachFailure {
     pub session_id: Uuid,
     pub tmux_session: String,
@@ -244,6 +269,55 @@ pub struct ClanmanApp {
     pub spawn_harness: HarnessKind,
     pub input_spawn_title: Entity<TextInput>,
     pub input_spawn_task: Entity<TextInput>,
+    pub input_orch_msg: Entity<TextInput>,
+    pub orch_msg_target: Option<Uuid>,
+
+    // Command palette & shortcuts modal
+    pub show_command_palette: bool,
+    pub focus_palette_input: bool,
+    pub palette_mode: PaletteMode,
+    pub palette_highlighted: usize,
+    pub palette_recents: Vec<String>,
+    pub input_palette: Entity<TextInput>,
+    pub show_shortcuts_modal: bool,
+
+    // Live model & agent picker
+    pub model_catalog: Option<clanman_protocol::ModelCatalog>,
+    pub model_catalog_loading: bool,
+    pub show_model_picker: bool,
+    pub focus_model_picker_input: bool,
+    pub model_picker_custom: bool,
+    pub model_picker_highlighted: usize,
+    pub input_model_search: Entity<TextInput>,
+
+    // Inline patch review comments
+    pub patch_comments: Vec<PatchComment>,
+    pub next_patch_comment_id: u64,
+    pub commenting_patch_line: Option<(String, usize, String)>,
+    pub focus_patch_comment_input: bool,
+    pub input_patch_comment: Entity<TextInput>,
+
+    // Sidebar & session UX
+    pub sidebar_open: bool,
+    pub collapsed_projects: std::collections::HashSet<String>,
+    pub renaming_session_id: Option<Uuid>,
+    pub focus_rename_input: bool,
+    pub input_rename_session: Entity<TextInput>,
+    pub seen_session_activity: std::collections::HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+
+    // Chat & composer UX
+    pub prompt_history: Vec<String>,
+    pub prompt_history_idx: Option<usize>,
+    pub expanded_tool_items: std::collections::HashSet<String>,
+
+    // Resizable panels & Inspector filters
+    pub inspector_width: f32,
+    pub shell_height: f32,
+    pub shell_width: f32,
+    pub resizing_panel: Option<ResizeTarget>,
+    pub usage_show_inactive: bool,
+    pub input_diff_filter: Entity<TextInput>,
+    pub input_cliproxy_model_filter: Entity<TextInput>,
 }
 
 impl ClanmanApp {
@@ -323,12 +397,42 @@ impl ClanmanApp {
             cx.new(|cx| TextInput::new("in-spawn-title", "Agent title (e.g. Backend API)", "", cx));
         let input_spawn_task =
             cx.new(|cx| TextInput::new("in-spawn-task", "Task prompt for child agent...", "", cx));
-        let input_sidebar_search =
-            cx.new(|cx| TextInput::new("in-sidebar-search", "Search sessions", "", cx));
+        let input_sidebar_search = cx.new(|cx| {
+            TextInput::new("in-sidebar-search", "Search sessions", "", cx).borderless(true)
+        });
         let input_chat_prompt = cx.new(|cx| {
             TextInput::new("in-chat-prompt", "Ask your agent anything…", "", cx)
                 .borderless(true)
                 .multiline(true)
+        });
+        let input_palette = cx.new(|cx| {
+            TextInput::new("in-palette", "Jump to session or run a command…", "", cx)
+                .borderless(true)
+        });
+        let input_model_search = cx.new(|cx| {
+            TextInput::new("in-model-search", "Search models or agents…", "", cx).borderless(true)
+        });
+        let input_patch_comment = cx.new(|cx| {
+            TextInput::new(
+                "in-patch-comment",
+                "Add review comment for this line…",
+                "",
+                cx,
+            )
+        });
+        let input_rename_session =
+            cx.new(|cx| TextInput::new("in-rename-session", "Session name", "", cx));
+        let input_diff_filter =
+            cx.new(|cx| TextInput::new("in-diff-filter", "Filter changed files…", "", cx));
+        let input_cliproxy_model_filter =
+            cx.new(|cx| TextInput::new("in-cp-model-filter", "Filter discovered models…", "", cx));
+        let input_orch_msg = cx.new(|cx| {
+            TextInput::new(
+                "in-orch-msg",
+                "Send a direct message to selected agent…",
+                "",
+                cx,
+            )
         });
         let root_focus = cx.focus_handle();
 
@@ -435,6 +539,43 @@ impl ClanmanApp {
             spawn_harness: HarnessKind::Codex,
             input_spawn_title,
             input_spawn_task,
+            input_orch_msg,
+            orch_msg_target: None,
+            show_command_palette: false,
+            focus_palette_input: false,
+            palette_mode: PaletteMode::Root,
+            palette_highlighted: 0,
+            palette_recents: Vec::new(),
+            input_palette,
+            show_shortcuts_modal: false,
+            model_catalog: None,
+            model_catalog_loading: false,
+            show_model_picker: false,
+            focus_model_picker_input: false,
+            model_picker_custom: false,
+            model_picker_highlighted: 0,
+            input_model_search,
+            patch_comments: Vec::new(),
+            next_patch_comment_id: 1,
+            commenting_patch_line: None,
+            focus_patch_comment_input: false,
+            input_patch_comment,
+            sidebar_open: true,
+            collapsed_projects: Default::default(),
+            renaming_session_id: None,
+            focus_rename_input: false,
+            input_rename_session,
+            seen_session_activity: Default::default(),
+            prompt_history: Vec::new(),
+            prompt_history_idx: None,
+            expanded_tool_items: Default::default(),
+            inspector_width: INSPECTOR_W,
+            shell_height: SHELL_PANEL_H,
+            shell_width: SHELL_PANEL_W,
+            resizing_panel: None,
+            usage_show_inactive: false,
+            input_diff_filter,
+            input_cliproxy_model_filter,
         };
 
         app.ensure_daemon_and_refresh(cx);
@@ -779,6 +920,368 @@ impl ClanmanApp {
         cx.notify();
     }
 
+    /// Restart the session's integrated shell (closes and opens a fresh one).
+    pub fn restart_shell(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        self.shell_terminal = None;
+        let client = self.client.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt.spawn(async move { client.close_shell(sid).await }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell_open && app.selected_session_id == Some(sid) {
+                    app.connect_shell(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- Command palette & Model picker -----------------------------------------------------
+
+    pub fn open_command_palette(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
+        self.show_model_picker = false;
+        self.show_shortcuts_modal = false;
+        self.show_theme_menu = false;
+        self.show_host_menu = false;
+        self.handoff_menu_for = None;
+        self.palette_mode = mode;
+        self.palette_highlighted = 0;
+        self.input_palette.update(cx, |i, cx| i.set_value("", cx));
+        self.show_command_palette = true;
+        self.focus_palette_input = true;
+        if matches!(mode, PaletteMode::Hosts | PaletteMode::ContinueOn) {
+            self.refresh_hosts(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.show_command_palette = false;
+        self.palette_mode = PaletteMode::Root;
+        self.palette_highlighted = 0;
+        cx.notify();
+    }
+
+    pub fn open_model_picker(&mut self, cx: &mut Context<Self>) {
+        if self.selected_session_id.is_none() {
+            return;
+        }
+        self.show_command_palette = false;
+        self.show_shortcuts_modal = false;
+        self.model_picker_custom = false;
+        self.model_picker_highlighted = 0;
+        self.input_model_search
+            .update(cx, |i, cx| i.set_value("", cx));
+        self.show_model_picker = true;
+        self.focus_model_picker_input = true;
+        self.fetch_model_catalog(cx);
+        cx.notify();
+    }
+
+    pub fn close_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.show_model_picker = false;
+        self.model_picker_custom = false;
+        cx.notify();
+    }
+
+    pub fn fetch_model_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.model_catalog_loading {
+            return;
+        }
+        let epoch = self.host_epoch;
+        self.model_catalog_loading = true;
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { client.list_models().await }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                app.model_catalog_loading = false;
+                if let Ok(Ok(cat)) = res {
+                    app.model_catalog = Some(cat);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Optimistically switch a session's harness/profile/model, rolling back on error.
+    pub fn apply_session_model(
+        &mut self,
+        session_id: Uuid,
+        harness: Option<HarnessKind>,
+        profile_id: String,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.sessions.iter().find(|s| s.id == session_id).map(|s| {
+            (
+                s.harness.clone(),
+                s.profile_id.clone(),
+                s.model_override.clone(),
+            )
+        });
+        let req = UpdateSessionRequest {
+            harness: harness.clone(),
+            profile_id: Some(profile_id.clone()),
+            model_override: Some(model.clone().unwrap_or_default()),
+            ..Default::default()
+        };
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            if let Some(h) = harness {
+                s.harness = h;
+            }
+            s.profile_id = Some(profile_id);
+            s.model_override = model.clone();
+        }
+        let label = model.unwrap_or_else(|| "Default".into());
+        self.set_banner(format!("Switched model → {label}"), false);
+        cx.notify();
+
+        let epoch = self.host_epoch;
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.update_session(session_id, &req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(Ok(updated)) => {
+                        if let Some(s) = app.sessions.iter_mut().find(|s| s.id == session_id) {
+                            *s = updated;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let Some((old_h, old_p, old_m)) = prev
+                            && let Some(s) = app.sessions.iter_mut().find(|s| s.id == session_id)
+                        {
+                            s.harness = old_h;
+                            s.profile_id = old_p;
+                            s.model_override = old_m;
+                        }
+                        app.set_banner(format!("Couldn't switch model: {e}"), true);
+                    }
+                    Err(e) => {
+                        if let Some((old_h, old_p, old_m)) = prev
+                            && let Some(s) = app.sessions.iter_mut().find(|s| s.id == session_id)
+                        {
+                            s.harness = old_h;
+                            s.profile_id = old_p;
+                            s.model_override = old_m;
+                        }
+                        app.set_banner(format!("Couldn't switch model: {e}"), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Session rename & quick actions -----------------------------------------------------
+
+    pub fn start_rename_session(&mut self, session: &Session, cx: &mut Context<Self>) {
+        self.renaming_session_id = Some(session.id);
+        self.focus_rename_input = true;
+        let name = session.name.clone();
+        self.input_rename_session
+            .update(cx, |i, cx| i.set_value(name, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_rename_session(&mut self, cx: &mut Context<Self>) {
+        self.renaming_session_id = None;
+        cx.notify();
+    }
+
+    pub fn commit_rename_session(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming_session_id.take() else {
+            return;
+        };
+        let new_name = self
+            .input_rename_session
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            s.name = new_name.clone();
+        }
+        cx.notify();
+        let req = UpdateSessionRequest {
+            name: Some(new_name),
+            ..Default::default()
+        };
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.update_session(id, &req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !matches!(res, Ok(Ok(_))) {
+                    app.set_banner("Couldn't rename the session.", true);
+                }
+                app.refresh_all(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Open New Session modal pre-filled with a specific workspace folder.
+    pub fn open_new_session_in(&mut self, workspace: String, cx: &mut Context<Self>) {
+        self.input_workspace
+            .update(cx, |i, cx| i.set_value(workspace, cx));
+        self.open_new_session(cx);
+    }
+
+    /// Send Escape + Ctrl-C interrupt to stop an in-flight turn.
+    pub fn interrupt_active_session(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_session_id else {
+            return;
+        };
+        self.sync_working(false, cx);
+        self.set_banner("Sent interrupt signal to session.", false);
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.send_keys(id, "Escape", false).await })
+                .await;
+            if let Ok(Err(e)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_banner(format!("Interrupt failed: {e}"), true);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- Inline patch review comments -------------------------------------------------------
+
+    pub fn begin_patch_comment(
+        &mut self,
+        file: String,
+        line: usize,
+        snippet: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.commenting_patch_line = Some((file, line, snippet));
+        self.focus_patch_comment_input = true;
+        self.input_patch_comment
+            .update(cx, |i, cx| i.set_value("", cx));
+        cx.notify();
+    }
+
+    pub fn commit_patch_comment(&mut self, cx: &mut Context<Self>) {
+        let Some((file, line, snippet)) = self.commenting_patch_line.take() else {
+            return;
+        };
+        let text = self.input_patch_comment.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            cx.notify();
+            return;
+        }
+        let id = self.next_patch_comment_id;
+        self.next_patch_comment_id += 1;
+        self.patch_comments.push(PatchComment {
+            id,
+            file,
+            line,
+            snippet,
+            text,
+        });
+        self.input_patch_comment
+            .update(cx, |i, cx| i.set_value("", cx));
+        cx.notify();
+    }
+
+    pub fn remove_patch_comment(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.patch_comments.retain(|c| c.id != id);
+        cx.notify();
+    }
+
+    /// Select a different orchestration mission in the Orchestration tab.
+    pub fn select_orchestration(&mut self, orch_id: Uuid, cx: &mut Context<Self>) {
+        let epoch = self.host_epoch;
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.get_orchestration(orch_id).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                if let Ok(Ok(detail)) = res {
+                    app.selected_orch = Some(detail);
+                    app.orch_msg_target = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send a direct message to a node inside the active orchestration.
+    pub fn send_orch_message_from_form(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &self.selected_orch else {
+            return;
+        };
+        let body = self.input_orch_msg.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let orch_id = detail.orchestration.id;
+        let to_session = self
+            .orch_msg_target
+            .unwrap_or(detail.orchestration.god_session_id);
+        let req = clanman_protocol::SendAgentMessageRequest {
+            from_session_id: None,
+            to_session_id: to_session,
+            content: body,
+            inject_to_tmux: true,
+        };
+        self.input_orch_msg.update(cx, |i, cx| i.set_value("", cx));
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.send_agent_message(orch_id, &req).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(_)) => {
+                        app.set_banner("Delivered message to agent.", false);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Message failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Task error: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn set_shell_dock(&mut self, dock: ShellDock, cx: &mut Context<Self>) {
         if self.shell_dock != dock {
             self.shell_dock = dock;
@@ -1076,6 +1579,8 @@ impl ClanmanApp {
     pub fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
         let changed = self.selected_session_id != Some(session.id);
         self.selected_session_id = Some(session.id);
+        self.seen_session_activity
+            .insert(session.id, session.last_activity_at);
         self.input_harness_reply
             .update(cx, |field, cx| field.set_value("", cx));
         self.confirming_end_session = None;
@@ -1088,7 +1593,11 @@ impl ClanmanApp {
                 self.connect_shell(cx);
             }
             self.pending_attachments.clear();
+            self.patch_comments.clear();
+            self.commenting_patch_line = None;
+            self.prompt_history_idx = None;
             self.chat_expanded.clear();
+            self.expanded_tool_items.clear();
             self.chat_seen_turns.set(0);
             self.chat_seen_last_len.set(0);
             self.subagents.clear();
@@ -1403,6 +1912,12 @@ impl ClanmanApp {
         self.viewing_subagent = None;
         self.subagent_chat = None;
         self.pending_attachments.clear();
+        self.patch_comments.clear();
+        self.commenting_patch_line = None;
+        self.model_catalog = None;
+        self.show_model_picker = false;
+        self.show_command_palette = false;
+        self.renaming_session_id = None;
         self.confirming_end_session = None;
         self.handoff_menu_for = None;
         self.pairing = None;
@@ -1528,7 +2043,7 @@ impl ClanmanApp {
         if self.sending_prompt {
             return;
         }
-        let prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
+        let raw_prompt = self.input_chat_prompt.read(cx).value().trim().to_string();
         if self.sessions.iter().any(|s| {
             s.id == session_id
                 && matches!(
@@ -1558,12 +2073,36 @@ impl ClanmanApp {
                 _ => None,
             })
             .collect();
-        if prompt.is_empty() && attachments.is_empty() {
+        if raw_prompt.is_empty() && attachments.is_empty() && self.patch_comments.is_empty() {
             return;
         }
+        let comments_backup = std::mem::take(&mut self.patch_comments);
+        let prompt = if comments_backup.is_empty() {
+            raw_prompt.clone()
+        } else {
+            let mut lines = vec!["Review comments on the current diff:".to_string()];
+            for c in &comments_backup {
+                lines.push(format!("- `{}:{}`: {}", c.file, c.line, c.text));
+                if !c.snippet.trim().is_empty() {
+                    lines.push(format!("  `{}`", c.snippet.trim()));
+                }
+            }
+            if !raw_prompt.is_empty() {
+                lines.push(String::new());
+                lines.push(raw_prompt.clone());
+            }
+            lines.join("\n")
+        };
+        if !raw_prompt.is_empty() && self.prompt_history.last() != Some(&raw_prompt) {
+            self.prompt_history.push(raw_prompt.clone());
+            if self.prompt_history.len() > 50 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.prompt_history_idx = None;
         self.sending_prompt = true;
         let epoch = self.host_epoch;
-        let draft_backup = prompt.clone();
+        let draft_backup = raw_prompt;
         let attachments_backup = std::mem::take(&mut self.pending_attachments);
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
@@ -1601,6 +2140,9 @@ impl ClanmanApp {
                             {
                                 app.pending_attachments = attachments_backup;
                             }
+                            if app.patch_comments.is_empty() && !comments_backup.is_empty() {
+                                app.patch_comments = comments_backup;
+                            }
                         }
                         app.set_banner(format!("Send prompt failed: {e}"), true);
                     }
@@ -1616,6 +2158,9 @@ impl ClanmanApp {
                             if app.pending_attachments.is_empty() && !attachments_backup.is_empty()
                             {
                                 app.pending_attachments = attachments_backup;
+                            }
+                            if app.patch_comments.is_empty() && !comments_backup.is_empty() {
+                                app.patch_comments = comments_backup;
                             }
                         }
                         app.set_banner(format!("Task error: {e}"), true);
@@ -2691,13 +3236,36 @@ impl Render for ClanmanApp {
             let handle = self.input_workspace.read(cx).focus_handle();
             window.focus(&handle, cx);
         }
-        // Dynamically resize the active PTY to match the actual available terminal pane bounds!
-        // Size the PTY to the terminal pane: window minus sidebar, inspector, toolbar
-        // and (when visible) the end-session confirmation strip. The composer and
-        // toasts are overlays, so they never steal terminal rows.
+        if std::mem::take(&mut self.focus_palette_input) && self.show_command_palette {
+            let handle = self.input_palette.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        }
+        if std::mem::take(&mut self.focus_model_picker_input) && self.show_model_picker {
+            let handle = self.input_model_search.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        }
+        if std::mem::take(&mut self.focus_rename_input) && self.renaming_session_id.is_some() {
+            let handle = self.input_rename_session.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        }
+        if std::mem::take(&mut self.focus_patch_comment_input)
+            && self.commenting_patch_line.is_some()
+        {
+            let handle = self.input_patch_comment.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        }
+        // Keep the selected session marked as read as new activity arrives.
+        if let Some(sid) = self.selected_session_id
+            && let Some(s) = self.sessions.iter().find(|s| s.id == sid)
+        {
+            self.seen_session_activity.insert(sid, s.last_activity_at);
+        }
+
+        // Dynamically resize the active PTY to match the actual available terminal pane bounds.
         let vp = window.viewport_size();
+        let sidebar_w = if self.sidebar_open { SIDEBAR_W } else { 0.0 };
         let inspector_w = if self.inspector_open {
-            INSPECTOR_W
+            self.inspector_width
         } else {
             0.0
         };
@@ -2706,12 +3274,17 @@ impl Render for ClanmanApp {
         } else {
             0.0
         };
-        let full_w = (f32::from(vp.width) - SIDEBAR_W - inspector_w).max(320.0);
-        let full_h = (f32::from(vp.height) - TOOLBAR_H - confirm_h).max(220.0);
+        let reconnect_h = if !self.daemon_online && self.active_host.is_some() {
+            40.0
+        } else {
+            0.0
+        };
+        let full_w = (f32::from(vp.width) - sidebar_w - inspector_w).max(320.0);
+        let full_h = (f32::from(vp.height) - TOOLBAR_H - confirm_h - reconnect_h).max(220.0);
         let shell_shown = self.shell_open && self.shell_terminal.is_some();
         let (pane_w, pane_h) = match (shell_shown, self.shell_dock) {
-            (true, ShellDock::Bottom) => (full_w, (full_h - SHELL_PANEL_H).max(160.0)),
-            (true, ShellDock::Right) => ((full_w - SHELL_PANEL_W).max(260.0), full_h),
+            (true, ShellDock::Bottom) => (full_w, (full_h - self.shell_height).max(160.0)),
+            (true, ShellDock::Right) => ((full_w - self.shell_width).max(260.0), full_h),
             (false, _) => (full_w, full_h),
         };
 
@@ -2720,13 +3293,20 @@ impl Render for ClanmanApp {
         }
         if let Some(term) = &self.shell_terminal {
             let (w, h) = match self.shell_dock {
-                ShellDock::Bottom => (full_w, SHELL_PANEL_H - 32.0),
-                ShellDock::Right => (SHELL_PANEL_W, full_h - 32.0),
+                ShellDock::Bottom => (full_w, (self.shell_height - 34.0).max(80.0)),
+                ShellDock::Right => (self.shell_width, (full_h - 34.0).max(80.0)),
             };
             term.update(cx, |t, _| t.resize_for_pane(w, h));
         }
 
         let t = self.theme.palette();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let modal_open = self.show_new_session_panel
+            || self.show_command_palette
+            || self.show_model_picker
+            || self.show_shortcuts_modal;
+
         div()
             .id("clanman-root")
             .track_focus(&self.root_focus)
@@ -2736,16 +3316,88 @@ impl Render for ClanmanApp {
             .bg(t.canvas())
             .text_color(t.text())
             .text_sm()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                // App shortcuts on the platform modifier (⌘ on macOS, Ctrl elsewhere).
-                // Skip global shortcuts while the New Session modal is open.
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let Some(target) = this.resizing_panel else {
+                    return;
+                };
+                match target {
+                    ResizeTarget::Inspector => {
+                        let mx = f32::from(ev.position.x);
+                        this.inspector_width = (vp_w - mx).clamp(280.0, 660.0);
+                    }
+                    ResizeTarget::ShellBottom => {
+                        let my = f32::from(ev.position.y);
+                        this.shell_height = (vp_h - my).clamp(140.0, (vp_h * 0.65).max(220.0));
+                    }
+                    ResizeTarget::ShellRight => {
+                        let mx = f32::from(ev.position.x);
+                        let right_edge = vp_w
+                            - if this.inspector_open {
+                                this.inspector_width
+                            } else {
+                                0.0
+                            };
+                        this.shell_width = (right_edge - mx).clamp(260.0, 760.0);
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_panel.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_panel.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
-                if m.secondary(cx) && !this.show_new_session_panel {
+                // Ctrl/Cmd+K always toggles the Command Palette (unless New Session is open).
+                if m.secondary(cx)
+                    && !m.alt
+                    && ev.keystroke.key.eq_ignore_ascii_case("k")
+                    && !this.show_new_session_panel
+                {
+                    if this.show_command_palette {
+                        this.close_command_palette(cx);
+                    } else {
+                        this.open_command_palette(PaletteMode::Root, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+
+                // F2 starts inline rename for the selected session.
+                if ev.keystroke.key == "f2"
+                    && !modal_open
+                    && !m.modified()
+                    && let Some(s) = this
+                        .selected_session_id
+                        .and_then(|id| this.sessions.iter().find(|s| s.id == id))
+                        .cloned()
+                {
+                    this.sidebar_open = true;
+                    this.start_rename_session(&s, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+
+                // App shortcuts on the platform modifier (⌘ on macOS, Ctrl elsewhere).
+                if m.secondary(cx) && !modal_open {
                     let raw_key = ev.keystroke.key.as_str();
                     // Normalize shifted punctuation/digits reported on Linux/X11/Wayland.
                     let key_owned = match raw_key {
                         "~" => "`".to_string(),
                         "<" => ",".to_string(),
+                        "?" => "/".to_string(),
                         "!" => "1".to_string(),
                         "@" => "2".to_string(),
                         "#" => "3".to_string(),
@@ -2762,7 +3414,7 @@ impl Render for ClanmanApp {
                     // terminal keeps plain Ctrl+letter for the program it runs.
                     let shift_alias = !cfg!(target_os = "macos")
                         && m.shift
-                        && (matches!(key, "n" | "," | "r" | "`" | "j" | "f")
+                        && (matches!(key, "n" | "," | "r" | "`" | "j" | "f" | "b" | "/")
                             || (key.len() == 1 && ("1"..="9").contains(&key)));
                     let shift = m.shift && !shift_alias;
                     let handled = match (key, shift, m.alt) {
@@ -2771,7 +3423,16 @@ impl Render for ClanmanApp {
                             this.open_new_session(cx);
                             true
                         }
+                        ("b", false, false) => {
+                            this.sidebar_open = !this.sidebar_open;
+                            true
+                        }
+                        ("/", false, false) => {
+                            this.show_shortcuts_modal = !this.show_shortcuts_modal;
+                            true
+                        }
                         ("f", false, false) => {
+                            this.sidebar_open = true;
                             let fh = this.input_sidebar_search.read(cx).focus_handle();
                             window.focus(&fh, cx);
                             true
@@ -2792,6 +3453,10 @@ impl Render for ClanmanApp {
                                 let fh = term.read(cx).focus_handle();
                                 window.focus(&fh, cx);
                             }
+                            true
+                        }
+                        ("m", true, false) => {
+                            this.open_model_picker(cx);
                             true
                         }
                         ("t", true, false) => {
@@ -2874,21 +3539,31 @@ impl Render for ClanmanApp {
                 }
                 if ev.keystroke.key == "escape"
                     && (this.show_new_session_panel
+                        || this.show_command_palette
+                        || this.show_model_picker
+                        || this.show_shortcuts_modal
                         || this.show_theme_menu
                         || this.show_host_menu
                         || this.handoff_menu_for.is_some()
-                        || this.confirming_end_session.is_some())
+                        || this.confirming_end_session.is_some()
+                        || this.renaming_session_id.is_some()
+                        || this.commenting_patch_line.is_some())
                 {
                     this.show_new_session_panel = false;
+                    this.show_command_palette = false;
+                    this.show_model_picker = false;
+                    this.show_shortcuts_modal = false;
                     this.show_theme_menu = false;
                     this.show_host_menu = false;
                     this.handoff_menu_for = None;
                     this.confirming_end_session = None;
+                    this.renaming_session_id = None;
+                    this.commenting_patch_line = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
             }))
-            .child(self.render_sidebar(cx))
+            .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
             .child(
                 div()
                     .flex_1()
@@ -2897,10 +3572,95 @@ impl Render for ClanmanApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_center(cx)),
+                    .when_some(
+                        (!self.daemon_online)
+                            .then(|| self.active_host.clone())
+                            .flatten(),
+                        |el, host| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .h(px(40.0))
+                                    .px_4()
+                                    .bg(t.soft(t.yellow()))
+                                    .border_b_1()
+                                    .border_color(t.yellow().alpha(0.3))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(ui::icon(IconName::Unplug, 14.0, t.yellow()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text())
+                                            .child(format!("Can't reach {}.", host.hostname)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(t.text_muted())
+                                            .child("Retrying automatically…"),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "reconnect-use-local",
+                                            None,
+                                            "Use this machine",
+                                            ui::Btn::Ghost,
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.switch_host(None, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "reconnect-retry",
+                                            Some(IconName::RefreshCw),
+                                            "Reconnect",
+                                            ui::Btn::Secondary,
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_all(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(self.render_center(window, cx)),
             )
             .when(self.inspector_open, |el| {
-                el.child(self.render_inspector(cx))
+                let dragging = self.resizing_panel == Some(ResizeTarget::Inspector);
+                el.child(
+                    div()
+                        .id("inspector-resize-handle")
+                        .flex_none()
+                        .w(px(5.0))
+                        .h_full()
+                        .cursor_col_resize()
+                        .flex()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing_panel = Some(ResizeTarget::Inspector);
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().w_px().h_full().bg(if dragging {
+                            t.accent()
+                        } else {
+                            t.border_hairline()
+                        })),
+                )
+                .child(self.render_inspector(cx))
             })
             .when(self.show_host_menu, |el| {
                 el.child(self.render_host_menu(cx))
@@ -2910,6 +3670,15 @@ impl Render for ClanmanApp {
             })
             .when(self.show_new_session_panel, |el| {
                 el.child(self.render_new_session_modal(cx))
+            })
+            .when(self.show_model_picker, |el| {
+                el.child(self.render_model_picker(cx))
+            })
+            .when(self.show_command_palette, |el| {
+                el.child(self.render_command_palette(cx))
+            })
+            .when(self.show_shortcuts_modal, |el| {
+                el.child(self.render_shortcuts_modal(cx))
             })
             .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
                 el.child(

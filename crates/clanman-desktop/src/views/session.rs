@@ -5,14 +5,14 @@ use gpui_kit::*;
 
 use super::{harness_icon, short_path, status_color, status_label};
 use crate::app::{
-    ActiveTab, CONFIRM_BAR_H, ClanmanApp, SHELL_PANEL_H, SHELL_PANEL_W, SessionViewMode, ShellDock,
+    ActiveTab, CONFIRM_BAR_H, ClanmanApp, PaletteMode, ResizeTarget, SessionViewMode, ShellDock,
 };
 use crate::ui::{self, Btn};
 
 impl ClanmanApp {
-    pub fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_center(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.active_tab {
-            ActiveTab::Sessions => self.render_sessions_center(cx).into_any_element(),
+            ActiveTab::Sessions => self.render_sessions_center(window, cx).into_any_element(),
             ActiveTab::Orchestration => self.render_orchestration_view(cx).into_any_element(),
             ActiveTab::Agents => self.render_agents_view(cx).into_any_element(),
             ActiveTab::CliProxy => self.render_cliproxy_view(cx).into_any_element(),
@@ -35,6 +35,15 @@ impl ClanmanApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(!self.sidebar_open, |el| {
+                        el.child(
+                            ui::icon_button("expand-sidebar-page", IconName::PanelLeft, false, &t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(ui::icon(icon, 15.0, t.text_muted()))
                     .child(
                         div()
@@ -66,7 +75,7 @@ impl ClanmanApp {
         }))
     }
 
-    fn render_sessions_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sessions_center(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.palette();
         let selected = self
             .selected_session_id
@@ -83,10 +92,30 @@ impl ClanmanApp {
                     ui::toolbar(&t)
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text())
-                                .child("Sessions"),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!self.sidebar_open, |el| {
+                                    el.child(
+                                        ui::icon_button(
+                                            "expand-sidebar-empty",
+                                            IconName::PanelLeft,
+                                            false,
+                                            &t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_open = true;
+                                            cx.notify();
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text())
+                                        .child("Sessions"),
+                                ),
                         )
                         .child(ui::drag_area())
                         .child(self.inspector_toggle(cx)),
@@ -101,25 +130,55 @@ impl ClanmanApp {
                             ui::empty_state(
                                 IconName::SquareTerminal,
                                 "No session selected",
-                                "Pick a session from the sidebar, or start a new agent in a persistent tmux session.",
+                                "Pick a session from the sidebar, launch a new agent, or press Ctrl+K to jump anywhere.",
                                 &t,
                             )
                             .child(
-                                ui::button(
-                                    "empty-new-session",
-                                    Some(IconName::Plus),
-                                    "New session",
-                                    Btn::Primary,
-                                    &t,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx))),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        ui::button(
+                                            "empty-new-session",
+                                            Some(IconName::Plus),
+                                            "New session",
+                                            Btn::Primary,
+                                            &t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_new_session(cx)
+                                        })),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "empty-cmd-palette",
+                                            Some(IconName::Search),
+                                            "Command palette",
+                                            Btn::Secondary,
+                                            &t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_command_palette(PaletteMode::Root, cx)
+                                        })),
+                                    ),
                             )
                         } else {
                             ui::empty_state(
                                 IconName::LoaderCircle,
                                 "Connecting to clanmand",
-                                "Starting the local daemon on :7420. This usually takes a second.",
+                                "Waiting for the local daemon on :7420. Run `clanmand` if it isn't installed as a service.",
                                 &t,
+                            )
+                            .child(
+                                ui::button(
+                                    "empty-retry-daemon",
+                                    Some(IconName::RefreshCw),
+                                    "Retry connection",
+                                    Btn::Secondary,
+                                    &t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))),
                             )
                         }),
                 )
@@ -147,9 +206,18 @@ impl ClanmanApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
                     .min_w_0()
                     .overflow_hidden()
+                    .when(!self.sidebar_open, |el| {
+                        el.child(
+                            ui::icon_button("expand-sidebar-sess", IconName::PanelLeft, false, &t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(ui::icon(harness_icon(&s.harness), 15.0, t.accent()))
                     .child(
                         div()
@@ -171,24 +239,20 @@ impl ClanmanApp {
                             .child(ui::status_dot(dot, halo))
                             .child(status_label(&s.status)),
                     )
+                    .child(self.render_model_chip("toolbar-model-chip", &s, true, cx))
                     .when_some(s.branch.clone(), |el, b| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(t.text_muted())
-                                .child(ui::icon(IconName::GitBranch, 12.0, t.text_faint()))
-                                .child(b),
-                        )
+                        el.child(ui::mono_chip(Some(IconName::GitBranch), b, &t))
                     })
                     .child(
                         div()
                             .id("copy-path-chip")
                             .cursor_pointer()
                             .min_w_0()
-                            .child(ui::code_chip(path, &t))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(5.0))
+                            .hover(move |st| st.bg(t.elevated()))
+                            .child(ui::mono_chip(Some(IconName::Folder), path.clone(), &t))
                             .on_click({
                                 let cmd = attach_cmd.clone();
                                 cx.listener(move |this, _, _, cx| {
@@ -421,7 +485,7 @@ impl ClanmanApp {
 
         // ---- Body ---------------------------------------------------------------------------
         let body = if is_chat {
-            self.render_chat_view(cx).into_any_element()
+            self.render_chat_view(window, cx).into_any_element()
         } else if let Some(fail) = &self.attach_failure {
             let retry_sid = fail.session_id;
             let retry_tmux = fail.tmux_session.clone();
@@ -530,7 +594,7 @@ impl ClanmanApp {
                 .into_any_element()
         };
 
-        let body = self.with_shell_panel(body, cx);
+        let body = self.with_shell_panel(body, path, cx);
         let handoff_menu =
             (self.handoff_menu_for == Some(sid)).then(|| self.render_handoff_menu(sid, cx));
         let moving = self.handing_off.clone();
@@ -564,8 +628,13 @@ impl ClanmanApp {
     }
 
     /// Wrap the session body with the integrated shell panel, docked below or to
-    /// the right (like VS Code's terminal panel).
-    fn with_shell_panel(&self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    /// the right (like VS Code's terminal panel), with a draggable resize handle.
+    fn with_shell_panel(
+        &self,
+        body: AnyElement,
+        folder_chip: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(term) = self.shell_terminal.clone().filter(|_| self.shell_open) else {
             return body;
         };
@@ -573,40 +642,52 @@ impl ClanmanApp {
         let dock = self.shell_dock;
         let header = div()
             .flex_none()
-            .h(px(32.0))
+            .h(px(34.0))
             .px_3()
+            .bg(t.canvas())
             .flex()
             .items_center()
             .gap_2()
             .border_b_1()
-            .border_color(t.border())
-            .child(ui::icon(IconName::SquareTerminal, 13.0, t.text_muted()))
+            .border_color(t.border_hairline())
+            .child(ui::icon(IconName::SquareTerminal, 13.0, t.text_faint()))
             .child(
                 div()
-                    .flex_1()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_muted())
-                    .child("Shell — runs in this session's folder"),
+                    .child("Shell"),
+            )
+            .child(div().flex_1().min_w_0().child(ui::mono_chip(
+                Some(IconName::Folder),
+                folder_chip,
+                &t,
+            )))
+            .child(
+                ui::icon_button("shell-restart", IconName::RefreshCw, false, &t)
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.restart_shell(cx))),
             )
             .child(
                 ui::icon_button(
-                    "shell-dock-bottom",
-                    IconName::PanelBottom,
-                    dock == ShellDock::Bottom,
+                    "shell-dock-toggle",
+                    if dock == ShellDock::Bottom {
+                        IconName::PanelRight
+                    } else {
+                        IconName::PanelBottom
+                    },
+                    false,
                     &t,
                 )
                 .size(px(22.0))
-                .on_click(cx.listener(|this, _, _, cx| this.set_shell_dock(ShellDock::Bottom, cx))),
-            )
-            .child(
-                ui::icon_button(
-                    "shell-dock-right",
-                    IconName::PanelRight,
-                    dock == ShellDock::Right,
-                    &t,
-                )
-                .size(px(22.0))
-                .on_click(cx.listener(|this, _, _, cx| this.set_shell_dock(ShellDock::Right, cx))),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = if dock == ShellDock::Bottom {
+                        ShellDock::Right
+                    } else {
+                        ShellDock::Bottom
+                    };
+                    this.set_shell_dock(next, cx);
+                })),
             )
             .child(
                 ui::icon_button("shell-kill", IconName::Trash, false, &t)
@@ -623,26 +704,77 @@ impl ClanmanApp {
             .flex()
             .flex_col()
             .bg(t.canvas())
-            .border_color(t.border())
             .child(header)
             .child(div().flex_1().min_h_0().overflow_hidden().child(term));
         match dock {
-            ShellDock::Bottom => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-                .child(panel.h(px(SHELL_PANEL_H)).border_t_1())
-                .into_any_element(),
-            ShellDock::Right => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_row()
-                .child(div().flex_1().min_w_0().flex().flex_col().child(body))
-                .child(panel.w(px(SHELL_PANEL_W)).border_l_1())
-                .into_any_element(),
+            ShellDock::Bottom => {
+                let dragging = self.resizing_panel == Some(ResizeTarget::ShellBottom);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+                    .child(
+                        div()
+                            .id("shell-resize-bottom")
+                            .flex_none()
+                            .w_full()
+                            .h(px(7.0))
+                            .bg(t.canvas())
+                            .cursor_row_resize()
+                            .flex()
+                            .items_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.resizing_panel = Some(ResizeTarget::ShellBottom);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().w_full().h_px().bg(if dragging {
+                                t.accent()
+                            } else {
+                                t.border_card()
+                            })),
+                    )
+                    .child(panel.h(px(self.shell_height)))
+                    .into_any_element()
+            }
+            ShellDock::Right => {
+                let dragging = self.resizing_panel == Some(ResizeTarget::ShellRight);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(body))
+                    .child(
+                        div()
+                            .id("shell-resize-right")
+                            .flex_none()
+                            .h_full()
+                            .w(px(7.0))
+                            .bg(t.canvas())
+                            .cursor_col_resize()
+                            .flex()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.resizing_panel = Some(ResizeTarget::ShellRight);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().h_full().w_px().bg(if dragging {
+                                t.accent()
+                            } else {
+                                t.border_card()
+                            })),
+                    )
+                    .child(panel.w(px(self.shell_width)))
+                    .into_any_element()
+            }
         }
     }
 

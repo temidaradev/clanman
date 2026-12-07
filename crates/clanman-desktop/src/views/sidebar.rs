@@ -4,8 +4,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 
-use super::{project_label, status_color};
-use crate::app::{ActiveTab, ClanmanApp, SIDEBAR_W};
+use super::{project_label, relative_time, status_color};
+use crate::app::{ActiveTab, ClanmanApp, PaletteMode, SIDEBAR_W};
 use crate::theme::ThemeKind;
 use crate::ui::{self, TOOLBAR_H, TRAFFIC_LIGHT_PAD};
 
@@ -23,14 +23,11 @@ impl ClanmanApp {
             .iter()
             .filter(|s| !s.archived && matches!(s.status, SessionStatus::NeedsAttention { .. }))
             .count();
+        let active_count = self.sessions.iter().filter(|s| !s.archived).count();
 
         // ---- Session groups --------------------------------------------------------------
-        let query = self
-            .input_sidebar_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let raw_query = self.input_sidebar_search.read(cx).value().to_string();
+        let query = raw_query.trim().to_lowercase();
         let matches_query = |s: &Session| {
             query.is_empty()
                 || [
@@ -46,193 +43,285 @@ impl ClanmanApp {
         let mut sorted: Vec<&Session> = self.sessions.iter().filter(|s| matches_query(s)).collect();
         sorted.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
 
-        let mut attention: Vec<Session> = Vec::new();
-        let mut pinned: Vec<Session> = Vec::new();
-        let mut archived: Vec<Session> = Vec::new();
-        let mut by_project: BTreeMap<String, Vec<Session>> = BTreeMap::new();
-        for s in sorted {
-            if s.archived {
-                archived.push(s.clone());
-            } else if matches!(s.status, SessionStatus::NeedsAttention { .. }) {
-                attention.push(s.clone());
-            } else if s.pinned {
-                pinned.push(s.clone());
-            } else {
-                by_project
-                    .entry(project_label(&s.workspace_path))
-                    .or_default()
-                    .push(s.clone());
-            }
-        }
-
         let mut groups: Vec<AnyElement> = Vec::new();
-        if !attention.is_empty() {
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(ui::icon(IconName::Bell, 12.0, t.yellow()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.yellow())
-                                    .child("Needs attention"),
-                            ),
-                    )
-                    .children(
-                        attention
-                            .into_iter()
-                            .map(|s| self.session_row(s, cx).into_any_element()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if !pinned.is_empty() {
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(ui::icon(IconName::Pin, 12.0, t.text_faint()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_faint())
-                                    .child("Pinned"),
-                            ),
-                    )
-                    .children(
-                        pinned
-                            .into_iter()
-                            .map(|s| self.session_row(s, cx).into_any_element()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        for (project, list) in by_project {
-            let count = list.len();
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(ui::icon(IconName::Folder, 12.0, t.text_faint()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_faint())
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(project),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_faint())
-                                    .child(count.to_string()),
-                            ),
-                    )
-                    .children(
-                        list.into_iter()
-                            .map(|s| self.session_row(s, cx).into_any_element()),
-                    )
-                    .into_any_element(),
-            );
-        }
+        if !query.is_empty() {
+            // Flat Results list while searching (design-system.md).
+            if !sorted.is_empty() {
+                let count = sorted.len();
+                groups.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(ui::section_label("Results", &t))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.text_faint())
+                                        .child(count.to_string()),
+                                ),
+                        )
+                        .children(
+                            sorted
+                                .into_iter()
+                                .cloned()
+                                .map(|s| self.session_row(s, cx).into_any_element()),
+                        )
+                        .into_any_element(),
+                );
+            }
+        } else {
+            let mut attention: Vec<Session> = Vec::new();
+            let mut pinned: Vec<Session> = Vec::new();
+            let mut archived: Vec<Session> = Vec::new();
+            let mut by_project: BTreeMap<String, (String, Vec<Session>)> = BTreeMap::new();
+            for s in sorted {
+                if s.archived {
+                    archived.push(s.clone());
+                } else if matches!(s.status, SessionStatus::NeedsAttention { .. }) {
+                    attention.push(s.clone());
+                } else if s.pinned {
+                    pinned.push(s.clone());
+                } else {
+                    let label = project_label(&s.workspace_path);
+                    by_project
+                        .entry(label)
+                        .or_insert_with(|| (s.workspace_path.clone(), Vec::new()))
+                        .1
+                        .push(s.clone());
+                }
+            }
 
-        if !archived.is_empty() {
-            let n = archived.len();
-            let open = self.show_archived;
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .child(
-                        div()
-                            .id("archived-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.surface()))
-                            .child(ui::icon(
-                                if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                12.0,
-                                t.text_faint(),
-                            ))
-                            .child(ui::icon(IconName::Archive, 12.0, t.text_faint()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_faint())
-                                    .child("Archived"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_faint())
-                                    .child(n.to_string()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_archived = !this.show_archived;
-                                cx.notify();
-                            })),
-                    )
-                    .when(open, |el| {
-                        el.children(
-                            archived
+            if !attention.is_empty() {
+                groups.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(ui::icon(IconName::Bell, 11.0, t.yellow()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.yellow())
+                                        .child("Needs attention"),
+                                ),
+                        )
+                        .children(
+                            attention
                                 .into_iter()
                                 .map(|s| self.session_row(s, cx).into_any_element()),
                         )
-                    })
-                    .into_any_element(),
-            );
+                        .into_any_element(),
+                );
+            }
+            if !pinned.is_empty() {
+                groups.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(ui::icon(IconName::Pin, 11.0, t.text_faint()))
+                                .child(ui::section_label("Pinned", &t)),
+                        )
+                        .children(
+                            pinned
+                                .into_iter()
+                                .map(|s| self.session_row(s, cx).into_any_element()),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for (project, (workspace_path, list)) in by_project {
+                let count = list.len();
+                let collapsed = self.collapsed_projects.contains(&project);
+                let proj_toggle = project.clone();
+                let ws_new = workspace_path.clone();
+                groups.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("proj-hdr-{project}")))
+                                .h(px(24.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.surface()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.collapsed_projects.remove(&proj_toggle) {
+                                        this.collapsed_projects.insert(proj_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(ui::icon(
+                                    if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    11.0,
+                                    t.text_faint(),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_faint())
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(project.clone()),
+                                )
+                                .when(collapsed, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_faint())
+                                            .child(count.to_string()),
+                                    )
+                                })
+                                .child(
+                                    ui::icon_button(
+                                        SharedString::from(format!("proj-new-{project}")),
+                                        IconName::Plus,
+                                        false,
+                                        &t,
+                                    )
+                                    .size(px(20.0))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_new_session_in(ws_new.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when(!collapsed, |el| {
+                            el.children(
+                                list.into_iter()
+                                    .map(|s| self.session_row(s, cx).into_any_element()),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            if !archived.is_empty() {
+                let n = archived.len();
+                let open = self.show_archived;
+                groups.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(
+                            div()
+                                .id("archived-toggle")
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.surface()))
+                                .child(ui::icon(
+                                    if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                    11.0,
+                                    t.text_faint(),
+                                ))
+                                .child(ui::icon(IconName::Archive, 11.0, t.text_faint()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_faint())
+                                        .child("Archived"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.text_faint())
+                                        .child(n.to_string()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_archived = !this.show_archived;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(open, |el| {
+                            el.children(
+                                archived
+                                    .into_iter()
+                                    .map(|s| self.session_row(s, cx).into_any_element()),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
         }
 
         let host_label = match (&self.connecting_host, &self.active_host) {
-            (Some(h), _) => format!("Connecting to {h}…"),
+            (Some(h), _) => format!("Connecting {h}…"),
             (None, Some(h)) => h.hostname.clone(),
-            (None, None) => "This machine".to_string(),
+            (None, None) => "Local".to_string(),
         };
         let remote_active = self.active_host.is_some();
+        let footer_host = self
+            .active_host
+            .as_ref()
+            .map(|h| h.hostname.clone())
+            .unwrap_or_else(|| "This machine".into());
+        let footer_identity = self
+            .hosts
+            .as_ref()
+            .and_then(|h| {
+                h.account
+                    .as_ref()
+                    .map(|a| a.email.clone())
+                    .or_else(|| h.tailscale_login.clone())
+            })
+            .unwrap_or_else(|| {
+                if self.daemon_online {
+                    "Local daemon".into()
+                } else {
+                    "Daemon offline".into()
+                }
+            });
 
         div()
             .flex_none()
@@ -240,21 +329,22 @@ impl ClanmanApp {
             .h_full()
             .bg(t.panel())
             .border_r_1()
-            .border_color(t.border())
+            .border_color(t.border_hairline())
             .flex()
             .flex_col()
-            // Brand row (doubles as the window drag area under the macOS title bar)
+            // Brand row: logo + name + inline host chip + quick palette button
             .child(
                 div()
                     .flex_none()
                     .h(px(TOOLBAR_H))
                     .pl(px(TRAFFIC_LIGHT_PAD))
-                    .pr_3()
+                    .pr_2p5()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
+                            .flex_none()
                             .size(px(22.0))
                             .rounded(px(6.0))
                             .bg(t.accent())
@@ -265,61 +355,24 @@ impl ClanmanApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text())
-                                    .child("Clanman"),
-                            )
-                            .child(
-                                div()
-                                    .id("host-switcher")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(if remote_active {
-                                        t.accent()
-                                    } else {
-                                        t.text_faint()
-                                    })
-                                    .hover(move |s| s.text_color(t.text()))
-                                    .child(ui::icon(
-                                        if remote_active {
-                                            IconName::Globe
-                                        } else {
-                                            IconName::Laptop
-                                        },
-                                        11.0,
-                                        if remote_active {
-                                            t.accent()
-                                        } else {
-                                            t.text_faint()
-                                        },
-                                    ))
-                                    .child(host_label)
-                                    .child(ui::icon(IconName::ChevronDown, 11.0, t.text_faint()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_host_menu = !this.show_host_menu;
-                                        if this.show_host_menu {
-                                            this.refresh_hosts(cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text())
+                            .child("Clanman"),
                     )
-                    .child(ui::drag_area())
                     .child(
                         div()
+                            .id("host-switcher")
+                            .h(px(22.0))
+                            .px_1p5()
+                            .rounded(px(6.0))
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(t.text_faint())
+                            .gap_1()
+                            .cursor_pointer()
+                            .when(self.show_host_menu, |el| el.bg(t.elevated()))
+                            .hover(move |s| s.bg(t.elevated()))
                             .child(ui::status_dot(
                                 if self.daemon_online {
                                     t.green()
@@ -328,11 +381,106 @@ impl ClanmanApp {
                                 },
                                 false,
                             ))
-                            .child(if self.daemon_online {
-                                "Online"
-                            } else {
-                                "Offline"
+                            .child(
+                                div()
+                                    .max_w(px(86.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if remote_active {
+                                        t.accent()
+                                    } else {
+                                        t.text_muted()
+                                    })
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(host_label),
+                            )
+                            .child(ui::icon(IconName::ChevronsUpDown, 10.0, t.text_faint()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_host_menu = !this.show_host_menu;
+                                if this.show_host_menu {
+                                    this.refresh_hosts(cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(ui::drag_area())
+                    .child(
+                        ui::icon_button("sidebar-collapse", IconName::PanelLeftClose, false, &t)
+                            .size(px(24.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Command palette + Search trigger row (28px, design-system.md)
+            .child(
+                div()
+                    .flex_none()
+                    .px_2p5()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(px(7.0))
+                            .bg(t.surface())
+                            .border_1()
+                            .border_color(t.border_card())
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(ui::icon(IconName::Search, 12.0, t.text_faint()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.input_sidebar_search.clone()),
+                            )
+                            .when(!raw_query.is_empty(), |el| {
+                                el.child(
+                                    ui::icon_button("sidebar-search-clear", IconName::X, false, &t)
+                                        .size(px(18.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.input_sidebar_search
+                                                .update(cx, |i, cx| i.set_value("", cx));
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(raw_query.is_empty(), |el| {
+                                el.child(ui::kbd(ui::mod_key("F"), &t))
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-open-palette")
+                            .flex_none()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(px(7.0))
+                            .bg(t.surface())
+                            .border_1()
+                            .border_color(t.border_card())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.elevated()).border_color(t.border_strong()))
+                            .font_family(ui::mono())
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted())
+                            .child(ui::mod_key("K"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_command_palette(PaletteMode::Root, cx);
+                            })),
                     ),
             )
             // Primary navigation
@@ -340,8 +488,7 @@ impl ClanmanApp {
                 div()
                     .flex_none()
                     .px_2()
-                    .pt_1()
-                    .pb_3()
+                    .pb_2()
                     .flex()
                     .flex_col()
                     .gap_px()
@@ -351,8 +498,8 @@ impl ClanmanApp {
                         "Sessions",
                         if attention_total > 0 {
                             NavTrail::Count(attention_total, t.yellow())
-                        } else if !self.sessions.is_empty() {
-                            NavTrail::Count(self.sessions.len(), t.text_faint())
+                        } else if active_count > 0 {
+                            NavTrail::Count(active_count, t.text_faint())
                         } else {
                             NavTrail::None
                         },
@@ -362,7 +509,11 @@ impl ClanmanApp {
                         ActiveTab::Orchestration,
                         IconName::Workflow,
                         "Orchestration",
-                        NavTrail::None,
+                        if !self.orchestrations.is_empty() {
+                            NavTrail::Count(self.orchestrations.len(), t.text_faint())
+                        } else {
+                            NavTrail::None
+                        },
                         cx,
                     ))
                     .child(self.nav_item(
@@ -376,13 +527,17 @@ impl ClanmanApp {
                         ActiveTab::CliProxy,
                         IconName::Network,
                         "CLIProxyAPI",
-                        NavTrail::Dot(if proxy_running { t.green() } else { t.yellow() }),
+                        NavTrail::Dot(if proxy_running {
+                            t.green()
+                        } else {
+                            t.text_faint()
+                        }),
                         cx,
                     ))
                     .child(self.nav_item(
                         ActiveTab::Remote,
                         IconName::Globe,
-                        "Remote & Sync",
+                        "Account & Devices",
                         NavTrail::Dot(if sync_connected {
                             t.green()
                         } else {
@@ -391,43 +546,17 @@ impl ClanmanApp {
                         cx,
                     )),
             )
-            .when_some(self.update_available.clone(), |el, (version, url)| {
-                el.child(
-                    div()
-                        .id("update-chip")
-                        .flex_none()
-                        .mx_2()
-                        .mb_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(t.accent_soft())
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(t.text())
-                        .child(ui::icon(IconName::CircleArrowUp, 14.0, t.accent()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(format!("Clanman {version} is out — run `clanman update`")),
-                        )
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                )
-            })
-            // Session list header (separated by whitespace per design-system.md)
+            // Session list header (whitespace separation, per design-system.md)
             .child(
                 div()
                     .flex_none()
                     .px_3()
-                    .pt_3()
-                    .pb_2()
+                    .pt_2p5()
+                    .pb_1p5()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(ui::section_label("Sessions", &t))
+                    .child(ui::section_label("Workspaces", &t))
                     .child(
                         ui::icon_button("sidebar-new-session", IconName::Plus, false, &t)
                             .size(px(22.0))
@@ -435,14 +564,6 @@ impl ClanmanApp {
                                 this.open_new_session(cx);
                             })),
                     ),
-            )
-            // Search
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .pb_2()
-                    .child(self.input_sidebar_search.clone()),
             )
             // Session list
             .child(
@@ -455,16 +576,16 @@ impl ClanmanApp {
                     .pb_3()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .when(groups.is_empty(), |el| {
                         el.child(
                             div()
                                 .mx_1()
                                 .p_3()
                                 .rounded(px(8.0))
+                                .bg(t.surface().alpha(0.6))
                                 .border_1()
-                                .border_dashed()
-                                .border_color(t.border_strong())
+                                .border_color(t.border_hairline())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -472,7 +593,7 @@ impl ClanmanApp {
                                     if !query.is_empty() {
                                         "No matching sessions."
                                     } else if self.daemon_online {
-                                        "No sessions yet. Start an agent to see it here."
+                                        "No sessions yet. Launch an agent to get started."
                                     } else {
                                         "Waiting for the clanmand daemon…"
                                     },
@@ -483,7 +604,7 @@ impl ClanmanApp {
                                             "sidebar-empty-new",
                                             Some(IconName::Plus),
                                             "New session",
-                                            ui::Btn::Secondary,
+                                            ui::Btn::Primary,
                                             &t,
                                         )
                                         .on_click(
@@ -497,43 +618,137 @@ impl ClanmanApp {
                     })
                     .children(groups),
             )
-            // Footer: theme picker + refresh
+            // Update banner above footer hairline (per design-system.md)
+            .when_some(self.update_available.clone(), |el, (version, url)| {
+                el.child(
+                    div()
+                        .id("update-chip")
+                        .flex_none()
+                        .mx_2()
+                        .mb_2()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(t.surface())
+                        .border_1()
+                        .border_color(t.border_card())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.elevated()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::icon(IconName::Download, 14.0, t.accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text())
+                                        .child(format!("Clanman {version}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_faint())
+                                        .child("Update available"),
+                                ),
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+            })
+            // Footer: connected host + identity | theme, shortcuts, settings, refresh
             .child(
                 div()
                     .flex_none()
                     .px_2()
                     .py_2()
                     .border_t_1()
-                    .border_color(t.border())
+                    .border_color(t.border_hairline())
                     .flex()
                     .items_center()
                     .gap_1()
                     .child(
                         div()
-                            .id("theme-menu-btn")
+                            .id("footer-account-btn")
                             .flex_1()
-                            .h(px(28.0))
-                            .px_2()
+                            .min_w_0()
+                            .px_1p5()
+                            .py_1()
                             .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
-                            .when(self.show_theme_menu, |el| el.bg(t.elevated()))
                             .hover(move |s| s.bg(t.elevated()))
-                            .child(ui::icon(IconName::Palette, 14.0, t.text_muted()))
+                            .child(ui::status_dot(
+                                if self.daemon_online {
+                                    t.green()
+                                } else {
+                                    t.red()
+                                },
+                                false,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
-                                    .text_color(t.text_muted())
-                                    .child(self.theme.name()),
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_muted())
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(footer_host),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_faint())
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(footer_identity),
+                                    ),
                             )
-                            .child(ui::icon(IconName::ChevronsUpDown, 13.0, t.text_faint()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_theme_menu = !this.show_theme_menu;
+                                this.active_tab = ActiveTab::Remote;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "theme-menu-btn",
+                            IconName::Palette,
+                            self.show_theme_menu,
+                            &t,
+                        )
+                        .size(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_theme_menu = !this.show_theme_menu;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "sidebar-shortcuts",
+                            IconName::Keyboard,
+                            self.show_shortcuts_modal,
+                            &t,
+                        )
+                        .size(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_shortcuts_modal = !this.show_shortcuts_modal;
+                            cx.notify();
+                        })),
                     )
                     .child(
                         ui::icon_button(
@@ -542,16 +757,11 @@ impl ClanmanApp {
                             self.active_tab == ActiveTab::Settings,
                             &t,
                         )
+                        .size(px(26.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.active_tab = ActiveTab::Settings;
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        ui::icon_button("sidebar-refresh", IconName::RefreshCw, false, &t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_all(cx);
-                            })),
                     ),
             )
     }
@@ -568,9 +778,9 @@ impl ClanmanApp {
         let active = self.active_tab == tab;
         div()
             .id(SharedString::from(format!("nav-{label}")))
-            .h(px(30.0))
+            .h(px(28.0))
             .px_2()
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .flex()
             .items_center()
             .gap_2p5()
@@ -579,13 +789,13 @@ impl ClanmanApp {
             .when(!active, |el| el.hover(move |s| s.bg(t.surface())))
             .child(ui::icon(
                 icon,
-                15.0,
-                if active { t.accent() } else { t.text_muted() },
+                14.0,
+                if active { t.text() } else { t.text_muted() },
             ))
             .child(
                 div()
                     .flex_1()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .font_weight(if active {
                         FontWeight::MEDIUM
                     } else {
@@ -599,13 +809,11 @@ impl ClanmanApp {
                 NavTrail::Dot(c) => el.child(ui::status_dot(c, false)),
                 NavTrail::Count(n, c) => el.child(
                     div()
-                        .min_w(px(18.0))
-                        .px_1()
-                        .rounded_full()
-                        .text_xs()
+                        .min_w(px(16.0))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c)
-                        .text_center()
+                        .text_right()
                         .child(n.to_string()),
                 ),
             })
@@ -619,6 +827,12 @@ impl ClanmanApp {
         let t = self.theme.palette();
         let selected =
             self.selected_session_id == Some(session.id) && self.active_tab == ActiveTab::Sessions;
+        let renaming = self.renaming_session_id == Some(session.id);
+        let has_unread = !selected
+            && self
+                .seen_session_activity
+                .get(&session.id)
+                .is_some_and(|seen| session.last_activity_at > *seen);
         let (dot, halo) = status_color(&session.status, &t);
         let snippet = match &session.status {
             SessionStatus::NeedsAttention {
@@ -636,12 +850,14 @@ impl ClanmanApp {
             ),
             _ => None,
         };
+        let ago = relative_time(session.last_activity_at);
         let mut meta = session.harness.display_name().to_string();
         if let Some(b) = &session.branch {
             meta.push_str(" · ");
             meta.push_str(b);
         }
         let s_click = session.clone();
+        let s_rename = session.clone();
         let sid = session.id;
         let is_pinned = session.pinned;
         let is_archived = session.archived;
@@ -649,14 +865,14 @@ impl ClanmanApp {
         div()
             .id(SharedString::from(format!("sess-{}", session.id)))
             .relative()
-            .pl_2p5()
-            .pr_2()
+            .pl_2()
+            .pr_1p5()
             .py_1p5()
             .rounded(px(7.0))
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0p5()
             .when(is_archived, |el| el.opacity(0.7))
             .when(selected, |el| el.bg(t.elevated()))
             .when(!selected, |el| el.hover(move |s| s.bg(t.surface())))
@@ -675,73 +891,156 @@ impl ClanmanApp {
                             .justify_center()
                             .child(ui::status_dot(dot, halo)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
+                    .map(|el| {
+                        if renaming {
+                            el.child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if selected { t.text() } else { t.text_muted() })
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(session.name.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                        if ev.keystroke.key == "enter" {
+                                            this.commit_rename_session(cx);
+                                            cx.stop_propagation();
+                                        } else if ev.keystroke.key == "escape" {
+                                            this.cancel_rename_session(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .child(self.input_rename_session.clone()),
                             )
-                            .child(
+                        } else {
+                            el.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(t.text_faint())
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(meta),
-                            ),
-                    )
-                    .when(is_pinned && !selected, |el| {
-                        el.child(ui::icon(IconName::Pin, 11.0, t.text_faint()))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(if selected || has_unread {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if selected || has_unread {
+                                                        t.text()
+                                                    } else {
+                                                        t.text_muted()
+                                                    })
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(session.name.clone()),
+                                            )
+                                            .when(has_unread, |el| {
+                                                el.child(ui::status_dot(t.accent(), false))
+                                            })
+                                            .when(!selected, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_faint())
+                                                        .child(ago),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_faint())
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(meta),
+                                    ),
+                            )
+                        }
                     })
-                    .when(selected, |el| {
+                    .when(is_pinned && !selected && !renaming, |el| {
+                        el.child(ui::icon(IconName::Pin, 10.0, t.text_faint()))
+                    })
+                    .when(selected && !renaming, |el| {
                         el.child(
-                            ui::icon_button(
-                                SharedString::from(format!("pin-{sid}")),
-                                if is_pinned {
-                                    IconName::PinOff
-                                } else {
-                                    IconName::Pin
-                                },
-                                false,
-                                &t,
-                            )
-                            .size(px(22.0))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.update_session_flags(sid, Some(!is_pinned), None, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::icon_button(
-                                SharedString::from(format!("archive-{sid}")),
-                                if is_archived {
-                                    IconName::ArchiveRestore
-                                } else {
-                                    IconName::Archive
-                                },
-                                false,
-                                &t,
-                            )
-                            .size(px(22.0))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.update_session_flags(sid, None, Some(!is_archived), cx);
-                                },
-                            )),
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_px()
+                                .child(
+                                    ui::icon_button(
+                                        SharedString::from(format!("rename-{sid}")),
+                                        IconName::Pencil,
+                                        false,
+                                        &t,
+                                    )
+                                    .size(px(21.0))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.start_rename_session(&s_rename, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui::icon_button(
+                                        SharedString::from(format!("pin-{sid}")),
+                                        if is_pinned {
+                                            IconName::PinOff
+                                        } else {
+                                            IconName::Pin
+                                        },
+                                        false,
+                                        &t,
+                                    )
+                                    .size(px(21.0))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.update_session_flags(
+                                                sid,
+                                                Some(!is_pinned),
+                                                None,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui::icon_button(
+                                        SharedString::from(format!("archive-{sid}")),
+                                        if is_archived {
+                                            IconName::ArchiveRestore
+                                        } else {
+                                            IconName::Archive
+                                        },
+                                        false,
+                                        &t,
+                                    )
+                                    .size(px(21.0))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.update_session_flags(
+                                                sid,
+                                                None,
+                                                Some(!is_archived),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
                         )
                     }),
             )
@@ -749,13 +1048,8 @@ impl ClanmanApp {
                 el.child(
                     div()
                         .ml(px(21.0))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.0))
-                        .bg(t.soft(t.yellow()))
-                        .font_family(ui::mono())
-                        .text_xs()
-                        .text_color(t.yellow())
+                        .text_size(px(11.0))
+                        .text_color(t.yellow().alpha(0.85))
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
@@ -895,7 +1189,7 @@ impl ClanmanApp {
                             this.switch_host(Some(target.clone()), cx)
                         }))
                     }))
-                    .child(div().my_1().h_px().bg(t.border()))
+                    .child(div().my_1().child(ui::hairline(&t)))
                     .child(
                         div()
                             .id("host-menu-account")
@@ -913,9 +1207,9 @@ impl ClanmanApp {
                                     .text_xs()
                                     .text_color(t.text_muted())
                                     .child(if signed_in {
-                                        "Account & devices"
+                                        "Account & devices…"
                                     } else {
-                                        "Sign in to see your other machines"
+                                        "Sign in to see your other machines…"
                                     }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -934,7 +1228,6 @@ impl ClanmanApp {
             .absolute()
             .inset_0()
             .child(
-                // Click-away layer
                 div()
                     .id("theme-menu-scrim")
                     .absolute()
@@ -982,7 +1275,6 @@ impl ClanmanApp {
                             .gap_2p5()
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.elevated()))
-                            // Swatch: canvas with accent + green dots
                             .child(
                                 div()
                                     .w(px(30.0))
@@ -1021,8 +1313,6 @@ impl ClanmanApp {
         self.new_sess_skip_permissions = false;
         self.show_new_session_panel = true;
         self.launch_error = None;
-        // Focus moves to the dialog on the next render (which has the window), so
-        // typing, Enter and Esc go to it rather than the chat box or terminal behind.
         self.focus_new_session_input = true;
         cx.notify();
     }

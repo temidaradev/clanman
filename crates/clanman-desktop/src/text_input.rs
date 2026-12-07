@@ -78,6 +78,51 @@ impl TextInput {
         self.focus_handle.clone()
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    /// Returns `(line_start_char, line_end_char)` for the line containing `char_pos`.
+    fn line_bounds(&self, char_pos: usize) -> (usize, usize) {
+        let chars: Vec<char> = self.value.chars().collect();
+        let pos = char_pos.min(chars.len());
+        let mut start = pos;
+        while start > 0 && chars[start - 1] != '\n' {
+            start -= 1;
+        }
+        let mut end = pos;
+        while end < chars.len() && chars[end] != '\n' {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Move vertically by `delta` lines (-1 = up, +1 = down). Returns `true` if moved.
+    fn move_vertical(&mut self, delta: isize, extend_selection: bool) -> bool {
+        let chars: Vec<char> = self.value.chars().collect();
+        let (cur_start, cur_end) = self.line_bounds(self.cursor);
+        let col = self.cursor.saturating_sub(cur_start);
+        if delta < 0 {
+            if cur_start == 0 {
+                return false;
+            }
+            let prev_end = cur_start - 1;
+            let (prev_start, _) = self.line_bounds(prev_end);
+            let target = (prev_start + col).min(prev_end);
+            self.move_cursor(target, extend_selection);
+            true
+        } else {
+            if cur_end >= chars.len() {
+                return false;
+            }
+            let next_start = cur_end + 1;
+            let (_, next_end) = self.line_bounds(next_start);
+            let target = (next_start + col).min(next_end);
+            self.move_cursor(target, extend_selection);
+            true
+        }
+    }
+
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.value = value.into();
         self.cursor = self.value.chars().count();
@@ -275,8 +320,58 @@ impl TextInput {
             return;
         }
 
+        if ks.modifiers.control && ks.key.eq_ignore_ascii_case("u") {
+            if !self.delete_selection() {
+                let (line_start, _) = if self.multiline {
+                    self.line_bounds(self.cursor)
+                } else {
+                    (0, self.char_len())
+                };
+                if self.cursor > line_start {
+                    let b_start = self.byte_index(line_start);
+                    let b_end = self.byte_index(self.cursor);
+                    self.value.replace_range(b_start..b_end, "");
+                    self.cursor = line_start;
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if ks.modifiers.control && ks.key.eq_ignore_ascii_case("k") && !shortcut {
+            if !self.delete_selection() {
+                let (_, line_end) = if self.multiline {
+                    self.line_bounds(self.cursor)
+                } else {
+                    (0, self.char_len())
+                };
+                if self.cursor < line_end {
+                    let b_start = self.byte_index(self.cursor);
+                    let b_end = self.byte_index(line_end);
+                    self.value.replace_range(b_start..b_end, "");
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         // Navigation & selection
         match ks.key.as_str() {
+            "up" if self.multiline => {
+                if self.move_vertical(-1, ks.modifiers.shift) {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            "down" if self.multiline => {
+                if self.move_vertical(1, ks.modifiers.shift) {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             "left" => {
                 if !ks.modifiers.shift
                     && let Some((s, _)) = self.selected_range()
@@ -313,14 +408,23 @@ impl TextInput {
                 return;
             }
             "home" => {
-                self.move_cursor(0, ks.modifiers.shift);
+                let target = if self.multiline && !ks.modifiers.control {
+                    self.line_bounds(self.cursor).0
+                } else {
+                    0
+                };
+                self.move_cursor(target, ks.modifiers.shift);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
             "end" => {
-                let len = self.char_len();
-                self.move_cursor(len, ks.modifiers.shift);
+                let target = if self.multiline && !ks.modifiers.control {
+                    self.line_bounds(self.cursor).1
+                } else {
+                    self.char_len()
+                };
+                self.move_cursor(target, ks.modifiers.shift);
                 cx.notify();
                 cx.stop_propagation();
                 return;
