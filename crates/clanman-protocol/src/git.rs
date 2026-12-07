@@ -27,3 +27,28 @@ pub struct GitFilePatch {
     pub path: String,
     pub patch: String,
 }
+
+/// Stage or unstage specific relative paths (empty `paths` = all files).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitPathsRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// Discard uncommitted changes for a single relative path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiscardRequest {
+    pub path: String,
+}
+
+/// Commit staged changes with a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitRequest {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitResponse {
+    pub commit_hash: String,
+    pub summary: String,
+}

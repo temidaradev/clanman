@@ -26,6 +26,9 @@ pub enum DaemonEvent {
         session_id: Uuid,
         diff: GitDiffSummary,
     },
+    ChatUpdated {
+        session_id: Uuid,
+    },
     CliProxyStatusChanged {
         status: CliProxyStatus,
     },

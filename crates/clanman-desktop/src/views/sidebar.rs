@@ -411,6 +411,7 @@ impl ClanmanApp {
                             .size(px(24.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_open = false;
+                                this.persist_layout();
                                 cx.notify();
                             })),
                     ),

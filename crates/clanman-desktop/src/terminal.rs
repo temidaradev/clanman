@@ -15,8 +15,9 @@ static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::theme::ThemePalette;
 
-const CHAR_WIDTH_PX: f32 = 7.4;
-const LINE_HEIGHT_PX: f32 = 17.0;
+const DEFAULT_FONT_PX: f32 = 12.0;
+const CHAR_WIDTH_RATIO: f32 = 7.4 / 12.0;
+const LINE_HEIGHT_RATIO: f32 = 17.0 / 12.0;
 
 struct SimpleSize {
     cols: usize,
@@ -66,6 +67,8 @@ pub struct TmuxTerminal {
     selection_end_row: Option<usize>,
     selecting: bool,
     palette: ThemePalette,
+    /// Terminal font size in pixels (Ctrl/Cmd + / - / 0).
+    font_size_px: f32,
     /// Trackpad pixels accumulated toward the next tmux wheel report.
     scroll_remainder: f32,
 }
@@ -347,8 +350,17 @@ impl TmuxTerminal {
             selection_end_row: None,
             selecting: false,
             scroll_remainder: 0.0,
+            font_size_px: DEFAULT_FONT_PX,
             palette,
         }
+    }
+
+    fn char_width_px(&self) -> f32 {
+        self.font_size_px * CHAR_WIDTH_RATIO
+    }
+
+    fn line_height_px(&self) -> f32 {
+        (self.font_size_px * LINE_HEIGHT_RATIO).round()
     }
 
     pub fn set_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
@@ -368,8 +380,8 @@ impl TmuxTerminal {
     pub fn resize_for_pane(&mut self, pane_width_px: f32, pane_height_px: f32) {
         let usable_w = (pane_width_px - 24.0).max(300.0);
         let usable_h = (pane_height_px - 24.0).max(200.0);
-        let new_cols = ((usable_w / CHAR_WIDTH_PX).floor() as u16).clamp(40, 260);
-        let new_rows = ((usable_h / LINE_HEIGHT_PX).floor() as u16).clamp(12, 120);
+        let new_cols = ((usable_w / self.char_width_px()).floor() as u16).clamp(40, 260);
+        let new_rows = ((usable_h / self.line_height_px()).floor() as u16).clamp(12, 120);
 
         if new_cols == self.cols && new_rows == self.rows {
             return;
@@ -437,7 +449,7 @@ impl TmuxTerminal {
                 if p.y == 0.0 { 0 } else { p.y.signum() as i32 }
             }
             ScrollDelta::Pixels(p) => {
-                let per_report = 5.0 * LINE_HEIGHT_PX;
+                let per_report = 5.0 * self.line_height_px();
                 self.scroll_remainder += f32::from(p.y);
                 let n = (self.scroll_remainder / per_report).trunc();
                 self.scroll_remainder -= n * per_report;
@@ -466,6 +478,31 @@ impl TmuxTerminal {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        // Font zoom: Cmd/Ctrl + / - / 0
+        if ks.modifiers.secondary(cx) && !ks.modifiers.alt {
+            match ks.key.as_str() {
+                "=" | "+" => {
+                    self.font_size_px = (self.font_size_px + 1.0).clamp(9.0, 22.0);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "-" | "_" => {
+                    self.font_size_px = (self.font_size_px - 1.0).clamp(9.0, 22.0);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "0" => {
+                    self.font_size_px = DEFAULT_FONT_PX;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Copy/paste chord: Cmd on macOS; Ctrl+Shift elsewhere, since plain Ctrl+C/V
         // belong to the program running in the terminal.
         let copy_paste_chord = if cfg!(target_os = "macos") {
@@ -697,6 +734,9 @@ impl Render for TmuxTerminal {
             _ => None,
         };
 
+        let line_h = self.line_height_px();
+        let font_px = self.font_size_px;
+
         div()
             .id(SharedString::from(format!("tmux-terminal-{inst_id}")))
             .track_focus(&focus_handle)
@@ -728,7 +768,7 @@ impl Render for TmuxTerminal {
             .px_3()
             .py_2()
             .font_family(crate::ui::mono())
-            .text_xs()
+            .text_size(px(font_px))
             .overflow_hidden()
             .when(is_disconnected, |el| {
                 el.child(
@@ -771,7 +811,7 @@ impl Render for TmuxTerminal {
                     .unwrap_or(false);
                 div()
                     .id(SharedString::from(format!("trow-{inst_id}-{row_idx}")))
-                    .h(px(LINE_HEIGHT_PX))
+                    .h(px(line_h))
                     .w_full()
                     .flex()
                     .flex_row()

@@ -210,6 +210,10 @@ impl ClanmanApp {
         let selected_file = self.selected_diff_file.clone();
         let total_add: u32 = diff.files.iter().map(|f| f.insertions).sum();
         let total_del: u32 = diff.files.iter().map(|f| f.deletions).sum();
+        let staged_count = diff.files.iter().filter(|f| f.staged).count();
+        let unstaged_count = diff.files.len().saturating_sub(staged_count);
+        let ahead = diff.ahead;
+        let behind = diff.behind;
         let filter_q = self
             .input_diff_filter
             .read(cx)
@@ -229,7 +233,7 @@ impl ClanmanApp {
             .min_h_0()
             .flex()
             .flex_col()
-            // Summary + Refresh
+            // Summary + ahead/behind + Refresh
             .child(
                 div()
                     .flex_none()
@@ -251,6 +255,22 @@ impl ClanmanApp {
                             .whitespace_nowrap()
                             .child(diff.branch.clone().unwrap_or_else(|| "detached".into())),
                     )
+                    .when(ahead > 0, |el| {
+                        el.child(
+                            div()
+                                .font_family(ui::mono())
+                                .text_color(t.accent())
+                                .child(format!("↑{ahead}")),
+                        )
+                    })
+                    .when(behind > 0, |el| {
+                        el.child(
+                            div()
+                                .font_family(ui::mono())
+                                .text_color(t.yellow())
+                                .child(format!("↓{behind}")),
+                        )
+                    })
                     .when(total_add > 0, |el| {
                         el.child(
                             div()
@@ -280,6 +300,103 @@ impl ClanmanApp {
                             })),
                     ),
             )
+            // Stage all / Unstage all quick bar
+            .when(!diff.files.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .pb_1p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(11.0)).text_color(t.text_faint()).child(
+                            if staged_count > 0 {
+                                format!("{staged_count} staged · {} total", diff.files.len())
+                            } else {
+                                format!("{} changed", diff.files.len())
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(unstaged_count > 0, |el| {
+                                    el.child(
+                                        ui::button(
+                                            "git-stage-all",
+                                            Some(IconName::Plus),
+                                            "Stage all",
+                                            ui::Btn::Ghost,
+                                            &t,
+                                        )
+                                        .h(px(22.0))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.git_stage(Vec::new(), cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(staged_count > 0, |el| {
+                                    el.child(
+                                        ui::button(
+                                            "git-unstage-all",
+                                            None,
+                                            "Unstage all",
+                                            ui::Btn::Ghost,
+                                            &t,
+                                        )
+                                        .h(px(22.0))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.git_unstage(Vec::new(), cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            // Inline commit bar whenever files are staged
+            .when(staged_count > 0, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px_2p5()
+                        .pb_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "enter" {
+                                this.git_commit_from_form(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.input_commit_msg.clone()),
+                        )
+                        .child(
+                            ui::button(
+                                "git-commit-btn",
+                                Some(IconName::Check),
+                                if self.git_busy { "…" } else { "Commit" },
+                                ui::Btn::Primary,
+                                &t,
+                            )
+                            .h(px(32.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_commit_from_form(cx);
+                            })),
+                        ),
+                )
+            })
             // Optional file filter when many files changed
             .when(show_filter, |el| {
                 el.child(
@@ -430,6 +547,68 @@ impl ClanmanApp {
                                         )
                                     }),
                             )
+                            .child({
+                                let stage_path = f.path.clone();
+                                let staged = f.staged;
+                                ui::icon_button(
+                                    SharedString::from(format!("diff-stage-{idx}")),
+                                    if staged {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Plus
+                                    },
+                                    staged,
+                                    &t,
+                                )
+                                .size(px(20.0))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if staged {
+                                            this.git_unstage(vec![stage_path.clone()], cx);
+                                        } else {
+                                            this.git_stage(vec![stage_path.clone()], cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .child({
+                                let disc_path = f.path.clone();
+                                let armed = self.confirming_discard_file.as_deref()
+                                    == Some(f.path.as_str());
+                                if armed {
+                                    ui::button(
+                                        SharedString::from(format!("diff-disc-yes-{idx}")),
+                                        None,
+                                        "Discard?",
+                                        ui::Btn::DangerSolid,
+                                        &t,
+                                    )
+                                    .h(px(20.0))
+                                    .px_1p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.git_discard(disc_path.clone(), cx);
+                                    }))
+                                    .into_any_element()
+                                } else {
+                                    ui::icon_button(
+                                        SharedString::from(format!("diff-disc-{idx}")),
+                                        IconName::Trash,
+                                        false,
+                                        &t,
+                                    )
+                                    .size(px(20.0))
+                                    .opacity(0.55)
+                                    .hover(|s| s.opacity(1.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.confirming_discard_file = Some(disc_path.clone());
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                                }
+                            })
                     })),
             )
             // Patch viewer header when a file is selected

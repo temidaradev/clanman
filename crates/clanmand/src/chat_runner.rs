@@ -23,11 +23,14 @@ pub struct ChatTracker {
 
 impl ChatTracker {
     pub fn is_working(&self, id: Uuid) -> bool {
-        self.working.lock().unwrap().contains_key(&id)
+        self.working
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
     }
 
     fn begin(&self, id: Uuid) -> Result<oneshot::Receiver<()>> {
-        let mut working = self.working.lock().unwrap();
+        let mut working = self.working.lock().unwrap_or_else(|e| e.into_inner());
         if working.contains_key(&id) {
             return Err(anyhow!(
                 "Agent is already processing a turn for this session."
@@ -40,19 +43,24 @@ impl ChatTracker {
 
     fn finish(&self, id: Uuid) {
         self.input.clear(id);
-        self.working.lock().unwrap().remove(&id);
+        self.working
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
-    pub fn cancel(&self, id: Uuid) {
+    pub fn cancel(&self, id: Uuid) -> bool {
         if let Some(cancel) = self
             .working
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&id)
             .and_then(Option::take)
         {
             let _ = cancel.send(());
+            return true;
         }
+        false
     }
 }
 
@@ -65,20 +73,33 @@ pub fn spawn_structured_turn(
 ) -> Result<()> {
     let sid = session.id;
     let cancelled = state.chat.begin(sid)?;
+    state.emit(clanman_protocol::DaemonEvent::ChatUpdated { session_id: sid });
     tokio::spawn(async move {
         let result = tokio::select! {
             _ = cancelled => None,
             result = run_turn(&state, &session, profile.as_ref(), &prompt) => Some(result),
         };
-        if let Some(Err(err)) = result {
-            let _ = state.store.append_chat_turn(
-                sid,
-                ChatRole::Status,
-                Some("Error"),
-                &format!("{err:#}"),
-            );
+        match result {
+            Some(Err(err)) => {
+                let _ = state.store.append_chat_turn(
+                    sid,
+                    ChatRole::Status,
+                    Some("Error"),
+                    &format!("{err:#}"),
+                );
+            }
+            None => {
+                let _ = state.store.append_chat_turn(
+                    sid,
+                    ChatRole::Status,
+                    Some("Cancelled"),
+                    "Turn cancelled.",
+                );
+            }
+            Some(Ok(())) => {}
         }
         state.chat.finish(sid);
+        state.emit(clanman_protocol::DaemonEvent::ChatUpdated { session_id: sid });
     });
     Ok(())
 }

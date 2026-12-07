@@ -196,6 +196,11 @@ pub struct ClanmanApp {
     pub orchestrations: Vec<Orchestration>,
     pub selected_orch: Option<OrchestrationDetail>,
     pub status_banner: Option<(String, bool)>,
+    /// Optional session to select when clicking an attention toast.
+    pub banner_session: Option<Uuid>,
+    /// Whether the real-time `/api/v1/events` WebSocket is currently connected.
+    pub ws_connected: bool,
+    pub poll_tick_count: u64,
     /// Machines on the signed-in account (from the local daemon) and the one we drive.
     pub hosts: Option<RemoteHostsResponse>,
     pub hosts_fetched_at: Option<std::time::Instant>,
@@ -317,6 +322,9 @@ pub struct ClanmanApp {
     pub resizing_panel: Option<ResizeTarget>,
     pub usage_show_inactive: bool,
     pub input_diff_filter: Entity<TextInput>,
+    pub input_commit_msg: Entity<TextInput>,
+    pub git_busy: bool,
+    pub confirming_discard_file: Option<String>,
     pub input_cliproxy_model_filter: Entity<TextInput>,
 }
 
@@ -424,6 +432,8 @@ impl ClanmanApp {
             cx.new(|cx| TextInput::new("in-rename-session", "Session name", "", cx));
         let input_diff_filter =
             cx.new(|cx| TextInput::new("in-diff-filter", "Filter changed files…", "", cx));
+        let input_commit_msg =
+            cx.new(|cx| TextInput::new("in-commit-msg", "Commit message…", "", cx));
         let input_cliproxy_model_filter =
             cx.new(|cx| TextInput::new("in-cp-model-filter", "Filter discovered models…", "", cx));
         let input_orch_msg = cx.new(|cx| {
@@ -435,6 +445,7 @@ impl ClanmanApp {
             )
         });
         let root_focus = cx.focus_handle();
+        let layout = load_layout_prefs();
 
         let local_client = ClanmanClient::new(base_url.clone());
         let mut app = Self {
@@ -449,7 +460,7 @@ impl ClanmanApp {
             active_tab: ActiveTab::Sessions,
             session_view_mode: SessionViewMode::Chat,
             inspector_tab: InspectorTab::Diffs,
-            inspector_open: true,
+            inspector_open: layout.inspector_open,
             show_thinking: true,
             theme,
             usage: None,
@@ -484,6 +495,9 @@ impl ClanmanApp {
             orchestrations: Vec::new(),
             selected_orch: None,
             status_banner: None,
+            banner_session: None,
+            ws_connected: false,
+            poll_tick_count: 0,
             hosts: None,
             hosts_fetched_at: None,
             active_host: None,
@@ -560,7 +574,7 @@ impl ClanmanApp {
             commenting_patch_line: None,
             focus_patch_comment_input: false,
             input_patch_comment,
-            sidebar_open: true,
+            sidebar_open: layout.sidebar_open,
             collapsed_projects: Default::default(),
             renaming_session_id: None,
             focus_rename_input: false,
@@ -569,16 +583,20 @@ impl ClanmanApp {
             prompt_history: Vec::new(),
             prompt_history_idx: None,
             expanded_tool_items: Default::default(),
-            inspector_width: INSPECTOR_W,
-            shell_height: SHELL_PANEL_H,
-            shell_width: SHELL_PANEL_W,
+            inspector_width: layout.inspector_width,
+            shell_height: layout.shell_height,
+            shell_width: layout.shell_width,
             resizing_panel: None,
             usage_show_inactive: false,
             input_diff_filter,
+            input_commit_msg,
+            git_busy: false,
+            confirming_discard_file: None,
             input_cliproxy_model_filter,
         };
 
         app.ensure_daemon_and_refresh(cx);
+        app.start_event_stream(cx);
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -588,7 +606,15 @@ impl ClanmanApp {
                         app.expire_banner();
                         app.maybe_pull_settings(cx);
                         app.maybe_check_update(cx);
-                        app.refresh_all(cx)
+                        app.poll_tick_count = app.poll_tick_count.wrapping_add(1);
+                        // When WebSocket events are live, relax fallback full polling to every 9s
+                        // (still keep chat fresh when actively working in a live TUI).
+                        let needs_poll = !app.ws_connected
+                            || app.working.is_some()
+                            || app.poll_tick_count.is_multiple_of(3);
+                        if needs_poll {
+                            app.refresh_all(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -644,6 +670,13 @@ impl ClanmanApp {
 
     pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+        self.banner_session = None;
+        self.banner_set_at = Some(std::time::Instant::now());
+    }
+
+    pub fn set_session_banner(&mut self, msg: impl Into<String>, session_id: Uuid) {
+        self.status_banner = Some((msg.into(), false));
+        self.banner_session = Some(session_id);
         self.banner_set_at = Some(std::time::Instant::now());
     }
 
@@ -653,7 +686,215 @@ impl ClanmanApp {
             && at.elapsed() >= Duration::from_secs(5)
         {
             self.status_banner = None;
+            self.banner_session = None;
             self.banner_set_at = None;
+        }
+    }
+
+    pub fn persist_layout(&self) {
+        save_layout_prefs(&LayoutPrefs {
+            sidebar_open: self.sidebar_open,
+            inspector_open: self.inspector_open,
+            inspector_width: self.inspector_width,
+            shell_height: self.shell_height,
+            shell_width: self.shell_width,
+        });
+    }
+
+    /// Connect to the daemon's real-time `/api/v1/events` WebSocket stream for instant updates.
+    /// Automatically stops when `host_epoch` changes (host switch) and reconnects with backoff.
+    pub fn start_event_stream(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.host_epoch;
+        let url = self.client.events_ws_url();
+        let rt = self.rt.clone();
+        self.ws_connected = false;
+
+        cx.spawn(async move |this, cx| {
+            let mut backoff_secs = 1u64;
+            loop {
+                // Stop if this window switched hosts or closed.
+                let still_current = this
+                    .update(cx, |app, _| app.host_epoch == epoch)
+                    .unwrap_or(false);
+                if !still_current {
+                    break;
+                }
+
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::unbounded_channel::<Option<clanman_protocol::DaemonEvent>>();
+                let ws_url = url.clone();
+                let handle = rt.spawn(async move {
+                    use futures_util::StreamExt;
+                    use tokio_tungstenite::tungstenite::Message;
+
+                    let Ok(Ok((ws, _))) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        tokio_tungstenite::connect_async(ws_url.as_str()),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    // Signal connected
+                    if tx.send(None).is_err() {
+                        return;
+                    }
+                    let (_, mut stream) = ws.split();
+                    while let Some(msg) = stream.next().await {
+                        match msg {
+                            Ok(Message::Text(txt)) => {
+                                if let Ok(ev) =
+                                    serde_json::from_str::<clanman_protocol::DaemonEvent>(&txt)
+                                    && tx.send(Some(ev)).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+
+                let mut connected_once = false;
+                while let Some(item) = rx.recv().await {
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if app.host_epoch != epoch {
+                                return false;
+                            }
+                            match item {
+                                None => {
+                                    app.ws_connected = true;
+                                    app.daemon_online = true;
+                                    connected_once = true;
+                                }
+                                Some(ev) => app.handle_daemon_event(ev, cx),
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        handle.abort();
+                        return;
+                    }
+                }
+
+                let still_alive = this
+                    .update(cx, |app, cx| {
+                        if app.host_epoch != epoch {
+                            return false;
+                        }
+                        if app.ws_connected {
+                            app.ws_connected = false;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_alive {
+                    break;
+                }
+                if connected_once {
+                    backoff_secs = 1;
+                } else {
+                    backoff_secs = (backoff_secs * 2).min(10);
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(backoff_secs))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn handle_daemon_event(&mut self, ev: clanman_protocol::DaemonEvent, cx: &mut Context<Self>) {
+        use clanman_protocol::DaemonEvent;
+        match ev {
+            DaemonEvent::SessionCreated { session } => {
+                if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                    *existing = session;
+                } else {
+                    self.sessions.insert(0, session);
+                }
+            }
+            DaemonEvent::SessionUpdated { session } => {
+                let sid = session.id;
+                if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    *existing = session;
+                } else {
+                    self.sessions.push(session);
+                }
+                if self.selected_session_id == Some(sid) {
+                    self.fetch_chat_for_session(sid, cx);
+                }
+            }
+            DaemonEvent::SessionRemoved { session_id } => {
+                self.sessions.retain(|s| s.id != session_id);
+                if self.selected_session_id == Some(session_id) {
+                    self.selected_session_id = None;
+                    self.active_terminal = None;
+                    self.shell_terminal = None;
+                    self.shell_for = None;
+                    self.active_chat = None;
+                    self.working = None;
+                    self.active_diff = None;
+                    self.active_diff_session_id = None;
+                    self.selected_diff_file = None;
+                    self.active_file_patch = None;
+                    self.subagents.clear();
+                    self.viewing_subagent = None;
+                    self.subagent_chat = None;
+                }
+            }
+            DaemonEvent::ChatUpdated { session_id } => {
+                if self.selected_session_id == Some(session_id) {
+                    self.fetch_chat_for_session(session_id, cx);
+                }
+            }
+            DaemonEvent::DiffUpdated { session_id, diff } => {
+                if self.selected_session_id == Some(session_id) {
+                    self.active_diff_session_id = Some(session_id);
+                    self.active_diff = Some(diff);
+                    if let Some(f) = self.selected_diff_file.clone() {
+                        self.select_diff_file(f, cx);
+                    }
+                }
+            }
+            DaemonEvent::CliProxyStatusChanged { status } => {
+                self.cliproxy = Some(status);
+            }
+            DaemonEvent::AttentionRequired {
+                session_id,
+                reason,
+                snippet,
+            } => {
+                let name = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "Session".into());
+                let detail = snippet
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(reason.as_str())
+                    .trim();
+                let is_viewing = self.selected_session_id == Some(session_id)
+                    && self.active_tab == ActiveTab::Sessions;
+                if !is_viewing {
+                    self.set_session_banner(format!("{name}: {detail}"), session_id);
+                    send_desktop_notification(&format!("Clanman · {name}"), detail);
+                }
+                self.refresh_all(cx);
+            }
+            DaemonEvent::OrchestrationCreated { .. }
+            | DaemonEvent::OrchestrationNodeSpawned { .. }
+            | DaemonEvent::AgentMessageSent { .. } => {
+                self.refresh_all(cx);
+            }
         }
     }
 
@@ -1150,28 +1391,249 @@ impl ClanmanApp {
         self.open_new_session(cx);
     }
 
-    /// Send Escape + Ctrl-C interrupt to stop an in-flight turn.
+    /// Cancel an active turn via the daemon's real cancel endpoint (runner + tmux).
     pub fn interrupt_active_session(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected_session_id else {
             return;
         };
+        let epoch = self.host_epoch;
         self.sync_working(false, cx);
-        self.set_banner("Sent interrupt signal to session.", false);
+        self.set_banner("Stopping current turn…", false);
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { client.cancel_turn(id).await }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => app.fetch_chat_for_session(id, cx),
+                    Ok(Err(e)) => app.set_banner(format!("Stop failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Stop failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Restart an exited or crashed session in place.
+    pub fn restart_session(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let epoch = self.host_epoch;
+        self.set_banner("Restarting session…", false);
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { client.send_keys(id, "Escape", false).await })
+                .spawn(async move { client.restart_session(id).await })
                 .await;
-            if let Ok(Err(e)) = res {
-                let _ = this.update(cx, |app, cx| {
-                    app.set_banner(format!("Interrupt failed: {e}"), true);
-                    cx.notify();
-                });
-            }
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(Ok(session)) => {
+                        if let Some(existing) = app.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        }
+                        app.attach_failure = None;
+                        app.active_terminal = None;
+                        if app.selected_session_id == Some(session.id)
+                            && app.session_view_mode == SessionViewMode::Terminal
+                        {
+                            app.attach_terminal_for_session(
+                                session.id,
+                                session.tmux_session.clone(),
+                                cx,
+                            );
+                        }
+                        app.set_banner(format!("Restarted {}", session.name), false);
+                        app.refresh_all(cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Restart failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Restart failed: {e}"), true),
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
+    }
+
+    // ---- Git actions (stage, unstage, discard, commit) --------------------------------------
+
+    pub fn git_stage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        if self.git_busy {
+            return;
+        }
+        let epoch = self.host_epoch;
+        self.git_busy = true;
+        self.confirming_discard_file = None;
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.git_stage(sid, &paths).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                app.git_busy = false;
+                match res {
+                    Ok(Ok(diff)) => {
+                        if app.selected_session_id == Some(sid) {
+                            app.active_diff_session_id = Some(sid);
+                            app.active_diff = Some(diff);
+                        }
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Stage failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Stage failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_unstage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        if self.git_busy {
+            return;
+        }
+        let epoch = self.host_epoch;
+        self.git_busy = true;
+        self.confirming_discard_file = None;
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.git_unstage(sid, &paths).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                app.git_busy = false;
+                match res {
+                    Ok(Ok(diff)) => {
+                        if app.selected_session_id == Some(sid) {
+                            app.active_diff_session_id = Some(sid);
+                            app.active_diff = Some(diff);
+                        }
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Unstage failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Unstage failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        if self.git_busy {
+            return;
+        }
+        let epoch = self.host_epoch;
+        self.git_busy = true;
+        self.confirming_discard_file = None;
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        let p_clone = path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.git_discard(sid, &p_clone).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                app.git_busy = false;
+                match res {
+                    Ok(Ok(diff)) => {
+                        if app.selected_session_id == Some(sid) {
+                            app.active_diff_session_id = Some(sid);
+                            app.active_diff = Some(diff);
+                            if app.selected_diff_file.as_deref() == Some(path.as_str()) {
+                                app.selected_diff_file = None;
+                                app.active_file_patch = None;
+                            }
+                            app.patch_comments.retain(|c| c.file != path);
+                        }
+                        app.set_banner(format!("Discarded changes in {path}."), false);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Discard failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Discard failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_commit_from_form(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        if self.git_busy {
+            return;
+        }
+        let message = self.input_commit_msg.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            self.set_banner("Enter a commit message first.", true);
+            cx.notify();
+            return;
+        }
+        let epoch = self.host_epoch;
+        self.git_busy = true;
+        cx.notify();
+        let rt = self.rt.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.git_commit(sid, &message).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch != epoch {
+                    return;
+                }
+                app.git_busy = false;
+                match res {
+                    Ok(Ok(committed)) => {
+                        app.input_commit_msg.update(cx, |i, cx| i.set_value("", cx));
+                        app.selected_diff_file = None;
+                        app.active_file_patch = None;
+                        app.set_banner(
+                            format!(
+                                "Committed {} — {}",
+                                committed.commit_hash, committed.summary
+                            ),
+                            false,
+                        );
+                        app.fetch_diff_for_session(sid, cx);
+                    }
+                    Ok(Err(e)) => app.set_banner(format!("Commit failed: {e}"), true),
+                    Err(e) => app.set_banner(format!("Commit failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---- Inline patch review comments -------------------------------------------------------
@@ -1934,6 +2396,7 @@ impl ClanmanApp {
         self.usage_fetched_at = None;
         self.client = self.api_client();
         self.refresh_all(cx);
+        self.start_event_stream(cx);
         cx.notify();
     }
 
@@ -2016,6 +2479,7 @@ impl ClanmanApp {
     }
 
     pub fn fetch_chat_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let epoch = self.host_epoch;
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -2024,7 +2488,7 @@ impl ClanmanApp {
                 .await;
             if let Ok(Ok(chat)) = res {
                 let _ = this.update(cx, |app, cx| {
-                    if app.selected_session_id == Some(session_id) {
+                    if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
                         let working = chat.is_working;
                         app.active_chat = Some(chat);
                         app.sync_working(working, cx);
@@ -2324,6 +2788,7 @@ impl ClanmanApp {
     }
 
     pub fn fetch_diff_for_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let epoch = self.host_epoch;
         let rt = self.rt.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -2332,7 +2797,7 @@ impl ClanmanApp {
                 .await;
             if let Ok(Ok(diff)) = res {
                 let _ = this.update(cx, |app, cx| {
-                    if app.selected_session_id == Some(session_id) {
+                    if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
                         app.active_diff_session_id = Some(session_id);
                         app.active_diff = Some(diff);
                         cx.notify();
@@ -2347,6 +2812,7 @@ impl ClanmanApp {
         let Some(session_id) = self.selected_session_id else {
             return;
         };
+        let epoch = self.host_epoch;
         self.selected_diff_file = Some(file_path.clone());
         self.loading_file_patch = true;
         self.active_file_patch = None;
@@ -2360,8 +2826,9 @@ impl ClanmanApp {
                 .spawn(async move { client.session_file_patch(session_id, &req_path).await })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                // Guard against stale response after switching session or file
-                if app.selected_session_id == Some(session_id)
+                // Guard against stale response after switching host, session or file
+                if app.host_epoch == epoch
+                    && app.selected_session_id == Some(session_id)
                     && app.selected_diff_file.as_deref() == Some(file_path.as_str())
                 {
                     app.loading_file_patch = false;
@@ -3346,6 +3813,7 @@ impl Render for ClanmanApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resizing_panel.take().is_some() {
+                        this.persist_layout();
                         cx.notify();
                     }
                 }),
@@ -3354,6 +3822,7 @@ impl Render for ClanmanApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resizing_panel.take().is_some() {
+                        this.persist_layout();
                         cx.notify();
                     }
                 }),
@@ -3425,6 +3894,7 @@ impl Render for ClanmanApp {
                         }
                         ("b", false, false) => {
                             this.sidebar_open = !this.sidebar_open;
+                            this.persist_layout();
                             true
                         }
                         ("/", false, false) => {
@@ -3484,6 +3954,7 @@ impl Render for ClanmanApp {
                         }
                         ("i", false, true) => {
                             this.inspector_open = !this.inspector_open;
+                            this.persist_layout();
                             true
                         }
                         ("j", false, false) => {
@@ -3681,6 +4152,7 @@ impl Render for ClanmanApp {
                 el.child(self.render_shortcuts_modal(cx))
             })
             .when_some(self.status_banner.clone(), |el, (msg, is_err)| {
+                let jump_sid = self.banner_session;
                 el.child(
                     div().absolute().bottom_4().right_4().child(
                         div()
@@ -3694,11 +4166,26 @@ impl Render for ClanmanApp {
                             .shadow_lg()
                             .overflow_hidden()
                             .flex()
-                            .child(
-                                div()
-                                    .w(px(3.0))
-                                    .bg(if is_err { t.red() } else { t.accent() }),
-                            )
+                            .when(jump_sid.is_some(), |el| el.cursor_pointer())
+                            .when_some(jump_sid, |el, sid| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(s) =
+                                        this.sessions.iter().find(|s| s.id == sid).cloned()
+                                    {
+                                        this.select_session(&s, cx);
+                                    }
+                                    this.status_banner = None;
+                                    this.banner_session = None;
+                                    cx.notify();
+                                }))
+                            })
+                            .child(div().w(px(3.0)).bg(if is_err {
+                                t.red()
+                            } else if jump_sid.is_some() {
+                                t.yellow()
+                            } else {
+                                t.accent()
+                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -3711,11 +4198,19 @@ impl Render for ClanmanApp {
                                     .child(div().pt(px(1.0)).child(ui::icon(
                                         if is_err {
                                             IconName::CircleAlert
+                                        } else if jump_sid.is_some() {
+                                            IconName::Bell
                                         } else {
                                             IconName::CircleCheck
                                         },
                                         15.0,
-                                        if is_err { t.red() } else { t.accent() },
+                                        if is_err {
+                                            t.red()
+                                        } else if jump_sid.is_some() {
+                                            t.yellow()
+                                        } else {
+                                            t.accent()
+                                        },
                                     )))
                                     .child(
                                         div()
@@ -3729,7 +4224,9 @@ impl Render for ClanmanApp {
                                         ui::icon_button("dismiss-banner", IconName::X, false, &t)
                                             .size(px(20.0))
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.status_banner = None;
+                                                this.banner_session = None;
                                                 cx.notify();
                                             })),
                                     ),
@@ -3806,6 +4303,87 @@ fn save_recent_projects(projects: &[String]) {
     if let Ok(json) = serde_json::to_string_pretty(projects) {
         let _ = std::fs::write(path, json);
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LayoutPrefs {
+    sidebar_open: bool,
+    inspector_open: bool,
+    inspector_width: f32,
+    shell_height: f32,
+    shell_width: f32,
+}
+
+impl Default for LayoutPrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_open: true,
+            inspector_open: true,
+            inspector_width: INSPECTOR_W,
+            shell_height: SHELL_PANEL_H,
+            shell_width: SHELL_PANEL_W,
+        }
+    }
+}
+
+fn layout_prefs_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman")
+        .join("layout.json")
+}
+
+fn load_layout_prefs() -> LayoutPrefs {
+    std::fs::read_to_string(layout_prefs_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<LayoutPrefs>(&s).ok())
+        .map(|mut p| {
+            p.inspector_width = p.inspector_width.clamp(280.0, 660.0);
+            p.shell_height = p.shell_height.clamp(140.0, 560.0);
+            p.shell_width = p.shell_width.clamp(260.0, 760.0);
+            p
+        })
+        .unwrap_or_default()
+}
+
+fn save_layout_prefs(prefs: &LayoutPrefs) {
+    let path = layout_prefs_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Fire a non-blocking OS desktop notification when a background session needs attention.
+fn send_desktop_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&body),
+                esc(&title)
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Clanman", "-u", "normal", &title, &body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
 }
 
 fn try_spawn_local_daemon() -> Result<(), String> {

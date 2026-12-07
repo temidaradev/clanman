@@ -71,6 +71,7 @@ impl ClanmanApp {
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.inspector_open = !this.inspector_open;
+            this.persist_layout();
             cx.notify();
         }))
     }
@@ -187,6 +188,7 @@ impl ClanmanApp {
 
         let sid = s.id;
         let has_wt = s.worktree_path.is_some();
+        let is_exited = matches!(s.status, SessionStatus::Exited { .. });
         let confirming = self.confirming_end_session == Some(sid);
         let yes_no = matches!(
             &s.status,
@@ -270,6 +272,23 @@ impl ClanmanApp {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(is_exited, |el| {
+                        el.child(
+                            ui::button(
+                                "btn-restart-session",
+                                Some(IconName::RefreshCw),
+                                "Restart",
+                                Btn::Primary,
+                                &t,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.restart_session(sid, cx);
+                                },
+                            )),
+                        )
+                        .child(div().w(px(4.0)))
+                    })
                     .when(
                         yes_no
                             && (!is_chat

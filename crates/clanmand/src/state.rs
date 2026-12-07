@@ -260,6 +260,65 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Respawn a session's tmux pane in place using its saved harness, profile, model and workspace.
+    pub async fn restart_session(&self, id: Uuid) -> Result<Session> {
+        let mut session = self
+            .store
+            .get_session(id)?
+            .ok_or_else(|| anyhow!("session not found"))?;
+        self.chat.cancel(id);
+        self.chat.input.clear_session(id).await;
+        let _ = self.tmux.kill_session(&session.tmux_session).await;
+
+        let effective_cwd = session
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| session.workspace_path.clone());
+        if !Path::new(&effective_cwd).exists() {
+            return Err(anyhow!("workspace path no longer exists: {effective_cwd}"));
+        }
+
+        let profile = match &session.profile_id {
+            Some(pid) => self.store.get_profile(pid)?,
+            None => None,
+        };
+        let autolith_cliproxy = if matches!(session.harness, HarnessKind::Autolith) {
+            self.autolith_cliproxy_context().await
+        } else {
+            None
+        };
+        let resume_id = self.store.get_provider_session_id(id);
+        let (shell_cmd, env_vars) = self.harnesses.build_launch(
+            id,
+            &session.harness,
+            profile.as_ref(),
+            session.model_override.as_deref(),
+            None,
+            resume_id.as_deref(),
+            session.skip_permissions,
+            autolith_cliproxy.as_ref(),
+        );
+        self.tmux
+            .create_session(&session.tmux_session, &effective_cwd, &env_vars, &shell_cmd)
+            .await?;
+
+        session.status = SessionStatus::Running;
+        session.last_activity_at = Utc::now();
+        session.branch = git::current_branch(&effective_cwd).await;
+        self.store.upsert_session(&session)?;
+        let _ = self.store.append_chat_turn(
+            id,
+            clanman_protocol::ChatRole::Status,
+            Some("Restarted"),
+            "Restarted session.",
+        );
+        self.emit(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        self.emit(DaemonEvent::ChatUpdated { session_id: id });
+        Ok(session)
+    }
+
     /// One-click auto-detect / generate config / start CLIProxyAPI & sync `cliproxy-default` profile.
     pub async fn cliproxy_autoconfig(&self) -> Result<CliProxyAutoConfigResponse> {
         let cfg = self.cliproxy.auto_discover_or_generate()?;

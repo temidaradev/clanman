@@ -41,6 +41,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/keys", post(send_keys))
         .route("/api/v1/sessions/{id}/input", post(respond_to_input))
         .route("/api/v1/sessions/{id}/prompt", post(send_prompt))
+        .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
+        .route("/api/v1/sessions/{id}/restart", post(restart_session))
         .route("/api/v1/sessions/{id}/export", get(export_session))
         .route(
             "/api/v1/sessions/import",
@@ -63,6 +65,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/capture", get(capture_pane))
         .route("/api/v1/sessions/{id}/diff", get(session_diff))
         .route("/api/v1/sessions/{id}/diff/file", get(session_file_patch))
+        .route("/api/v1/sessions/{id}/git/stage", post(git_stage))
+        .route("/api/v1/sessions/{id}/git/unstage", post(git_unstage))
+        .route("/api/v1/sessions/{id}/git/discard", post(git_discard))
+        .route("/api/v1/sessions/{id}/git/commit", post(git_commit))
         .route("/api/v1/sessions/{id}/pty", get(session_pty_ws))
         // Integrated shell (like VS Code's terminal panel) in the session's folder.
         .route(
@@ -188,7 +194,9 @@ async fn update_session(
         Ok(None) => return err(StatusCode::NOT_FOUND, "session not found".into()),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if st.chat.is_working(id) {
+    let changing_runtime =
+        req.harness.is_some() || req.profile_id.is_some() || req.model_override.is_some();
+    if changing_runtime && st.chat.is_working(id) {
         return err(
             StatusCode::CONFLICT,
             "the agent is mid-turn; change the model once it finishes".into(),
@@ -357,10 +365,164 @@ async fn respond_to_input(
     Json(req): Json<clanman_protocol::ChatInputResponse>,
 ) -> impl IntoResponse {
     match crate::chat_input::respond(&st, id, req).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
+        Ok(()) => {
+            st.emit(clanman_protocol::DaemonEvent::ChatUpdated { session_id: id });
+            (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+        }
         Err(e) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": e.to_string()})),
+        ),
+    }
+}
+
+async fn cancel_turn(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(session) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let cancelled_runner = st.chat.cancel(id);
+    if st.tmux.pane_alive(&session.tmux_session).await {
+        let _ = st
+            .tmux
+            .send_keys(&session.tmux_session, "Escape", false)
+            .await;
+    }
+    st.emit(clanman_protocol::DaemonEvent::ChatUpdated { session_id: id });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "cancelled": true, "runner": cancelled_runner })),
+    )
+}
+
+async fn restart_session(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    match st.restart_session(id).await {
+        Ok(session) => (StatusCode::OK, Json(serde_json::json!(session))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+fn session_git_dir(
+    st: &DaemonState,
+    id: Uuid,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    match st.store.get_session(id) {
+        Ok(Some(s)) => Ok(s.worktree_path.unwrap_or(s.workspace_path)),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )),
+    }
+}
+
+async fn git_stage(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::GitPathsRequest>,
+) -> impl IntoResponse {
+    let dir = match session_git_dir(&st, id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match git::stage_files(&dir, &req.paths).await {
+        Ok(diff) => {
+            st.emit(clanman_protocol::DaemonEvent::DiffUpdated {
+                session_id: id,
+                diff: diff.clone(),
+            });
+            (StatusCode::OK, Json(serde_json::json!(diff)))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn git_unstage(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::GitPathsRequest>,
+) -> impl IntoResponse {
+    let dir = match session_git_dir(&st, id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match git::unstage_files(&dir, &req.paths).await {
+        Ok(diff) => {
+            st.emit(clanman_protocol::DaemonEvent::DiffUpdated {
+                session_id: id,
+                diff: diff.clone(),
+            });
+            (StatusCode::OK, Json(serde_json::json!(diff)))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn git_discard(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::GitDiscardRequest>,
+) -> impl IntoResponse {
+    let dir = match session_git_dir(&st, id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match git::discard_file(&dir, &req.path).await {
+        Ok(diff) => {
+            st.emit(clanman_protocol::DaemonEvent::DiffUpdated {
+                session_id: id,
+                diff: diff.clone(),
+            });
+            (StatusCode::OK, Json(serde_json::json!(diff)))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn git_commit(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<clanman_protocol::GitCommitRequest>,
+) -> impl IntoResponse {
+    let dir = match session_git_dir(&st, id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match git::commit_staged(&dir, &req.message).await {
+        Ok(resp) => {
+            let diff = git::diff_summary(&dir).await;
+            st.emit(clanman_protocol::DaemonEvent::DiffUpdated {
+                session_id: id,
+                diff,
+            });
+            (StatusCode::OK, Json(serde_json::json!(resp)))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
         ),
     }
 }

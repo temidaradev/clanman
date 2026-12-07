@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
-use clanman_protocol::{GitDiffSummary, GitFileChange, GitFilePatch};
+use clanman_protocol::{GitCommitResponse, GitDiffSummary, GitFileChange, GitFilePatch};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 
 pub async fn is_git_repo(dir: &str) -> bool {
@@ -116,9 +116,18 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
     }
 
     let branch = current_branch(dir).await;
+    let (ahead, behind) = ahead_behind(dir).await;
 
     let status_out = Command::new("git")
-        .args(["-C", dir, "status", "--porcelain", "-uall"])
+        .args([
+            "-C",
+            dir,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ])
         .output()
         .await
         .ok();
@@ -160,8 +169,16 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
     // Collect numstat from both unstaged (`git diff`) and staged (`git diff --cached`)
     let mut stats: HashMap<String, (u32, u32)> = HashMap::new();
     for args in [
-        vec!["-C", dir, "diff", "--numstat"],
-        vec!["-C", dir, "diff", "--cached", "--numstat"],
+        vec!["-C", dir, "-c", "core.quotepath=false", "diff", "--numstat"],
+        vec![
+            "-C",
+            dir,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--numstat",
+        ],
     ] {
         if let Ok(numstat) = Command::new("git").args(&args).output().await {
             for line in String::from_utf8_lossy(&numstat.stdout).lines() {
@@ -205,11 +222,217 @@ pub async fn diff_summary(dir: &str) -> GitDiffSummary {
     GitDiffSummary {
         is_git_repo: true,
         branch,
-        ahead: 0,
-        behind: 0,
+        ahead,
+        behind,
         files,
         unified_diff,
     }
+}
+
+fn parse_ahead_behind(stdout: &str) -> (u32, u32) {
+    let mut parts = stdout.split_whitespace();
+    let behind = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let ahead = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (ahead, behind)
+}
+
+async fn ahead_behind(dir: &str) -> (u32, u32) {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            dir,
+            "rev-list",
+            "--left-right",
+            "--count",
+            "@{u}...HEAD",
+        ])
+        .output()
+        .await
+        .ok();
+    match out {
+        Some(o) if o.status.success() => parse_ahead_behind(&String::from_utf8_lossy(&o.stdout)),
+        _ => (0, 0),
+    }
+}
+
+pub fn validate_rel_path(rel_path: &str) -> Result<()> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("invalid relative file path"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(anyhow!("absolute paths are not allowed"));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) if seg == ".git" => {
+                return Err(anyhow!("cannot modify .git internals"));
+            }
+            Component::Normal(_) => {}
+            _ => return Err(anyhow!("path traversal is not allowed")),
+        }
+    }
+    Ok(())
+}
+
+/// Stage specific files (empty `paths` = stage all changes).
+pub async fn stage_files(dir: &str, paths: &[String]) -> Result<GitDiffSummary> {
+    if !is_git_repo(dir).await {
+        return Err(anyhow!("not a git repository"));
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", dir, "add"]);
+    if paths.is_empty() {
+        cmd.arg("-A");
+    } else {
+        cmd.arg("--");
+        for p in paths {
+            validate_rel_path(p)?;
+            cmd.arg(p);
+        }
+    }
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("git add failed: {}", stderr.trim()));
+    }
+    Ok(diff_summary(dir).await)
+}
+
+/// Unstage specific files (empty `paths` = unstage all staged files).
+pub async fn unstage_files(dir: &str, paths: &[String]) -> Result<GitDiffSummary> {
+    if !is_git_repo(dir).await {
+        return Err(anyhow!("not a git repository"));
+    }
+    let has_head = Command::new("git")
+        .args(["-C", dir, "rev-parse", "--verify", "HEAD"])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let mut cmd = Command::new("git");
+    if has_head {
+        cmd.args(["-C", dir, "reset", "HEAD"]);
+    } else {
+        cmd.args(["-C", dir, "rm", "--cached", "-r", "--ignore-unmatch"]);
+    }
+    if !paths.is_empty() {
+        cmd.arg("--");
+        for p in paths {
+            validate_rel_path(p)?;
+            cmd.arg(p);
+        }
+    } else if !has_head {
+        cmd.arg(".");
+    }
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("git unstage failed: {}", stderr.trim()));
+    }
+    Ok(diff_summary(dir).await)
+}
+
+/// Discard uncommitted changes for a single file (tracked or untracked).
+pub async fn discard_file(dir: &str, rel_path: &str) -> Result<GitDiffSummary> {
+    if !is_git_repo(dir).await {
+        return Err(anyhow!("not a git repository"));
+    }
+    validate_rel_path(rel_path)?;
+
+    let tracked = Command::new("git")
+        .args(["-C", dir, "ls-files", "--error-unmatch", "--", rel_path])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if tracked {
+        let has_head = Command::new("git")
+            .args(["-C", dir, "rev-parse", "--verify", "HEAD"])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_head {
+            let out = Command::new("git")
+                .args(["-C", dir, "checkout", "HEAD", "--", rel_path])
+                .output()
+                .await?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow!("git discard failed: {}", stderr.trim()));
+            }
+        } else {
+            let _ = Command::new("git")
+                .args(["-C", dir, "rm", "--cached", "-f", "--", rel_path])
+                .output()
+                .await;
+        }
+    } else {
+        // Untracked file: remove safely only if confined inside canonical repo root.
+        let root = std::fs::canonicalize(dir)?;
+        let full = root.join(rel_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&full)?;
+            } else {
+                let real = std::fs::canonicalize(&full)?;
+                if !real.starts_with(&root) || real == root {
+                    return Err(anyhow!("refusing to delete path outside repository"));
+                }
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(&real)?;
+                } else {
+                    std::fs::remove_file(&real)?;
+                }
+            }
+        }
+    }
+    Ok(diff_summary(dir).await)
+}
+
+/// Commit staged changes with `message`.
+pub async fn commit_staged(dir: &str, message: &str) -> Result<GitCommitResponse> {
+    if !is_git_repo(dir).await {
+        return Err(anyhow!("not a git repository"));
+    }
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err(anyhow!("commit message cannot be empty"));
+    }
+    let out = Command::new("git")
+        .args(["-C", dir, "commit", "-m", msg])
+        .output()
+        .await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(anyhow!("git commit failed: {detail}"));
+    }
+    let hash_out = Command::new("git")
+        .args(["-C", dir, "rev-parse", "--short", "HEAD"])
+        .output()
+        .await?;
+    let commit_hash = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+    let summary = msg.lines().next().unwrap_or(msg).to_string();
+    Ok(GitCommitResponse {
+        commit_hash,
+        summary,
+    })
 }
 
 /// Return the full reviewable unified patch for a single file (works for staged, unstaged, and untracked new files).
@@ -329,4 +552,76 @@ async fn run_git_diff_all(dir: &str) -> String {
         }
     }
     combined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_relative_paths_strictly() {
+        assert!(validate_rel_path("src/main.rs").is_ok());
+        assert!(validate_rel_path("a/b/c.txt").is_ok());
+        assert!(validate_rel_path("").is_err());
+        assert!(validate_rel_path("../secret").is_err());
+        assert!(validate_rel_path("src/../../etc/passwd").is_err());
+        assert!(validate_rel_path("/etc/passwd").is_err());
+        assert!(validate_rel_path(".git/config").is_err());
+        assert!(validate_rel_path("-rf").is_err());
+    }
+
+    #[test]
+    fn parses_rev_list_ahead_behind() {
+        assert_eq!(parse_ahead_behind("2\t5\n"), (5, 2));
+        assert_eq!(parse_ahead_behind("0 0"), (0, 0));
+        assert_eq!(parse_ahead_behind(""), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn stage_unstage_commit_and_discard_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("clanman-git-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().to_string();
+
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run(&["init"]).status.success());
+        assert!(
+            run(&["config", "user.email", "test@example.com"])
+                .status
+                .success()
+        );
+        assert!(run(&["config", "user.name", "Test User"]).status.success());
+
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        let diff = stage_files(&d, &["hello.txt".into()]).await.unwrap();
+        assert!(diff.files.iter().any(|f| f.path == "hello.txt" && f.staged));
+
+        let diff = unstage_files(&d, &["hello.txt".into()]).await.unwrap();
+        assert!(
+            diff.files
+                .iter()
+                .any(|f| f.path == "hello.txt" && !f.staged)
+        );
+
+        stage_files(&d, &[]).await.unwrap();
+        let commit = commit_staged(&d, "initial commit").await.unwrap();
+        assert!(!commit.commit_hash.is_empty());
+
+        std::fs::write(dir.join("hello.txt"), "modified\n").unwrap();
+        let diff = discard_file(&d, "hello.txt").await.unwrap();
+        assert!(diff.files.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello.txt")).unwrap(),
+            "hello\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

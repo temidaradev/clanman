@@ -459,6 +459,88 @@ impl ClanmanClient {
         Self::decode_json(resp).await
     }
 
+    /// Cancel an active turn (structured runner and/or live tmux TUI).
+    pub async fn cancel_turn(&self, id: Uuid) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/cancel", self.base_url))
+            .send()
+            .await?;
+        Self::check_ok(resp).await
+    }
+
+    /// Restart an exited or crashed session in place.
+    pub async fn restart_session(&self, id: Uuid) -> Result<Session> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/restart", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Stage specific files (empty = stage all).
+    pub async fn git_stage(&self, id: Uuid, paths: &[String]) -> Result<GitDiffSummary> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/git/stage", self.base_url))
+            .json(&clanman_protocol::GitPathsRequest {
+                paths: paths.to_vec(),
+            })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Unstage specific files (empty = unstage all).
+    pub async fn git_unstage(&self, id: Uuid, paths: &[String]) -> Result<GitDiffSummary> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{id}/git/unstage",
+                self.base_url
+            ))
+            .json(&clanman_protocol::GitPathsRequest {
+                paths: paths.to_vec(),
+            })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Discard uncommitted changes for a single file.
+    pub async fn git_discard(&self, id: Uuid, path: &str) -> Result<GitDiffSummary> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{id}/git/discard",
+                self.base_url
+            ))
+            .json(&clanman_protocol::GitDiscardRequest {
+                path: path.to_string(),
+            })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Commit staged changes in the session's git repository.
+    pub async fn git_commit(
+        &self,
+        id: Uuid,
+        message: &str,
+    ) -> Result<clanman_protocol::GitCommitResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sessions/{id}/git/commit", self.base_url))
+            .json(&clanman_protocol::GitCommitRequest {
+                message: message.to_string(),
+            })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     pub async fn list_profiles(&self) -> Result<Vec<ProviderProfile>> {
         let resp = self
             .http

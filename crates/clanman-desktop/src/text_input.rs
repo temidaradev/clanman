@@ -17,6 +17,8 @@ pub struct TextInput {
     cursor: usize,
     /// Optional selection anchor in `char` units (selection spans `anchor..cursor`).
     selection: Option<usize>,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
     focus_handle: FocusHandle,
 }
 
@@ -39,6 +41,8 @@ impl TextInput {
             multiline: false,
             cursor,
             selection: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -49,6 +53,8 @@ impl TextInput {
             self.value.clear();
             self.cursor = 0;
             self.selection = None;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             self.masked = secret;
         }
     }
@@ -127,7 +133,46 @@ impl TextInput {
         self.value = value.into();
         self.cursor = self.value.chars().count();
         self.selection = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         cx.notify();
+    }
+
+    fn push_undo(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(v, _)| v == &self.value)
+        {
+            return;
+        }
+        self.undo_stack.push((self.value.clone(), self.cursor));
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some((prev_val, prev_cur)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push((self.value.clone(), self.cursor));
+        self.value = prev_val;
+        self.cursor = prev_cur.min(self.char_len());
+        self.selection = None;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some((next_val, next_cur)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push((self.value.clone(), self.cursor));
+        self.value = next_val;
+        self.cursor = next_cur.min(self.char_len());
+        self.selection = None;
+        true
     }
 
     fn char_len(&self) -> usize {
@@ -166,6 +211,7 @@ impl TextInput {
     }
 
     fn insert_str(&mut self, s: &str) {
+        self.push_undo();
         self.delete_selection();
         let b = self.byte_index(self.cursor);
         self.value.insert_str(b, s);
@@ -226,6 +272,27 @@ impl TextInput {
             ks.modifiers.control
         };
 
+        // Undo (Cmd/Ctrl+Z) & Redo (Cmd/Ctrl+Shift+Z or Ctrl+Y)
+        if shortcut && ks.key.eq_ignore_ascii_case("z") {
+            let changed = if ks.modifiers.shift {
+                self.redo()
+            } else {
+                self.undo()
+            };
+            if changed {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if shortcut && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("y") {
+            if self.redo() {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // Select all (Cmd/Ctrl+A)
         if shortcut && ks.key.eq_ignore_ascii_case("a") {
             let len = self.char_len();
@@ -255,6 +322,7 @@ impl TextInput {
             {
                 let text = self.value[self.byte_index(s)..self.byte_index(e)].to_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.push_undo();
                 self.delete_selection();
                 cx.notify();
             }
@@ -430,6 +498,9 @@ impl TextInput {
                 return;
             }
             "backspace" => {
+                if self.selected_range().is_some() || self.cursor > 0 {
+                    self.push_undo();
+                }
                 if !self.delete_selection() && self.cursor > 0 {
                     let b_start = self.byte_index(self.cursor - 1);
                     let b_end = self.byte_index(self.cursor);
@@ -442,6 +513,9 @@ impl TextInput {
             }
             "delete" => {
                 let len = self.char_len();
+                if self.selected_range().is_some() || self.cursor < len {
+                    self.push_undo();
+                }
                 if !self.delete_selection() && self.cursor < len {
                     let b_start = self.byte_index(self.cursor);
                     let b_end = self.byte_index(self.cursor + 1);

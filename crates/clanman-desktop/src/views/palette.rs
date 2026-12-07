@@ -25,6 +25,7 @@ pub(crate) enum PaletteAction {
     ArchiveCurrent,
     RenameCurrent,
     CopyAttachCurrent,
+    RestartCurrent,
     RefreshUsage,
     RefreshAll,
     FocusSidebarSearch,
@@ -207,6 +208,16 @@ impl ClanmanApp {
                         shortcut: None,
                         section: "Actions",
                         action: PaletteAction::CopyAttachCurrent,
+                    });
+                    items.push(PaletteEntry {
+                        id: "act:restart".into(),
+                        title: "Restart current session".into(),
+                        subtitle: Some("Respawn tmux pane in place".into()),
+                        icon: IconName::RefreshCw,
+                        dot: None,
+                        shortcut: None,
+                        section: "Actions",
+                        action: PaletteAction::RestartCurrent,
                     });
                     if !self.subagents.is_empty() {
                         let running = self
@@ -665,9 +676,11 @@ impl ClanmanApp {
             }
             PaletteAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                self.persist_layout();
             }
             PaletteAction::ToggleInspector => {
                 self.inspector_open = !self.inspector_open;
+                self.persist_layout();
             }
             PaletteAction::PinCurrent => {
                 if let Some(s) = self
@@ -710,6 +723,11 @@ impl ClanmanApp {
                     );
                     cx.write_to_clipboard(ClipboardItem::new_string(cmd));
                     self.set_banner("Copied tmux attach command.", false);
+                }
+            }
+            PaletteAction::RestartCurrent => {
+                if let Some(sid) = self.selected_session_id {
+                    self.restart_session(sid, cx);
                 }
             }
             PaletteAction::RefreshUsage => {
