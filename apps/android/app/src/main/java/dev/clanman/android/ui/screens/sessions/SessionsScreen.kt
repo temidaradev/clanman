@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Unarchive
@@ -61,6 +62,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +72,7 @@ import dev.clanman.android.data.api.ConnectApi
 import dev.clanman.android.data.api.RouteKind
 import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.Session
+import dev.clanman.android.data.model.SessionStatus
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.ui.components.Badge
@@ -134,12 +138,21 @@ fun SessionsScreen(
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var openArchived by remember { mutableStateOf(setOf<String>()) }
+    var collapsedProjects by remember { mutableStateOf(setOf<String>()) }
     var showSwitcher by remember { mutableStateOf(false) }
     var showNew by remember { mutableStateOf(false) }
+    var newSessionHostId by remember { mutableStateOf<String?>(null) }
+    var newSessionWorkspace by remember { mutableStateOf<String?>(null) }
     var renaming by remember { mutableStateOf<HostSession?>(null) }
     var ending by remember { mutableStateOf<HostSession?>(null) }
     var moving by remember { mutableStateOf<HostSession?>(null) }
     val focus = remember { FocusRequester() }
+
+    fun openNewSession(hostId: String? = null, workspace: String? = null) {
+        newSessionHostId = hostId
+        newSessionWorkspace = workspace
+        showNew = true
+    }
 
     // Single host: just the open one. All-machines list: every host, in host order.
     val shown = if (multi) hosts else listOfNotNull(host)
@@ -180,7 +193,7 @@ fun SessionsScreen(
                     Icon(Icons.Outlined.UnfoldMore, "Switch host", tint = c.textFaint, modifier = Modifier.size(16.dp))
                 }
                 Spacer(Modifier.weight(1f))
-                if (sidebar && host != null) ClanIconButton(Icons.Outlined.Add, "New session", { showNew = true })
+                if (sidebar && host != null) ClanIconButton(Icons.Outlined.Add, "New session", { openNewSession() })
                 ClanIconButton(
                     if (searching) Icons.Outlined.Close else Icons.Outlined.Search,
                     if (searching) "Close search" else "Search",
@@ -226,6 +239,7 @@ fun SessionsScreen(
                                 onOpen = { onOpenSession(h.id, s.id) },
                                 onPin = { repo.updateSession(s.id, UpdateSessionRequest(pinned = !s.pinned), hostId = h.id) },
                                 onArchive = { repo.updateSession(s.id, UpdateSessionRequest(archived = !s.archived), hostId = h.id) },
+                                onRestart = { repo.restartSession(s.id, hostId = h.id) },
                                 onApprove = { yes -> repo.approve(s, yes, hostId = h.id) },
                                 onRename = { renaming = HostSession(h.id, s) },
                                 onEnd = { ending = HostSession(h.id, s) },
@@ -264,6 +278,11 @@ fun SessionsScreen(
                                 prefix = prefix,
                                 list = list,
                                 row = row,
+                                collapsedProjects = collapsedProjects,
+                                onToggleProject = { key ->
+                                    collapsedProjects = if (key in collapsedProjects) collapsedProjects - key else collapsedProjects + key
+                                },
+                                onNewInWorkspace = { ws -> openNewSession(hostId = h.id, workspace = ws) },
                                 archivedOpen = prefix in openArchived,
                                 onToggleArchived = { openArchived = if (prefix in openArchived) openArchived - prefix else openArchived + prefix },
                             )
@@ -280,7 +299,7 @@ fun SessionsScreen(
                                 icon = Icons.Outlined.Terminal,
                                 title = "No sessions yet",
                                 description = "Start an agent in a workspace on ${host?.name ?: "this computer"}.",
-                                action = { ClanButton("New session", { showNew = true }, kind = ButtonKind.Primary, icon = Icons.Outlined.Add) },
+                                action = { ClanButton("New session", { openNewSession() }, kind = ButtonKind.Primary, icon = Icons.Outlined.Add) },
                             )
                         }
                     }
@@ -290,7 +309,7 @@ fun SessionsScreen(
 
         if (host != null && !sidebar) {
             FloatingActionButton(
-                onClick = { showNew = true },
+                onClick = { openNewSession() },
                 containerColor = c.accent,
                 contentColor = c.onAccent,
                 shape = RoundedCornerShape(16.dp),
@@ -303,6 +322,8 @@ fun SessionsScreen(
     if (showNew) {
         NewSessionSheet(
             repo = repo,
+            initialHostId = newSessionHostId,
+            initialWorkspace = newSessionWorkspace,
             onDismiss = { showNew = false },
             onCreated = { hostId, s -> showNew = false; onOpenSession(hostId, s.id) },
         )
@@ -336,18 +357,78 @@ fun SessionsScreen(
     }
 }
 
-/** One machine's sessions: Needs attention, Pinned, one group per project, then a collapsible Archived. */
+/** One machine's sessions: Needs attention, Pinned, one collapsible group per project, then a collapsible Archived. */
 private fun LazyListScope.sessionGroups(
     prefix: String,
     list: List<Session>,
     row: @Composable (Session) -> Unit,
+    collapsedProjects: Set<String>,
+    onToggleProject: (String) -> Unit,
+    onNewInWorkspace: (String) -> Unit,
     archivedOpen: Boolean,
     onToggleArchived: () -> Unit,
 ) {
     val groups = group(list)
     section("$prefix-attention", "Needs attention", groups.attention, row)
     section("$prefix-pinned", "Pinned", groups.pinned, row)
-    groups.projects.forEach { (project, sessions) -> section("$prefix-p-$project", project, sessions, row) }
+    groups.projects.forEach { (project, sessions) ->
+        val groupKey = "$prefix-p-$project"
+        val collapsed = groupKey in collapsedProjects
+        val workspacePath = sessions.firstOrNull()?.workspacePath
+        item("h-$groupKey") {
+            val c = Clan.colors
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 14.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(ClanRadius.row))
+                        .clickable { onToggleProject(groupKey) }
+                        .padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        project,
+                        style = ClanType.label.copy(fontWeight = FontWeight.SemiBold),
+                        color = c.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.Outlined.ExpandMore,
+                        if (collapsed) "Expand $project" else "Collapse $project",
+                        tint = c.textFaint,
+                        modifier = Modifier.size(14.dp).rotate(if (collapsed) -90f else 0f),
+                    )
+                    if (collapsed) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("${sessions.size}", color = c.textFaint, fontSize = 11.sp)
+                    }
+                }
+                if (workspacePath != null) {
+                    Box(
+                        Modifier
+                            .padding(end = 6.dp)
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(ClanRadius.control))
+                            .clickable { onNewInWorkspace(workspacePath) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Outlined.Add, "New session in $project", tint = c.textFaint, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+        }
+        if (!collapsed) {
+            items(sessions, key = { "$groupKey-${it.id}" }) { row(it) }
+        }
+    }
     if (groups.archived.isEmpty()) return
     item("$prefix-archived-header") {
         val c = Clan.colors
@@ -491,18 +572,28 @@ private fun SwipeableSessionRow(
     onOpen: () -> Unit,
     onPin: () -> Unit,
     onArchive: () -> Unit,
+    onRestart: () -> Unit,
     onApprove: (Boolean) -> Unit,
     onRename: () -> Unit,
     onEnd: () -> Unit,
     onContinue: (() -> Unit)? = null,
 ) {
     val c = Clan.colors
+    val haptic = LocalHapticFeedback.current
     val state = rememberSwipeToDismissBoxState()
     // Trigger the action and snap back instead of dismissing the row.
     androidx.compose.runtime.LaunchedEffect(state.currentValue) {
         when (state.currentValue) {
-            SwipeToDismissBoxValue.StartToEnd -> { onPin(); state.reset() }
-            SwipeToDismissBoxValue.EndToStart -> { onArchive(); state.reset() }
+            SwipeToDismissBoxValue.StartToEnd -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onPin()
+                state.reset()
+            }
+            SwipeToDismissBoxValue.EndToStart -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onArchive()
+                state.reset()
+            }
             SwipeToDismissBoxValue.Settled -> Unit
         }
     }
@@ -533,7 +624,7 @@ private fun SwipeableSessionRow(
             }
         },
     ) {
-        SessionRow(session, background, onOpen, onPin, onArchive, onApprove, onRename, onEnd, onContinue)
+        SessionRow(session, background, onOpen, onPin, onArchive, onRestart, onApprove, onRename, onEnd, onContinue)
     }
 }
 
@@ -545,6 +636,7 @@ private fun SessionRow(
     onOpen: () -> Unit,
     onPin: () -> Unit,
     onArchive: () -> Unit,
+    onRestart: () -> Unit,
     onApprove: (Boolean) -> Unit,
     onRename: () -> Unit,
     onEnd: () -> Unit,
@@ -589,6 +681,11 @@ private fun SessionRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 21.dp, top = 2.dp),
             )
+            if (session.status is SessionStatus.Exited && attention == null) {
+                Row(Modifier.padding(start = 21.dp, top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ClanButton("Restart", onRestart, kind = ButtonKind.Secondary, icon = Icons.Outlined.Refresh, height = 30.dp)
+                }
+            }
             if (attention != null) {
                 val snippet = attention.promptSnippet.ifBlank { attention.reason }
                 if (snippet.isNotBlank()) {
@@ -612,6 +709,7 @@ private fun SessionRow(
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
+            DropdownMenuItem(text = { Text("Restart", color = c.text) }, onClick = { menu = false; onRestart() })
             DropdownMenuItem(text = { Text(if (session.pinned) "Unpin" else "Pin", color = c.text) }, onClick = { menu = false; onPin() })
             DropdownMenuItem(text = { Text(if (session.archived) "Unarchive" else "Archive", color = c.text) }, onClick = { menu = false; onArchive() })
             DropdownMenuItem(text = { Text("Rename", color = c.text) }, onClick = { menu = false; onRename() })

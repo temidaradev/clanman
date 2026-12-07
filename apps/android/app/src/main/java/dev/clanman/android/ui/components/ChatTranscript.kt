@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Handyman
 import androidx.compose.material3.Icon
@@ -41,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -122,6 +125,7 @@ fun ChatTranscript(
     pending: List<String> = emptyList(),
     contentPadding: PaddingValues = PaddingValues(),
     expansion: TranscriptExpansion = rememberTranscriptExpansion(),
+    onCopy: ((String) -> Unit)? = null,
     empty: @Composable () -> Unit = {},
 ) {
     val items = remember(turns) { ChatItem.build(turns) }
@@ -141,7 +145,7 @@ fun ChatTranscript(
                 else -> 18.dp
             }
             Column(Modifier.padding(top = gap)) {
-                ChatItemView(item, expansion)
+                ChatItemView(item, expansion, onCopy = onCopy)
             }
         }
         itemsIndexed(pending, key = { i, _ -> "pending-$i" }) { _, text ->
@@ -163,7 +167,11 @@ fun ChatTranscript(
 }
 
 @Composable
-fun ChatItemView(item: ChatItem, expansion: TranscriptExpansion) {
+fun ChatItemView(
+    item: ChatItem,
+    expansion: TranscriptExpansion,
+    onCopy: ((String) -> Unit)? = null,
+) {
     when (item) {
         is ChatItem.ToolRun -> ToolRunView(
             tools = item.tools,
@@ -175,7 +183,7 @@ fun ChatItemView(item: ChatItem, expansion: TranscriptExpansion) {
         is ChatItem.Turn -> {
             val t = item.turn
             when (t.role) {
-                "user" -> UserBubble(t.content)
+                "user" -> UserBubble(t.content, onCopy = onCopy)
                 "thinking" -> ThinkingBlock(t.content, expansion.thinking[item.index] == true) {
                     expansion.thinking[item.index] = expansion.thinking[item.index] != true
                 }
@@ -183,7 +191,33 @@ fun ChatItemView(item: ChatItem, expansion: TranscriptExpansion) {
                     expansion.tools[item.index] = expansion.tools[item.index] != true
                 }
                 "status" -> StatusCaption(t)
-                else -> MarkdownText(t.content)
+                else -> AssistantTurn(t.content, onCopy = onCopy)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantTurn(content: String, onCopy: ((String) -> Unit)? = null) {
+    val c = Clan.colors
+    val haptic = LocalHapticFeedback.current
+    Column(Modifier.fillMaxWidth()) {
+        MarkdownText(content)
+        if (onCopy != null && content.isNotBlank()) {
+            Row(
+                Modifier
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(ClanRadius.control))
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCopy(content)
+                    }
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.ContentCopy, "Copy response", tint = c.textFaint, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy", color = c.textFaint, fontSize = 11.sp)
             }
         }
     }
@@ -194,12 +228,32 @@ fun ChatItemView(item: ChatItem, expansion: TranscriptExpansion) {
  * (added by the daemon) is shown as file chips under the bubble instead of raw paths.
  */
 @Composable
-fun UserBubble(content: String, pending: Boolean = false) {
+fun UserBubble(content: String, pending: Boolean = false, onCopy: ((String) -> Unit)? = null) {
     val c = Clan.colors
+    val haptic = LocalHapticFeedback.current
     val (text, files) = remember(content) { AttachmentText.split(content) }
     Column(Modifier.fillMaxWidth()) {
         if (text.isNotBlank() || files.isEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                if (onCopy != null && !pending && text.isNotBlank()) {
+                    Box(
+                        Modifier
+                            .padding(end = 4.dp, bottom = 4.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onCopy(text)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, "Copy message", tint = c.textFaint, modifier = Modifier.size(14.dp))
+                    }
+                }
                 SelectionContainer {
                     Text(
                         text,

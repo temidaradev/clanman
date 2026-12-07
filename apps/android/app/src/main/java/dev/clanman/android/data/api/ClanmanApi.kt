@@ -4,8 +4,12 @@ import dev.clanman.android.data.model.AttachmentInfo
 import dev.clanman.android.data.model.ChatSnapshot
 import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.CreateSessionRequest
+import dev.clanman.android.data.model.GitCommitRequest
+import dev.clanman.android.data.model.GitCommitResponse
 import dev.clanman.android.data.model.GitDiffSummary
+import dev.clanman.android.data.model.GitDiscardRequest
 import dev.clanman.android.data.model.GitFilePatch
+import dev.clanman.android.data.model.GitPathsRequest
 import dev.clanman.android.data.model.HarnessInfo
 import dev.clanman.android.data.model.ImportSessionResponse
 import dev.clanman.android.data.model.ProviderProfile
@@ -92,6 +96,13 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
         )
     }
 
+    suspend fun cancelTurn(id: String) {
+        request("POST", "api/v1/sessions/$id/cancel")
+    }
+
+    suspend fun restartSession(id: String): Session =
+        decode(request("POST", "api/v1/sessions/$id/restart"))
+
     /** `GET /sessions/{id}/export`: the SessionExport JSON, kept raw (it can be several MB). */
     suspend fun exportSession(id: String): String =
         request("GET", "api/v1/sessions/$id/export", client = Http.uploadClient)
@@ -128,6 +139,22 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
     suspend fun filePatch(id: String, path: String): GitFilePatch =
         get("api/v1/sessions/$id/diff/file", "path" to path)
 
+    suspend fun gitStage(id: String, paths: List<String> = emptyList()): GitDiffSummary = decode(
+        request("POST", "api/v1/sessions/$id/git/stage", ClanJson.encodeToString(GitPathsRequest.serializer(), GitPathsRequest(paths))),
+    )
+
+    suspend fun gitUnstage(id: String, paths: List<String> = emptyList()): GitDiffSummary = decode(
+        request("POST", "api/v1/sessions/$id/git/unstage", ClanJson.encodeToString(GitPathsRequest.serializer(), GitPathsRequest(paths))),
+    )
+
+    suspend fun gitDiscard(id: String, path: String): GitDiffSummary = decode(
+        request("POST", "api/v1/sessions/$id/git/discard", ClanJson.encodeToString(GitDiscardRequest.serializer(), GitDiscardRequest(path))),
+    )
+
+    suspend fun gitCommit(id: String, message: String): GitCommitResponse = decode(
+        request("POST", "api/v1/sessions/$id/git/commit", ClanJson.encodeToString(GitCommitRequest.serializer(), GitCommitRequest(message))),
+    )
+
     suspend fun usage(refresh: Boolean = false): UsageOverview =
         if (refresh) get("api/v1/usage", "refresh" to "true") else get("api/v1/usage")
 
@@ -138,6 +165,9 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
 
     /** The session's integrated shell (same framing as `/pty`); reopening reattaches to it. */
     fun shellUrl(id: String): String = wsUrl("api/v1/sessions/$id/shell")
+
+    /** Real-time daemon events WebSocket (`ws://…/api/v1/events?token=…`). */
+    fun eventsUrl(): String = wsUrl("api/v1/events")
 
     /** Kills the session's integrated shell; the next [shellUrl] connection starts a fresh one. */
     suspend fun closeShell(id: String) {

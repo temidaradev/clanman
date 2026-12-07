@@ -4,7 +4,12 @@ import dev.clanman.android.data.api.ClanmanApi
 import dev.clanman.android.data.model.ChatSnapshot
 import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.CreateSessionRequest
+import dev.clanman.android.data.model.GitCommitRequest
+import dev.clanman.android.data.model.GitCommitResponse
+import dev.clanman.android.data.model.GitDiscardRequest
+import dev.clanman.android.data.model.GitPathsRequest
 import dev.clanman.android.data.model.ModelCatalog
+import dev.clanman.android.data.model.PatchComment
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.data.model.SessionStatus
 import dev.clanman.android.data.model.UpdateSessionRequest
@@ -12,6 +17,8 @@ import dev.clanman.android.ui.components.ChatItem
 import dev.clanman.android.ui.components.Markdown
 import dev.clanman.android.ui.components.MdBlock
 import dev.clanman.android.ui.components.splitActivity
+import dev.clanman.android.ui.screens.detail.SessionDetailViewModel
+import dev.clanman.android.ui.screens.detail.annotateDiffLines
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -110,6 +117,58 @@ class ProtocolParsingTest {
         assertEquals("http://100.1.2.3:7420/", ClanmanApi.normalize("100.1.2.3:7420"))
         assertEquals("http://100.1.2.3:8000/", ClanmanApi.normalize("http://100.1.2.3:8000/"))
         assertEquals("ws://h:7420/api/v1/sessions/x/pty?token=t%2Bk", ClanmanApi("h", "t+k").ptyUrl("x"))
+        assertEquals("ws://h:7420/api/v1/events?token=t%2Bk", ClanmanApi("h", "t+k").eventsUrl())
+    }
+
+    @Test
+    fun parsesGitActionRequestsAndCommitResponse() {
+        assertEquals(
+            """{"paths":["src/main.rs"]}""",
+            ClanJson.encodeToString(GitPathsRequest.serializer(), GitPathsRequest(listOf("src/main.rs"))),
+        )
+        assertEquals(
+            """{"path":"src/main.rs"}""",
+            ClanJson.encodeToString(GitDiscardRequest.serializer(), GitDiscardRequest("src/main.rs")),
+        )
+        assertEquals(
+            """{"message":"feat: ship"}""",
+            ClanJson.encodeToString(GitCommitRequest.serializer(), GitCommitRequest("feat: ship")),
+        )
+        val res = ClanJson.decodeFromString<GitCommitResponse>("""{"commit_hash":"abc1234","summary":"feat: ship"}""")
+        assertEquals("abc1234", res.commitHash)
+        assertEquals("feat: ship", res.summary)
+    }
+
+    @Test
+    fun annotatesUnifiedDiffLineNumbers() {
+        val patch = """
+            diff --git a/foo.kt b/foo.kt
+            --- a/foo.kt
+            +++ b/foo.kt
+            @@ -10,3 +20,4 @@
+             context
+            -removed
+            +added1
+            +added2
+             tail
+        """.trimIndent()
+        val lines = annotateDiffLines(patch)
+        assertEquals(listOf(null, null, null, null, 20, null, 21, 22, 23), lines.map { it.lineNumber })
+    }
+
+    @Test
+    fun formatsPromptWithPatchReviewComments() {
+        val comments = listOf(
+            PatchComment("1", "src/app.kt", 42, "val x = 1", "Rename to count"),
+            PatchComment("2", "src/ui.kt", 7, "", "Use theme token"),
+        )
+        val formatted = SessionDetailViewModel.formatPromptWithComments("Please apply these.", comments)
+        assertTrue(formatted.contains("Review comments on the current diff:"))
+        assertTrue(formatted.contains("- `src/app.kt:42`: Rename to count"))
+        assertTrue(formatted.contains("  `val x = 1`"))
+        assertTrue(formatted.contains("- `src/ui.kt:7`: Use theme token"))
+        assertTrue(formatted.endsWith("\n\nPlease apply these."))
+        assertEquals("plain", SessionDetailViewModel.formatPromptWithComments("plain", emptyList()))
     }
 
     @Test

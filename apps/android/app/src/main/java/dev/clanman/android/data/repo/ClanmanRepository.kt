@@ -553,6 +553,20 @@ class ClanmanRepository(
         }
     }
 
+    /** Restarts an exited or crashed session in place via `POST /api/v1/sessions/{id}/restart`. */
+    fun restartSession(id: String, hostId: String? = null, onRestarted: () -> Unit = {}) {
+        val (host, api) = apiOrCurrent(hostId) ?: return
+        scope.launch {
+            runCatching { api.restartSession(id) }
+                .onSuccess { updated ->
+                    replaceSessions(host.id) { list -> list.map { if (it.id == id) updated else it } }
+                    _messages.tryEmit("Restarted ${updated.name}")
+                    onRestarted()
+                }
+                .onFailure { _messages.tryEmit("Couldn't restart session: ${it.message}") }
+        }
+    }
+
     /**
      * "Continue on…": exports [sessionId] from its machine, imports it on [targetHostId] and,
      * if asked, ends it on the source once the import succeeded.

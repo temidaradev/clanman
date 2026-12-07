@@ -1,5 +1,7 @@
 package dev.clanman.android.ui.screens.detail
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,6 +50,7 @@ fun SubagentTranscriptScreen(
 ) {
     val c = Clan.colors
     val settings by repo.settings.collectAsState()
+    val context = LocalContext.current
     var snap by remember { mutableStateOf<ChatSnapshot?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val startedAt = remember { System.currentTimeMillis() }
@@ -77,6 +81,11 @@ fun SubagentTranscriptScreen(
             isWorking = snap?.isWorking == true,
             workingSince = startedAt,
             workingSeed = agentId.hashCode(),
+            onCopy = { text ->
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("Clanman", text))
+                repo.post("Copied")
+            },
             contentPadding = PaddingValues(18.dp),
             modifier = Modifier.weight(1f).navigationBarsPadding(),
             empty = {

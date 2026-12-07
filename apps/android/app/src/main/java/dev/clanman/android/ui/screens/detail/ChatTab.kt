@@ -1,5 +1,7 @@
 package dev.clanman.android.ui.screens.detail
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,14 +10,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,8 +37,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -58,16 +66,21 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.clanman.android.data.model.ChatInput
+import dev.clanman.android.data.model.GitDiffSummary
 import dev.clanman.android.data.model.Harness
+import dev.clanman.android.data.model.PatchComment
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.ui.components.ButtonKind
 import dev.clanman.android.ui.components.ChatTranscript
@@ -75,13 +88,26 @@ import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.HarnessGlyph
 import dev.clanman.android.ui.components.ModelChip
 import dev.clanman.android.ui.components.ModelPickerSheet
+import dev.clanman.android.ui.components.SelectablePill
 import dev.clanman.android.ui.components.rememberTranscriptExpansion
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
+import dev.clanman.android.ui.theme.ClanType
 import kotlinx.coroutines.launch
 
+private val StarterPrompts = listOf(
+    "Explain codebase" to "Give me a high-level walkthrough of this repository's architecture and key entry points.",
+    "Review git changes" to "Review the current uncommitted git diff for bugs, edge cases, or style issues.",
+    "Run tests" to "Run the project's test suite and summarize any failures.",
+    "Plan a change" to "Help me plan a change before editing any files. Let's start by exploring the relevant modules.",
+)
+
 @Composable
-fun ChatTab(vm: SessionDetailViewModel, session: Session) {
+fun ChatTab(
+    vm: SessionDetailViewModel,
+    session: Session,
+    onReviewChanges: () -> Unit = { vm.selectTab(DetailTab.Changes) },
+) {
     val c = Clan.colors
     val chat by vm.chat.collectAsState()
     val error by vm.chatError.collectAsState()
@@ -94,9 +120,19 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
     val catalogLoading by vm.catalogLoading.collectAsState()
     val attachments by vm.attachments.collectAsState()
     val sending by vm.sending.collectAsState()
+    val diff by vm.diff.collectAsState()
+    val patchComments by vm.patchComments.collectAsState()
+    val cancelling by vm.cancelling.collectAsState()
     val shared by vm.repo.shareInbox.collectAsState()
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     var showPicker by remember { mutableStateOf(false) }
+
+    fun copyText(text: String) {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("Clanman", text))
+        vm.repo.post("Copied")
+    }
 
     // Images shared into the app ("Share → Clanman") land in the first chat opened.
     LaunchedEffect(shared) {
@@ -167,9 +203,17 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
                 tip = chat?.tip,
                 pending = pending,
                 expansion = expansion,
+                onCopy = ::copyText,
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 16.dp),
                 modifier = Modifier.fillMaxSize(),
-                empty = { ChatIntro(session, loading = chat == null && error == null, error = error) },
+                empty = {
+                    ChatIntro(
+                        session = session,
+                        loading = chat == null && error == null,
+                        error = error,
+                        onPrompt = { vm.draft.value = it },
+                    )
+                },
             )
             }
             if (error != null && chat != null) {
@@ -222,11 +266,18 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
             session = session,
             text = draft,
             attachments = attachments,
+            patchComments = patchComments,
+            diff = diff,
+            isWorking = isWorking,
+            cancelling = cancelling,
             sending = sending,
             onPickPhotos = { pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
             onRemoveAttachment = vm::removeAttachment,
             onRetryAttachment = { vm.retryAttachment(resolver, it) },
+            onRemoveComment = vm::removePatchComment,
+            onReviewChanges = onReviewChanges,
+            onStop = vm::cancelTurn,
             onTextChange = { vm.draft.value = it },
             onSend = {
                 vm.send {
@@ -255,11 +306,17 @@ fun ChatTab(vm: SessionDetailViewModel, session: Session) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChatIntro(session: Session, loading: Boolean, error: String?) {
+private fun ChatIntro(
+    session: Session,
+    loading: Boolean,
+    error: String?,
+    onPrompt: (String) -> Unit,
+) {
     val c = Clan.colors
     Column(
-        Modifier.fillMaxWidth().padding(top = 80.dp, start = 16.dp, end = 16.dp),
+        Modifier.fillMaxWidth().padding(top = 64.dp, start = 16.dp, end = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -280,6 +337,17 @@ private fun ChatIntro(session: Session, loading: Boolean, error: String?) {
             fontSize = 14.sp,
             textAlign = TextAlign.Center,
         )
+        if (!loading && error == null) {
+            FlowRow(
+                Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StarterPrompts.forEach { (label, prompt) ->
+                    SelectablePill(text = label, selected = false, onClick = { onPrompt(prompt) })
+                }
+            }
+        }
     }
 }
 
@@ -338,16 +406,48 @@ private fun ApprovalCard(
             )
         }
         if (input != null) {
-            Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                input.choices.forEach { choice ->
-                    ClanButton(choice.label, { send(choice.id) }, enabled = !replying, kind = ButtonKind.Secondary)
+            val choiceKind: (String, String) -> ButtonKind = { id, label ->
+                val lowId = id.trim().lowercase()
+                val lowLabel = label.trim().lowercase()
+                when {
+                    lowId in setOf("y", "yes", "allow", "approve", "ok") ||
+                        lowLabel.startsWith("approve") || lowLabel.startsWith("allow") || lowLabel == "yes" -> ButtonKind.Success
+                    lowId in setOf("n", "no", "deny", "reject", "cancel") ||
+                        lowLabel.startsWith("deny") || lowLabel.startsWith("reject") || lowLabel == "no" -> ButtonKind.Danger
+                    else -> ButtonKind.Secondary
+                }
+            }
+            Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (input.choices.size == 2 && !input.acceptsText) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        input.choices.forEach { choice ->
+                            ClanButton(
+                                choice.label,
+                                { send(choice.id) },
+                                modifier = Modifier.weight(1f),
+                                enabled = !replying,
+                                kind = choiceKind(choice.id, choice.label),
+                            )
+                        }
+                    }
+                } else {
+                    input.choices.forEach { choice ->
+                        ClanButton(
+                            choice.label,
+                            { send(choice.id) },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !replying,
+                            kind = choiceKind(choice.id, choice.label),
+                        )
+                    }
                 }
                 if (input.acceptsText) {
                     OutlinedTextField(
                         reply, { reply = it }, label = { Text("Reply to harness") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                         visualTransformation = if (input.secret) PasswordVisualTransformation() else VisualTransformation.None,
                     )
-                    ClanButton("Reply", { send(reply.trim()) }, enabled = !replying && reply.isNotBlank())
+                    ClanButton("Reply", { send(reply.trim()) }, enabled = !replying && reply.isNotBlank(), kind = ButtonKind.Primary)
                 }
             }
         } else Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -370,20 +470,28 @@ private fun Composer(
     session: Session,
     text: String,
     attachments: List<PendingAttachment>,
+    patchComments: List<PatchComment>,
+    diff: GitDiffSummary?,
+    isWorking: Boolean,
+    cancelling: Boolean,
     sending: Boolean,
     onPickPhotos: () -> Unit,
     onPickFiles: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onRetryAttachment: (String) -> Unit,
+    onRemoveComment: (String) -> Unit,
+    onReviewChanges: () -> Unit,
+    onStop: () -> Unit,
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onModel: () -> Unit,
 ) {
     val c = Clan.colors
+    val haptic = LocalHapticFeedback.current
     var focused by remember { mutableStateOf(false) }
     var attachMenu by remember { mutableStateOf(false) }
     val failed = attachments.any { it.state == UploadState.Failed }
-    val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !sending && !failed
+    val canSend = (text.isNotBlank() || attachments.isNotEmpty() || patchComments.isNotEmpty()) && !sending && !failed
     val shape = RoundedCornerShape(ClanRadius.composer)
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(
@@ -396,6 +504,83 @@ private fun Composer(
                 .background(c.surface)
                 .border(1.dp, if (focused) c.borderStrong else Color.Transparent, shape),
         ) {
+            if (diff != null && diff.isGitRepo && diff.files.isNotEmpty()) {
+                val ins = diff.files.sumOf { it.insertions }
+                val del = diff.files.sumOf { it.deletions }
+                val count = diff.files.size
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onReviewChanges)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "$count ${if (count == 1) "file" else "files"} modified",
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (ins > 0) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("+$ins", color = c.green, style = ClanType.monoStyle(11))
+                    }
+                    if (del > 0) {
+                        Spacer(Modifier.width(4.dp))
+                        Text("−$del", color = c.red, style = ClanType.monoStyle(11))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("Review →", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
+            }
+            if (patchComments.isNotEmpty()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 12.dp, end = 12.dp, top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    patchComments.forEach { pc ->
+                        val chipShape = RoundedCornerShape(ClanRadius.control)
+                        Row(
+                            Modifier
+                                .clip(chipShape)
+                                .background(c.accentSoft)
+                                .border(1.dp, c.accentLine, chipShape)
+                                .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${pc.file.substringAfterLast('/')}:${pc.line}",
+                                color = c.accent,
+                                style = ClanType.monoStyle(11).copy(fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                pc.text,
+                                color = c.text,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 140.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Box(
+                                Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onRemoveComment(pc.id) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Outlined.Close, "Remove comment", tint = c.textMuted, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+                }
+            }
             if (attachments.isNotEmpty()) PendingAttachmentsRow(attachments, onRemoveAttachment, onRetryAttachment)
             BasicTextField(
                 value = text,
@@ -436,6 +621,26 @@ private fun Composer(
                     }
                 }
                 Box(Modifier.weight(1f)) { ModelChip(session, onModel) }
+                if (isWorking) {
+                    Box(
+                        Modifier
+                            .padding(end = 6.dp)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(c.redSoft)
+                            .clickable(enabled = !cancelling) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onStop()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (cancelling) {
+                            CircularProgressIndicator(color = c.red, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        } else {
+                            Icon(Icons.Outlined.Stop, "Stop turn", tint = c.red, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
                 Box(
                     Modifier
                         .size(40.dp)

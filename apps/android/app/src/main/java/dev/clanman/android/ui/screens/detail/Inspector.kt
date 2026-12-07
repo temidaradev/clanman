@@ -29,10 +29,26 @@ fun Inspector(
 ) {
     val c = Clan.colors
     val tab by vm.inspector.collectAsState()
+    val diff by vm.diff.collectAsState()
+    val subagents by vm.subagents.collectAsState()
+    val diffCount = if (diff?.isGitRepo == true) diff?.files?.size ?: 0 else 0
+    val runningAgents = subagents?.count { it.status == "running" } ?: 0
     Row(Modifier.width(width).fillMaxHeight()) {
         Box(Modifier.width(1.dp).fillMaxHeight().background(c.hairline))
         Column(Modifier.fillMaxHeight().fillMaxWidth().background(c.panel).statusBarsPadding().navigationBarsPadding()) {
-            SegmentedTabs(InspectorTab.entries, tab, onSelect = vm::selectInspector, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+            SegmentedTabs(
+                items = InspectorTab.entries,
+                selected = tab,
+                onSelect = vm::selectInspector,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                label = { t ->
+                    when (t) {
+                        InspectorTab.Changes -> if (diffCount > 0) "${t.label}·$diffCount" else t.label
+                        InspectorTab.Agents -> if (runningAgents > 0) "${t.label}·$runningAgents" else t.label
+                        InspectorTab.Usage -> t.label
+                    }
+                },
+            )
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {

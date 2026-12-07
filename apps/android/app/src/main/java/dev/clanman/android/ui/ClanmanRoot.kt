@@ -24,6 +24,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -178,6 +180,8 @@ private fun PhoneRoot(repo: ClanmanRepository, updater: AppUpdater, tabletNav: T
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val dest = backStack?.destination
+    val byHost by repo.sessionsByHost.collectAsState()
+    val attentionCount = byHost.values.sumOf { list -> list.count { !it.archived && it.needsAttention != null } }
     val showBar = dest != null && topLevel.any { t ->
         when (t.route) {
             SessionsRoute -> dest.hasRoute<SessionsRoute>()
@@ -234,7 +238,19 @@ private fun PhoneRoot(repo: ClanmanRepository, updater: AppUpdater, tabletNav: T
                                         restoreState = true
                                     }
                                 },
-                                icon = { Icon(t.icon, null) },
+                                icon = {
+                                    if (t.route == SessionsRoute && attentionCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = c.yellow, contentColor = c.canvas) {
+                                                    Text(if (attentionCount > 9) "9+" else "$attentionCount", fontSize = 10.sp)
+                                                }
+                                            },
+                                        ) { Icon(t.icon, null) }
+                                    } else {
+                                        Icon(t.icon, null)
+                                    }
+                                },
                                 label = { Text(t.label, fontSize = 11.sp) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = c.text,

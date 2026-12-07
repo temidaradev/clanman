@@ -5,11 +5,14 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.clanman.android.data.api.ClanmanApi
+import dev.clanman.android.data.api.Http
 import dev.clanman.android.data.api.StreamingBody
 import dev.clanman.android.data.model.ChatSnapshot
+import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.GitDiffSummary
 import dev.clanman.android.data.model.GitFilePatch
 import dev.clanman.android.data.model.ModelCatalog
+import dev.clanman.android.data.model.PatchComment
 import dev.clanman.android.data.model.SubagentInfo
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
@@ -18,7 +21,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.delay
@@ -77,6 +87,12 @@ class SessionDetailViewModel(
     val diffLoading: StateFlow<Boolean> = _diffLoading.asStateFlow()
     private val _patch = MutableStateFlow<GitFilePatch?>(null)
     val patch: StateFlow<GitFilePatch?> = _patch.asStateFlow()
+    private val _gitBusy = MutableStateFlow(false)
+    val gitBusy: StateFlow<Boolean> = _gitBusy.asStateFlow()
+    private val _patchComments = MutableStateFlow<List<PatchComment>>(emptyList())
+    val patchComments: StateFlow<List<PatchComment>> = _patchComments.asStateFlow()
+    private val _cancelling = MutableStateFlow(false)
+    val cancelling: StateFlow<Boolean> = _cancelling.asStateFlow()
 
     private val _subagents = MutableStateFlow<List<SubagentInfo>?>(null)
     val subagents: StateFlow<List<SubagentInfo>?> = _subagents.asStateFlow()
@@ -106,6 +122,7 @@ class SessionDetailViewModel(
     val shellGeneration: StateFlow<Int> = _shellGeneration.asStateFlow()
 
     private var pollJob: Job? = null
+    private var eventsSocket: WebSocket? = null
 
     fun selectTab(t: DetailTab) {
         _tab.value = t
@@ -144,20 +161,23 @@ class SessionDetailViewModel(
         }
     }
 
-    /** Polls chat (and the Agents list when that tab is open) while the screen is visible. */
+    /** Polls chat & listens to real-time `/api/v1/events` WebSocket while the screen is visible. */
     fun setActive(active: Boolean) {
         pollJob?.cancel()
         pollJob = null
+        closeEventsSocket()
         if (active) {
             repo.viewingSessionId = sessionId
         } else if (repo.viewingSessionId == sessionId) {
             repo.viewingSessionId = null
         }
         if (!active) return
+        openEventsSocket()
         pollJob = viewModelScope.launch {
             var tick = 0
             while (isActive) {
                 loadChat()
+                if (tick == 0 && _diff.value == null) loadDiff()
                 val agentsShown = _tab.value == DetailTab.Agents || (inspectorVisible && _inspector.value == InspectorTab.Agents)
                 if (agentsShown && tick % 2 == 0) loadSubagents()
                 tick++
@@ -166,6 +186,41 @@ class SessionDetailViewModel(
                 delay(if (working) minOf(base, 1500L) else base)
             }
         }
+    }
+
+    private fun openEventsSocket() {
+        val api = api() ?: return
+        val req = Request.Builder().url(api.eventsUrl()).build()
+        eventsSocket = Http.wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val obj = runCatching { ClanJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
+                val evSid = obj["session_id"]?.jsonPrimitive?.contentOrNull
+                    ?: (obj["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                if (evSid != null && evSid != sessionId) return
+                when (type) {
+                    "chat_updated", "session_updated" -> viewModelScope.launch { loadChat() }
+                    "diff_updated" -> {
+                        val diffEl = obj["diff"]
+                        if (diffEl != null) {
+                            runCatching { ClanJson.decodeFromJsonElement(GitDiffSummary.serializer(), diffEl) }
+                                .onSuccess { _diff.value = it; _diffError.value = null }
+                        } else {
+                            loadDiff()
+                        }
+                    }
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                // Polling stays active as automatic fallback if WS drops or daemon is older.
+            }
+        })
+    }
+
+    private fun closeEventsSocket() {
+        eventsSocket?.close(1000, null)
+        eventsSocket = null
     }
 
     suspend fun loadChat() {
@@ -253,11 +308,40 @@ class SessionDetailViewModel(
         }
     }
 
-    // ---- Send
+    // ---- Patch review comments
 
-    /** Sends the draft with any attachments, first waiting for uploads still in flight. */
+    fun addPatchComment(file: String, line: Int, snippet: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val comment = PatchComment(UUID.randomUUID().toString(), file, line, snippet, clean)
+        _patchComments.update { it + comment }
+    }
+
+    fun removePatchComment(id: String) {
+        _patchComments.update { list -> list.filterNot { it.id == id } }
+    }
+
+    // ---- Send & Cancel
+
+    fun cancelTurn() {
+        if (_cancelling.value) return
+        val api = api() ?: return
+        _cancelling.value = true
+        viewModelScope.launch {
+            runCatching { api.cancelTurn(sessionId) }
+                .onSuccess {
+                    repo.post("Stopping current turn…")
+                    delay(400)
+                    loadChat()
+                }
+                .onFailure { repo.post("Couldn't stop turn: ${it.message}") }
+            _cancelling.value = false
+        }
+    }
+
+    /** Sends the draft with any attachments and inline diff review comments. */
     fun send(onSent: () -> Unit) {
-        if (draft.value.isBlank() && _attachments.value.isEmpty()) return
+        if (draft.value.isBlank() && _attachments.value.isEmpty() && _patchComments.value.isEmpty()) return
         if (_sending.value) return
         val api = api() ?: return
         _sending.value = true
@@ -269,15 +353,18 @@ class SessionDetailViewModel(
                 repo.post("An attachment didn't upload. Retry or remove it, then send again.")
                 return@launch
             }
-            val text = draft.value.trim()
-            if (text.isEmpty() && atts.isEmpty()) {
+            val rawText = draft.value.trim()
+            val comments = _patchComments.value
+            if (rawText.isEmpty() && atts.isEmpty() && comments.isEmpty()) {
                 _sending.value = false
                 return@launch
             }
+            val composedText = formatPromptWithComments(rawText, comments)
             val paths = atts.mapNotNull { it.path }
-            val shown = AttachmentText.compose(text, paths)
+            val shown = AttachmentText.compose(composedText, paths)
             draft.value = ""
             _attachments.value = emptyList()
+            _patchComments.value = emptyList()
             userTurnsAtSend = _chat.value?.turns?.count { it.role == "user" } ?: 0
             if (_chat.value?.isWorking != true) {
                 _workingSince.value = System.currentTimeMillis()
@@ -285,7 +372,7 @@ class SessionDetailViewModel(
             }
             _pending.value = _pending.value + shown
             onSent()
-            val result = runCatching { api.sendPrompt(sessionId, text, paths) }
+            val result = runCatching { api.sendPrompt(sessionId, composedText, paths) }
             _sending.value = false
             result
                 .onSuccess {
@@ -294,8 +381,9 @@ class SessionDetailViewModel(
                 }
                 .onFailure { e ->
                     _pending.value = _pending.value - shown
-                    if (draft.value.isEmpty()) draft.value = text
+                    if (draft.value.isEmpty()) draft.value = rawText
                     if (_attachments.value.isEmpty()) _attachments.value = atts
+                    if (_patchComments.value.isEmpty()) _patchComments.value = comments
                     repo.post("Couldn't send: ${e.message}")
                 }
             // Never leave a ghost bubble around if the transcript doesn't echo it.
@@ -363,6 +451,66 @@ class SessionDetailViewModel(
         }
     }
 
+    fun gitStage(paths: List<String> = emptyList()) {
+        if (_gitBusy.value) return
+        val api = api() ?: return
+        _gitBusy.value = true
+        viewModelScope.launch {
+            runCatching { api.gitStage(sessionId, paths) }
+                .onSuccess { _diff.value = it; _diffError.value = null }
+                .onFailure { repo.post("Stage failed: ${it.message}") }
+            _gitBusy.value = false
+        }
+    }
+
+    fun gitUnstage(paths: List<String> = emptyList()) {
+        if (_gitBusy.value) return
+        val api = api() ?: return
+        _gitBusy.value = true
+        viewModelScope.launch {
+            runCatching { api.gitUnstage(sessionId, paths) }
+                .onSuccess { _diff.value = it; _diffError.value = null }
+                .onFailure { repo.post("Unstage failed: ${it.message}") }
+            _gitBusy.value = false
+        }
+    }
+
+    fun gitDiscard(path: String) {
+        if (_gitBusy.value) return
+        val api = api() ?: return
+        _gitBusy.value = true
+        viewModelScope.launch {
+            runCatching { api.gitDiscard(sessionId, path) }
+                .onSuccess {
+                    _diff.value = it
+                    _diffError.value = null
+                    if (_patch.value?.path == path) _patch.value = null
+                    _patchComments.update { list -> list.filterNot { c -> c.file == path } }
+                    repo.post("Discarded $path")
+                }
+                .onFailure { repo.post("Discard failed: ${it.message}") }
+            _gitBusy.value = false
+        }
+    }
+
+    fun gitCommit(message: String, onCommitted: () -> Unit = {}) {
+        val clean = message.trim()
+        if (clean.isEmpty() || _gitBusy.value) return
+        val api = api() ?: return
+        _gitBusy.value = true
+        viewModelScope.launch {
+            runCatching { api.gitCommit(sessionId, clean) }
+                .onSuccess { res ->
+                    _patch.value = null
+                    repo.post("Committed ${res.commitHash} — ${res.summary}")
+                    onCommitted()
+                    loadDiff()
+                }
+                .onFailure { repo.post("Commit failed: ${it.message}") }
+            _gitBusy.value = false
+        }
+    }
+
     fun loadSubagents() {
         val api = api() ?: return
         viewModelScope.launch {
@@ -373,10 +521,25 @@ class SessionDetailViewModel(
     }
 
     override fun onCleared() {
+        closeEventsSocket()
         if (repo.viewingSessionId == sessionId) repo.viewingSessionId = null
     }
 
     companion object {
+        fun formatPromptWithComments(rawPrompt: String, comments: List<PatchComment>): String {
+            if (comments.isEmpty()) return rawPrompt
+            val lines = mutableListOf("Review comments on the current diff:")
+            comments.forEach { c ->
+                lines += "- `${c.file}:${c.line}`: ${c.text}"
+                if (c.snippet.isNotBlank()) lines += "  `${c.snippet.trim()}`"
+            }
+            if (rawPrompt.isNotBlank()) {
+                lines += ""
+                lines += rawPrompt
+            }
+            return lines.joinToString("\n")
+        }
+
         fun sliceDiff(unified: String, path: String): String? {
             val chunks = unified.split(Regex("(?m)^(?=diff --git )"))
             return chunks.firstOrNull { it.startsWith("diff --git") && (it.contains(" b/$path\n") || it.contains(" a/$path ")) }

@@ -319,6 +319,30 @@ data class GitDiffSummary(
 @Serializable
 data class GitFilePatch(val path: String, val patch: String = "")
 
+@Serializable
+data class GitPathsRequest(val paths: List<String> = emptyList())
+
+@Serializable
+data class GitDiscardRequest(val path: String)
+
+@Serializable
+data class GitCommitRequest(val message: String)
+
+@Serializable
+data class GitCommitResponse(
+    @SerialName("commit_hash") val commitHash: String = "",
+    val summary: String = "",
+)
+
+/** Inline review comment attached to a specific diff line and sent with the next prompt. */
+data class PatchComment(
+    val id: String,
+    val file: String,
+    val line: Int,
+    val snippet: String,
+    val text: String,
+)
+
 // ---------------------------------------------------------------- Usage
 
 @Serializable

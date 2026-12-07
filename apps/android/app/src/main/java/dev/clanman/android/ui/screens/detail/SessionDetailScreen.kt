@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -44,8 +45,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.clanman.android.data.model.Harness
+import dev.clanman.android.data.model.SessionStatus
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
+import dev.clanman.android.ui.components.ButtonKind
+import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.ClanIconButton
 import dev.clanman.android.ui.components.EmptyState
 import dev.clanman.android.ui.components.StatusDot
@@ -83,6 +87,10 @@ fun SessionDetailScreen(
     val session = vm.hostId?.let { byHost[it] }?.firstOrNull { it.id == sessionId }
     val rawTab by vm.tab.collectAsState()
     val tab = if (tablet && rawTab !in TabletTabs) DetailTab.Chat else rawTab
+    val diff by vm.diff.collectAsState()
+    val subagents by vm.subagents.collectAsState()
+    val diffFileCount = if (diff?.isGitRepo == true) diff?.files?.size ?: 0 else 0
+    val runningAgents = subagents?.count { it.status == "running" } ?: 0
     val shellOpen by vm.shellOpen.collectAsState()
     val settings by repo.settings.collectAsState()
     var menu by remember { mutableStateOf(false) }
@@ -146,6 +154,16 @@ fun SessionDetailScreen(
                             )
                         }
                     }
+                    if (session?.status is SessionStatus.Exited) {
+                        ClanButton(
+                            "Restart",
+                            { repo.restartSession(sessionId, hostId = vm.hostId) },
+                            kind = ButtonKind.Primary,
+                            icon = Icons.Outlined.Refresh,
+                            height = 30.dp,
+                            modifier = Modifier.padding(end = 4.dp),
+                        )
+                    }
                     if (tablet) {
                         SegmentedTabs(TabletTabs, tab, onSelect = vm::selectTab, modifier = Modifier.width(220.dp).padding(horizontal = 6.dp))
                         ClanIconButton(Icons.Outlined.Terminal, if (shellOpen) "Hide shell" else "Show shell", { vm.setShellOpen(!shellOpen) }, active = shellOpen)
@@ -162,6 +180,10 @@ fun SessionDetailScreen(
                         ClanIconButton(Icons.Outlined.MoreVert, "More", { menu = true })
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
                             if (session != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Restart session", color = c.text) },
+                                    onClick = { menu = false; repo.restartSession(sessionId, hostId = vm.hostId) },
+                                )
                                 DropdownMenuItem(
                                     text = { Text(if (session.pinned) "Unpin" else "Pin", color = c.text) },
                                     onClick = { menu = false; repo.updateSession(sessionId, UpdateSessionRequest(pinned = !session.pinned), hostId = vm.hostId) },
@@ -183,7 +205,19 @@ fun SessionDetailScreen(
                     }
                 }
 
-                if (!tablet) SegmentedTabs(DetailTab.entries, tab, onSelect = vm::selectTab, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                if (!tablet) SegmentedTabs(
+                    items = DetailTab.entries,
+                    selected = tab,
+                    onSelect = vm::selectTab,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    label = { t ->
+                        when (t) {
+                            DetailTab.Changes -> if (diffFileCount > 0) "${t.label}·$diffFileCount" else t.label
+                            DetailTab.Agents -> if (runningAgents > 0) "${t.label}·$runningAgents" else t.label
+                            else -> t.label
+                        }
+                    },
+                )
                 Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
             }
 
@@ -198,7 +232,18 @@ fun SessionDetailScreen(
 
             val content: @Composable () -> Unit = {
                 when (tab) {
-                    DetailTab.Chat -> ChatTab(vm, session)
+                    DetailTab.Chat -> ChatTab(
+                        vm = vm,
+                        session = session,
+                        onReviewChanges = {
+                            if (tablet) {
+                                vm.selectInspector(InspectorTab.Changes)
+                                if (!inspectorOpen) onToggleInspector?.invoke()
+                            } else {
+                                vm.selectTab(DetailTab.Changes)
+                            }
+                        },
+                    )
                     DetailTab.Terminal -> TerminalTab(vm, TerminalKind.Agent)
                     DetailTab.Shell -> TerminalTab(vm, TerminalKind.Shell)
                     DetailTab.Changes -> ChangesTab(vm)

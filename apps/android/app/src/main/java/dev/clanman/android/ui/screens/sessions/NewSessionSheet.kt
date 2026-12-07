@@ -57,7 +57,13 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (hostId: String, Session) -> Unit) {
+fun NewSessionSheet(
+    repo: ClanmanRepository,
+    onDismiss: () -> Unit,
+    onCreated: (hostId: String, Session) -> Unit,
+    initialHostId: String? = null,
+    initialWorkspace: String? = null,
+) {
     val c = Clan.colors
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -67,15 +73,21 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
     // Online machines only; the open machine stays listed until its status is known.
     val machines = hosts.filter { h ->
         val r = status[h.id]?.reachability
-        r == HostReachability.Online || (h.id == open?.id && r == null)
+        r == HostReachability.Online || (h.id == open?.id && r == null) || (h.id == initialHostId && r == null)
     }
-    var hostId by remember { mutableStateOf(open?.id?.takeIf { id -> machines.any { it.id == id } } ?: machines.firstOrNull()?.id) }
+    var hostId by remember {
+        mutableStateOf(
+            initialHostId?.takeIf { id -> machines.any { it.id == id } }
+                ?: open?.id?.takeIf { id -> machines.any { it.id == id } }
+                ?: machines.firstOrNull()?.id,
+        )
+    }
 
     var setup by remember { mutableStateOf<MachineSetup?>(null) }
     var setupError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
 
-    var workspace by remember { mutableStateOf("") }
+    var workspace by remember { mutableStateOf(initialWorkspace.orEmpty()) }
     // Start from the synced New Session defaults (the last agent / profile / model launched).
     val defaults = remember { repo.settings.value }
     var harness by remember { mutableStateOf(defaults.newSessionHarness) }
@@ -97,7 +109,7 @@ fun NewSessionSheet(repo: ClanmanRepository, onDismiss: () -> Unit, onCreated: (
         repo.machineSetup(id)
             .onSuccess { st ->
                 setup = st
-                if (workspace.isBlank() || st.workspaces.isNotEmpty()) workspace = st.workspaces.firstOrNull() ?: workspace
+                if (workspace.isBlank() && st.workspaces.isNotEmpty()) workspace = st.workspaces.first()
                 val usable = st.harnesses.filter { it.available }
                 if (st.harnesses.isNotEmpty() && st.harnesses.none { it.kind == harness && it.available }) {
                     harness = (usable.firstOrNull { it.kind == "claude" } ?: usable.firstOrNull())?.kind ?: "claude"
