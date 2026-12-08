@@ -240,7 +240,34 @@ impl ClanmanApp {
             .unwrap_or(IconName::Bot);
 
         // Open at the newest message; afterwards follow new turns and streamed output
-        // only while the reader is already at (or near) the bottom.
+        // only while the reader is already at (or near) the bottom and not searching.
+        let find_q = if self.show_chat_find {
+            self.input_chat_find.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let find_matches: Vec<usize> = if find_q.is_empty() {
+            Vec::new()
+        } else {
+            indexed_turns
+                .iter()
+                .filter(|(_, turn)| {
+                    turn.content.to_lowercase().contains(&find_q)
+                        || turn
+                            .title
+                            .as_deref()
+                            .is_some_and(|ti| ti.to_lowercase().contains(&find_q))
+                })
+                .map(|(idx, _)| *idx)
+                .collect()
+        };
+        let active_match_pos = if find_matches.is_empty() {
+            0
+        } else {
+            self.chat_find_match_idx % find_matches.len()
+        };
+        let active_match_turn = find_matches.get(active_match_pos).copied();
+
         let count = indexed_turns.len();
         let last_len = indexed_turns
             .last()
@@ -251,7 +278,7 @@ impl ClanmanApp {
         let max_y = f32::from(self.chat_scroll.max_offset().y);
         let scroll_y = -f32::from(self.chat_scroll.offset().y);
         let scrolled_up = max_y > 80.0 && (max_y - scroll_y) > 180.0;
-        if count != seen || last_len != seen_len {
+        if (count != seen || last_len != seen_len) && !self.show_chat_find {
             let near_bottom = max_y - scroll_y < 160.0;
             if seen == 0 || near_bottom {
                 self.chat_scroll.scroll_to_bottom();
@@ -260,7 +287,13 @@ impl ClanmanApp {
             self.chat_seen_last_len.set(last_len);
         }
 
-        let rendered = self.render_transcript(indexed_turns, harness_ico, cx);
+        let rendered = self.render_transcript(
+            indexed_turns,
+            harness_ico,
+            &find_matches,
+            active_match_turn,
+            cx,
+        );
         let empty = rendered.is_empty();
         let prompt_val = self.input_chat_prompt.read(cx).value().to_string();
         let composer_focused = self.input_chat_prompt.read(cx).is_focused(window);
@@ -289,6 +322,147 @@ impl ClanmanApp {
             .flex_col()
             .overflow_hidden()
             .bg(t.canvas())
+            // Non-destructive chat refresh error strip
+            .when_some(self.chat_error.clone(), |el, err| {
+                let sid = self.selected_session_id;
+                el.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_1p5()
+                        .bg(t.soft(t.yellow()))
+                        .border_b_1()
+                        .border_color(t.yellow().alpha(0.3))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(t.yellow())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(format!("Showing cached transcript · {err}")),
+                        )
+                        .child(
+                            ui::button(
+                                "chat-retry-refresh",
+                                Some(IconName::RefreshCw),
+                                "Retry",
+                                ui::Btn::Secondary,
+                                &t,
+                            )
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = sid {
+                                    this.fetch_chat_for_session(id, cx);
+                                }
+                            })),
+                        ),
+                )
+            })
+            // Find in conversation bar (Ctrl+F)
+            .when(self.show_chat_find, |el| {
+                let total_matches = find_matches.len();
+                let total_turns = count.max(1);
+                let match_label = if find_q.is_empty() {
+                    "Type to search".to_string()
+                } else if total_matches == 0 {
+                    "0 matches".to_string()
+                } else {
+                    format!("{} / {}", active_match_pos + 1, total_matches)
+                };
+                let matches_next = find_matches.clone();
+                let matches_prev = find_matches.clone();
+                let matches_enter = find_matches.clone();
+                el.child(
+                    div()
+                        .flex_none()
+                        .h(px(38.0))
+                        .px_4()
+                        .bg(t.panel())
+                        .border_b_1()
+                        .border_color(t.border_hairline())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "enter" && !matches_enter.is_empty() {
+                                this.chat_find_match_idx =
+                                    (this.chat_find_match_idx + 1) % matches_enter.len();
+                                let turn_idx = matches_enter[this.chat_find_match_idx];
+                                let max_off = f32::from(this.chat_scroll.max_offset().y);
+                                let frac = (turn_idx as f32) / (total_turns as f32);
+                                this.chat_scroll
+                                    .set_offset(point(px(0.0), px(-(max_off * frac))));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(ui::icon(IconName::Search, 13.0, t.text_faint()))
+                        .child(div().flex_1().min_w_0().child(self.input_chat_find.clone()))
+                        .child(
+                            div()
+                                .font_family(ui::mono())
+                                .text_xs()
+                                .text_color(if total_matches > 0 {
+                                    t.accent()
+                                } else {
+                                    t.text_faint()
+                                })
+                                .child(match_label),
+                        )
+                        .child(
+                            ui::icon_button("chat-find-prev", IconName::ChevronUp, false, &t)
+                                .size(px(24.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !matches_prev.is_empty() {
+                                        this.chat_find_match_idx = if this.chat_find_match_idx == 0
+                                        {
+                                            matches_prev.len() - 1
+                                        } else {
+                                            this.chat_find_match_idx - 1
+                                        };
+                                        let turn_idx = matches_prev[this.chat_find_match_idx];
+                                        let max_off = f32::from(this.chat_scroll.max_offset().y);
+                                        let frac = (turn_idx as f32) / (total_turns as f32);
+                                        this.chat_scroll
+                                            .set_offset(point(px(0.0), px(-(max_off * frac))));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            ui::icon_button("chat-find-next", IconName::ChevronDown, false, &t)
+                                .size(px(24.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !matches_next.is_empty() {
+                                        this.chat_find_match_idx =
+                                            (this.chat_find_match_idx + 1) % matches_next.len();
+                                        let turn_idx = matches_next[this.chat_find_match_idx];
+                                        let max_off = f32::from(this.chat_scroll.max_offset().y);
+                                        let frac = (turn_idx as f32) / (total_turns as f32);
+                                        this.chat_scroll
+                                            .set_offset(point(px(0.0), px(-(max_off * frac))));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            ui::icon_button("chat-find-close", IconName::X, false, &t)
+                                .size(px(24.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_chat_find = false;
+                                    this.input_chat_find.update(cx, |i, cx| i.set_value("", cx));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // Subagent header: back to the conversation + what this agent is.
             .when_some(subagent.clone(), |el, info| {
                 let (kind, desc, running, model) = match info {
@@ -962,6 +1136,8 @@ impl ClanmanApp {
         &self,
         turns: Vec<(usize, ChatTurn)>,
         harness_ico: IconName,
+        find_matches: &[usize],
+        active_match_turn: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.theme.palette();
@@ -974,11 +1150,26 @@ impl ClanmanApp {
                     let open = self.chat_expanded.contains(&start);
                     let count = run.len();
                     let names = tool_summary(&run);
+                    let any_match = (start..start + count).any(|i| find_matches.contains(&i));
+                    let is_active =
+                        active_match_turn.is_some_and(|a| a >= start && a < start + count);
                     out.push(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .when(any_match, |el| {
+                                el.px_2()
+                                    .py_1()
+                                    .rounded(px(8.0))
+                                    .bg(t.accent_soft())
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        t.accent()
+                                    } else {
+                                        t.accent_line()
+                                    })
+                            })
                             .child(self.tool_run_header(start, count, names, open, cx))
                             .when(open, |el| {
                                 el.child(div().pl(px(26.0)).flex().flex_col().gap_1().children(
@@ -993,6 +1184,9 @@ impl ClanmanApp {
                 }
                 TranscriptItem::Turn(idx, turn) => {
                     let role = turn.role;
+                    let is_match = find_matches.contains(&idx);
+                    let is_active = active_match_turn == Some(idx);
+                    let start_len = out.len();
                     match role {
                         ChatRole::User => {
                             let copy_content = turn.content.clone();
@@ -1277,6 +1471,25 @@ impl ClanmanApp {
                                 );
                             }
                         }
+                    }
+                    if is_match && out.len() > start_len {
+                        let inner = out.pop().unwrap();
+                        out.push(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(10.0))
+                                .bg(t.accent_soft())
+                                .border_1()
+                                .border_color(if is_active {
+                                    t.accent()
+                                } else {
+                                    t.accent_line()
+                                })
+                                .child(inner)
+                                .into_any_element(),
+                        );
                     }
                     prev_role = Some(role);
                 }

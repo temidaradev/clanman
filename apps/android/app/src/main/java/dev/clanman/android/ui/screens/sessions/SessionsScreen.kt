@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,20 +16,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -42,11 +47,13 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -76,13 +83,16 @@ import dev.clanman.android.data.model.SessionStatus
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.ui.components.Badge
+import dev.clanman.android.ui.components.BadgeTone
 import dev.clanman.android.ui.components.ButtonKind
 import dev.clanman.android.ui.components.ClanButton
+import dev.clanman.android.ui.components.ClanCard
 import dev.clanman.android.ui.components.ClanIconButton
 import dev.clanman.android.ui.components.ClanTextField
 import dev.clanman.android.ui.components.Dot
 import dev.clanman.android.ui.components.EmptyState
 import dev.clanman.android.ui.components.SectionLabel
+import dev.clanman.android.ui.components.SelectablePill
 import dev.clanman.android.ui.components.StatusDot
 import dev.clanman.android.ui.components.reachabilityColor
 import dev.clanman.android.ui.components.relativeTime
@@ -93,10 +103,42 @@ import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
 import dev.clanman.android.ui.theme.ClanType
 
+internal data class ProjectGroup(
+    val key: String,
+    val label: String,
+    val workspacePath: String,
+    val sessions: List<Session>,
+)
+
+internal fun groupProjectsByWorkspace(sessions: List<Session>): List<ProjectGroup> {
+    val byPath = sessions.groupBy { s ->
+        s.workspacePath.trimEnd('/').ifBlank { s.project }
+    }
+    val baseNameCounts = byPath.keys.groupingBy { path ->
+        path.substringAfterLast('/').ifBlank { path }
+    }.eachCount()
+
+    return byPath.entries.map { (normPath, list) ->
+        val base = normPath.substringAfterLast('/').ifBlank { normPath }
+        val label = if ((baseNameCounts[base] ?: 0) > 1) {
+            val parent = normPath.substringBeforeLast('/', "").substringAfterLast('/')
+            if (parent.isNotBlank()) "$parent/$base" else normPath
+        } else {
+            base
+        }
+        ProjectGroup(
+            key = normPath,
+            label = label,
+            workspacePath = list.first().workspacePath,
+            sessions = list,
+        )
+    }
+}
+
 private data class SessionGroups(
     val attention: List<Session>,
     val pinned: List<Session>,
-    val projects: List<Pair<String, List<Session>>>,
+    val projects: List<ProjectGroup>,
     val archived: List<Session>,
 )
 
@@ -106,12 +148,19 @@ private fun group(sessions: List<Session>): SessionGroups {
     val attention = live.filter { it.needsAttention != null }.sortedByDescending { it.pinned }
     val rest = live.filter { it.needsAttention == null }
     val pinned = rest.filter { it.pinned }
-    val projects = rest.filterNot { it.pinned }.groupBy { it.project }.toList()
+    val projects = groupProjectsByWorkspace(rest.filterNot { it.pinned })
     return SessionGroups(attention, pinned, projects, byRecent.filter { it.archived })
 }
 
 /** A session together with the machine it runs on. */
 private data class HostSession(val hostId: String, val session: Session)
+
+private enum class SessionFilter(val label: String) {
+    All("All"),
+    Inbox("Inbox"),
+    Active("Active"),
+    Archived("Archived"),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,12 +180,16 @@ fun SessionsScreen(
     val multi by repo.multiHost.collectAsState()
     val byHost by repo.sessionsByHost.collectAsState()
     val errors by repo.errorsByHost.collectAsState()
+    val lastRefreshByHost by repo.lastRefreshByHost.collectAsState()
     val hostStatus by repo.hostStatus.collectAsState()
+    val drafts by repo.drafts.collectAsState()
     val routes by repo.connect.routes.collectAsState()
     val devices by repo.connect.devices.collectAsState()
     val refreshing by repo.refreshing.collectAsState()
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf(SessionFilter.All) }
+    var showInbox by remember { mutableStateOf(false) }
     var openArchived by remember { mutableStateOf(setOf<String>()) }
     var collapsedProjects by remember { mutableStateOf(setOf<String>()) }
     var showSwitcher by remember { mutableStateOf(false) }
@@ -156,9 +209,27 @@ fun SessionsScreen(
 
     // Single host: just the open one. All-machines list: every host, in host order.
     val shown = if (multi) hosts else listOfNotNull(host)
+    val inboxItems = remember(hosts, byHost) {
+        hosts.flatMap { h ->
+            byHost[h.id].orEmpty()
+                .filter { !it.archived && (it.needsAttention != null || (it.status as? SessionStatus.Exited)?.code?.let { c -> c != 0 } == true) }
+                .map { h to it }
+        }.sortedByDescending { it.second.lastActivityAt }
+    }
     val q = query.trim().lowercase()
-    fun matches(s: Session) = s.name.lowercase().contains(q) || s.project.lowercase().contains(q) ||
-        (s.branch?.lowercase()?.contains(q) == true) || s.harness.contains(q)
+    fun matches(s: Session): Boolean {
+        val textMatch = q.isEmpty() || s.name.lowercase().contains(q) || s.project.lowercase().contains(q) ||
+            s.workspacePath.lowercase().contains(q) || (s.branch?.lowercase()?.contains(q) == true) ||
+            s.harness.contains(q)
+        val filterMatch = when (filter) {
+            SessionFilter.All -> true
+            SessionFilter.Inbox -> !s.archived && (s.needsAttention != null || (s.status as? SessionStatus.Exited)?.code?.let { c -> c != 0 } == true)
+            SessionFilter.Active -> !s.archived && (s.status == SessionStatus.Running || s.status == SessionStatus.Starting)
+            SessionFilter.Archived -> s.archived
+        }
+        return textMatch && filterMatch
+    }
+    val filtering = q.isNotEmpty() || filter != SessionFilter.All
 
     Box(Modifier.fillMaxSize().background(background)) {
         Column(Modifier.fillMaxSize()) {
@@ -193,6 +264,21 @@ fun SessionsScreen(
                     Icon(Icons.Outlined.UnfoldMore, "Switch host", tint = c.textFaint, modifier = Modifier.size(16.dp))
                 }
                 Spacer(Modifier.weight(1f))
+                if (inboxItems.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(c.yellowSoft)
+                            .clickable { showInbox = true }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Outlined.NotificationsActive, "Attention inbox", tint = c.yellow, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("${inboxItems.size}", color = c.yellow, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.width(2.dp))
+                }
                 if (sidebar && host != null) ClanIconButton(Icons.Outlined.Add, "New session", { openNewSession() })
                 ClanIconButton(
                     if (searching) Icons.Outlined.Close else Icons.Outlined.Search,
@@ -205,11 +291,27 @@ fun SessionsScreen(
                 ClanTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = if (multi) "Search sessions on all computers" else "Search sessions",
+                    placeholder = if (multi) "Search by name, folder, path, branch…" else "Search sessions & paths",
                     leading = { Icon(Icons.Outlined.Search, null, tint = c.textFaint, modifier = Modifier.size(16.dp)) },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).focusRequester(focus),
                 )
                 androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SessionFilter.entries.forEach { f ->
+                    val label = if (f == SessionFilter.Inbox && inboxItems.isNotEmpty()) "${f.label} (${inboxItems.size})" else f.label
+                    SelectablePill(
+                        text = label,
+                        selected = filter == f,
+                        onClick = { filter = f },
+                    )
+                }
             }
             banner()
             val shared by repo.shareInbox.collectAsState()
@@ -217,7 +319,9 @@ fun SessionsScreen(
                 SharedBanner(shared.size, onDismiss = { repo.shareInbox.value = emptyList() })
             }
             val singleError = host?.let { errors[it.id] }
-            if (!multi && singleError != null && host != null) ReconnectBanner(host!!.name, singleError) { repo.refreshSessions(reprobe = true) }
+            if (!multi && singleError != null && host != null) {
+                ReconnectBanner(host!!.name, singleError, lastRefreshByHost[host!!.id]) { repo.refreshSessions(reprobe = true) }
+            }
 
             PullToRefreshBox(
                 isRefreshing = refreshing,
@@ -233,8 +337,10 @@ fun SessionsScreen(
                     shown.forEach { h ->
                         val list = byHost[h.id].orEmpty()
                         val row: @Composable (Session) -> Unit = { s ->
+                            val hasDraft = drafts[repo.draftKey(h.id, s.id)]?.isNotBlank() == true
                             SwipeableSessionRow(
                                 session = s,
+                                hasDraft = hasDraft,
                                 background = if (selected == (h.id to s.id)) c.elevated else background,
                                 onOpen = { onOpenSession(h.id, s.id) },
                                 onPin = { repo.updateSession(s.id, UpdateSessionRequest(pinned = !s.pinned), hostId = h.id) },
@@ -246,8 +352,8 @@ fun SessionsScreen(
                                 onContinue = if (hosts.size > 1) ({ moving = HostSession(h.id, s) }) else null,
                             )
                         }
-                        val results = if (q.isEmpty()) emptyList() else list.filter(::matches)
-                        if (q.isNotEmpty() && results.isEmpty()) return@forEach
+                        val results = if (!filtering) emptyList() else list.filter(::matches)
+                        if (filtering && results.isEmpty()) return@forEach
                         anyResults = anyResults || results.isNotEmpty()
                         anySessions = anySessions || list.isNotEmpty()
                         if (multi) {
@@ -271,8 +377,8 @@ fun SessionsScreen(
                             }
                         }
                         val prefix = h.id
-                        if (q.isNotEmpty()) {
-                            section("$prefix-results", if (multi) null else "Results", results, row)
+                        if (filtering) {
+                            section("$prefix-results", if (multi) null else if (q.isNotEmpty()) "Results" else filter.label, results, row)
                         } else {
                             sessionGroups(
                                 prefix = prefix,
@@ -288,12 +394,25 @@ fun SessionsScreen(
                             )
                         }
                     }
-                    if (q.isNotEmpty() && !anyResults) item("no-results") {
-                        Text("No sessions match \"$query\".", color = c.textFaint, style = ClanType.body, modifier = Modifier.padding(16.dp))
+                    if (filtering && !anyResults) item("no-results") {
+                        Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                if (q.isNotEmpty()) "No sessions match \"$query\"." else "No sessions in ${filter.label}.",
+                                color = c.textFaint,
+                                style = ClanType.body,
+                            )
+                            ClanButton(
+                                "Clear search & filter",
+                                { query = ""; filter = SessionFilter.All },
+                                kind = ButtonKind.Secondary,
+                                icon = Icons.Outlined.Close,
+                                height = 32.dp,
+                            )
+                        }
                     }
                     // No empty state when every machine failed: their errors say what to do.
                     val anyReachable = if (multi) shown.any { errors[it.id] == null } else singleError == null
-                    if (q.isEmpty() && !anySessions && anyReachable) {
+                    if (!filtering && !anySessions && anyReachable) {
                         item("empty") {
                             EmptyState(
                                 icon = Icons.Outlined.Terminal,
@@ -319,6 +438,15 @@ fun SessionsScreen(
     }
 
     if (showSwitcher) HostSwitcherSheet(repo, onManage = onManageHosts, onDismiss = { showSwitcher = false })
+    if (showInbox) {
+        AttentionInboxSheet(
+            items = inboxItems,
+            onOpen = { hid, sid -> showInbox = false; onOpenSession(hid, sid) },
+            onApprove = { hid, s, yes -> repo.approve(s, yes, hostId = hid) },
+            onRestart = { hid, sid -> repo.restartSession(sid, hostId = hid) },
+            onDismiss = { showInbox = false },
+        )
+    }
     if (showNew) {
         NewSessionSheet(
             repo = repo,
@@ -371,10 +499,10 @@ private fun LazyListScope.sessionGroups(
     val groups = group(list)
     section("$prefix-attention", "Needs attention", groups.attention, row)
     section("$prefix-pinned", "Pinned", groups.pinned, row)
-    groups.projects.forEach { (project, sessions) ->
-        val groupKey = "$prefix-p-$project"
+    groups.projects.forEach { pg ->
+        val groupKey = "$prefix-p-${pg.key}"
         val collapsed = groupKey in collapsedProjects
-        val workspacePath = sessions.firstOrNull()?.workspacePath
+        val workspacePath = pg.workspacePath.ifBlank { null }
         item("h-$groupKey") {
             val c = Clan.colors
             Row(
@@ -392,7 +520,7 @@ private fun LazyListScope.sessionGroups(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        project,
+                        pg.label,
                         style = ClanType.label.copy(fontWeight = FontWeight.SemiBold),
                         color = c.textFaint,
                         maxLines = 1,
@@ -402,13 +530,13 @@ private fun LazyListScope.sessionGroups(
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         Icons.Outlined.ExpandMore,
-                        if (collapsed) "Expand $project" else "Collapse $project",
+                        if (collapsed) "Expand ${pg.label}" else "Collapse ${pg.label}",
                         tint = c.textFaint,
                         modifier = Modifier.size(14.dp).rotate(if (collapsed) -90f else 0f),
                     )
                     if (collapsed) {
                         Spacer(Modifier.width(6.dp))
-                        Text("${sessions.size}", color = c.textFaint, fontSize = 11.sp)
+                        Text("${pg.sessions.size}", color = c.textFaint, fontSize = 11.sp)
                     }
                 }
                 if (workspacePath != null) {
@@ -420,13 +548,13 @@ private fun LazyListScope.sessionGroups(
                             .clickable { onNewInWorkspace(workspacePath) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Outlined.Add, "New session in $project", tint = c.textFaint, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Outlined.Add, "New session in ${pg.label}", tint = c.textFaint, modifier = Modifier.size(15.dp))
                     }
                 }
             }
         }
         if (!collapsed) {
-            items(sessions, key = { "$groupKey-${it.id}" }) { row(it) }
+            items(pg.sessions, key = { "$groupKey-${it.id}" }) { row(it) }
         }
     }
     if (groups.archived.isEmpty()) return
@@ -548,15 +676,24 @@ private fun SharedBanner(count: Int, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun ReconnectBanner(host: String, error: String, onRetry: () -> Unit) {
+private fun ReconnectBanner(host: String, error: String, lastRefreshMs: Long?, onRetry: () -> Unit) {
     val c = Clan.colors
+    val cachedNote = lastRefreshMs?.let { ts ->
+        val secs = ((System.currentTimeMillis() - ts) / 1000L).coerceAtLeast(0)
+        val age = when {
+            secs < 60 -> "${secs}s ago"
+            secs < 3600 -> "${secs / 60}m ago"
+            else -> "${secs / 3600}h ago"
+        }
+        "Showing cached list ($age) · $error"
+    } ?: "Retrying… $error"
     Column(Modifier.fillMaxWidth().background(c.yellowSoft)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.WifiOff, null, tint = c.yellow, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text("Can't reach $host.", color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Text("Retrying… $error", color = c.textFaint, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(cachedNote, color = c.textFaint, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             ClanButton("Reconnect", onRetry, height = 30.dp)
         }
@@ -566,8 +703,92 @@ private fun ReconnectBanner(host: String, error: String, onRetry: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun AttentionInboxSheet(
+    items: List<Pair<dev.clanman.android.data.model.Host, Session>>,
+    onOpen: (hostId: String, sessionId: String) -> Unit,
+    onApprove: (hostId: String, Session, Boolean) -> Unit,
+    onRestart: (hostId: String, sessionId: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Clan.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = c.surface, scrimColor = c.scrim) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.NotificationsActive, null, tint = c.yellow, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Attention Inbox", style = ClanType.cardTitle, color = c.text, modifier = Modifier.weight(1f))
+                Badge("${items.size} waiting", BadgeTone.Yellow)
+            }
+            if (items.isEmpty()) {
+                Text("Everything is running smoothly across your computers.", color = c.textMuted, style = ClanType.body)
+            } else {
+                items.forEach { (h, s) ->
+                    val attention = s.needsAttention
+                    val exited = s.status as? SessionStatus.Exited
+                    ClanCard(padding = PaddingValues(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatusDot(s.status)
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(s.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${h.name} · ${s.project} · ${relativeTime(s.lastActivityAt)}",
+                                    color = c.textFaint,
+                                    style = ClanType.monoStyle(11),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        val snippet = attention?.promptSnippet?.ifBlank { attention.reason }
+                            ?: exited?.let { "Exited with status ${it.code}" }
+                            ?: ""
+                        if (snippet.isNotBlank()) {
+                            Text(
+                                snippet,
+                                color = if (attention != null) c.yellow else c.red,
+                                fontSize = 12.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (attention != null && attention.isYesNo && attention.input == null) {
+                                ClanButton("Approve", { onApprove(h.id, s, true) }, kind = ButtonKind.Success, height = 32.dp)
+                                ClanButton("Deny", { onApprove(h.id, s, false) }, kind = ButtonKind.Danger, height = 32.dp)
+                            }
+                            if (exited != null) {
+                                ClanButton("Restart", { onRestart(h.id, s.id) }, kind = ButtonKind.Secondary, icon = Icons.Outlined.Refresh, height = 32.dp)
+                            }
+                            ClanButton(
+                                if (attention != null) "Open prompt" else "Inspect",
+                                { onOpen(h.id, s.id) },
+                                kind = ButtonKind.Primary,
+                                height = 32.dp,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun SwipeableSessionRow(
     session: Session,
+    hasDraft: Boolean,
     background: androidx.compose.ui.graphics.Color,
     onOpen: () -> Unit,
     onPin: () -> Unit,
@@ -624,7 +845,7 @@ private fun SwipeableSessionRow(
             }
         },
     ) {
-        SessionRow(session, background, onOpen, onPin, onArchive, onRestart, onApprove, onRename, onEnd, onContinue)
+        SessionRow(session, hasDraft, background, onOpen, onPin, onArchive, onRestart, onApprove, onRename, onEnd, onContinue)
     }
 }
 
@@ -632,6 +853,7 @@ private fun SwipeableSessionRow(
 @Composable
 private fun SessionRow(
     session: Session,
+    hasDraft: Boolean,
     background: androidx.compose.ui.graphics.Color,
     onOpen: () -> Unit,
     onPin: () -> Unit,
@@ -666,6 +888,10 @@ private fun SessionRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (hasDraft) {
+                    Badge("Draft", BadgeTone.Accent)
+                    Spacer(Modifier.width(6.dp))
+                }
                 if (session.pinned && attention == null) {
                     Icon(Icons.Outlined.PushPin, "Pinned", tint = c.textFaint, modifier = Modifier.size(12.dp))
                     Spacer(Modifier.width(6.dp))

@@ -40,6 +40,9 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
@@ -83,8 +86,11 @@ import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.PatchComment
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.ui.components.ButtonKind
+import dev.clanman.android.ui.components.ChatItem
 import dev.clanman.android.ui.components.ChatTranscript
 import dev.clanman.android.ui.components.ClanButton
+import dev.clanman.android.ui.components.ClanIconButton
+import dev.clanman.android.ui.components.ClanTextField
 import dev.clanman.android.ui.components.HarnessGlyph
 import dev.clanman.android.ui.components.ModelChip
 import dev.clanman.android.ui.components.ModelPickerSheet
@@ -123,6 +129,9 @@ fun ChatTab(
     val diff by vm.diff.collectAsState()
     val patchComments by vm.patchComments.collectAsState()
     val cancelling by vm.cancelling.collectAsState()
+    val findOpen by vm.findOpen.collectAsState()
+    val findQuery by vm.findQuery.collectAsState()
+    val findMatchIdx by vm.findMatchIdx.collectAsState()
     val shared by vm.repo.shareInbox.collectAsState()
     val context = LocalContext.current
     val resolver = context.contentResolver
@@ -153,6 +162,30 @@ fun ChatTab(
 
     val turns = chat?.turns.orEmpty()
     val isWorking = chat?.isWorking == true || pending.isNotEmpty()
+    val chatItems = remember(turns) { ChatItem.build(turns) }
+    val findQ = if (findOpen) findQuery.trim().lowercase() else ""
+    val findMatches = remember(turns, findQ) {
+        if (findQ.isEmpty()) emptyList()
+        else turns.mapIndexedNotNull { idx, t ->
+            if (t.content.lowercase().contains(findQ) || t.title?.lowercase()?.contains(findQ) == true) idx else null
+        }
+    }
+    val activeFindPos = if (findMatches.isEmpty()) 0 else findMatchIdx.coerceIn(0, findMatches.lastIndex)
+    val activeFindTurn = findMatches.getOrNull(activeFindPos)
+
+    LaunchedEffect(activeFindTurn, findOpen) {
+        val target = activeFindTurn ?: return@LaunchedEffect
+        if (!findOpen) return@LaunchedEffect
+        val itemPos = chatItems.indexOfFirst { item ->
+            when (item) {
+                is ChatItem.Turn -> item.index == target
+                is ChatItem.ToolRun -> item.tools.any { it.first == target }
+            }
+        }
+        if (itemPos >= 0) {
+            listState.animateScrollToItem(itemPos)
+        }
+    }
 
     // ---- Auto-scroll only while the user is at the bottom.
     var stick by remember { mutableStateOf(true) }
@@ -177,8 +210,8 @@ fun ChatTab(
         }
     }
     val lastLen = turns.lastOrNull()?.content?.length ?: 0
-    LaunchedEffect(turns.size, lastLen, isWorking, pending.size) {
-        if (chat == null) return@LaunchedEffect
+    LaunchedEffect(turns.size, lastLen, isWorking, pending.size, findOpen) {
+        if (chat == null || findOpen) return@LaunchedEffect
         if (!didInitialScroll || stick) {
             scrollToEnd()
             didInitialScroll = true
@@ -187,6 +220,40 @@ fun ChatTab(
     val showJump by remember { derivedStateOf { listState.canScrollForward && !stick } }
 
     Column(Modifier.fillMaxSize()) {
+        AnimatedVisibility(findOpen) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(c.panel)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ClanTextField(
+                    value = findQuery,
+                    onValueChange = vm::setFindQuery,
+                    placeholder = "Find in conversation…",
+                    leading = { Icon(Icons.Outlined.Search, null, tint = c.textFaint, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.weight(1f),
+                )
+                val matchText = when {
+                    findQ.isEmpty() -> ""
+                    findMatches.isEmpty() -> "0/0"
+                    else -> "${activeFindPos + 1}/${findMatches.size}"
+                }
+                if (matchText.isNotEmpty()) {
+                    Text(
+                        matchText,
+                        color = if (findMatches.isNotEmpty()) c.accent else c.textFaint,
+                        style = ClanType.monoStyle(11),
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                ClanIconButton(Icons.Outlined.KeyboardArrowUp, "Previous match", { vm.stepFindMatch(-1, findMatches.size) })
+                ClanIconButton(Icons.Outlined.KeyboardArrowDown, "Next match", { vm.stepFindMatch(1, findMatches.size) })
+                ClanIconButton(Icons.Outlined.Close, "Close find", vm::toggleFind)
+            }
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // The synced chat text size scales the transcript's text (14 sp = the design default).
             val density = androidx.compose.ui.platform.LocalDensity.current
@@ -203,6 +270,8 @@ fun ChatTab(
                 tip = chat?.tip,
                 pending = pending,
                 expansion = expansion,
+                matchedTurns = findMatches.toSet(),
+                activeMatchTurn = activeFindTurn,
                 onCopy = ::copyText,
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 16.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -211,7 +280,7 @@ fun ChatTab(
                         session = session,
                         loading = chat == null && error == null,
                         error = error,
-                        onPrompt = { vm.draft.value = it },
+                        onPrompt = vm::updateDraft,
                     )
                 },
             )
@@ -278,7 +347,7 @@ fun ChatTab(
             onRemoveComment = vm::removePatchComment,
             onReviewChanges = onReviewChanges,
             onStop = vm::cancelTurn,
-            onTextChange = { vm.draft.value = it },
+            onTextChange = vm::updateDraft,
             onSend = {
                 vm.send {
                     stick = true

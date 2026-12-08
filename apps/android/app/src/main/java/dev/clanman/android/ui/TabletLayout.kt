@@ -3,8 +3,10 @@ package dev.clanman.android.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -17,40 +19,55 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import dev.clanman.android.data.model.Harness
+import dev.clanman.android.data.model.SessionStatus
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.data.update.AppUpdater
+import dev.clanman.android.ui.components.Badge
+import dev.clanman.android.ui.components.BadgeTone
+import dev.clanman.android.ui.components.ButtonKind
+import dev.clanman.android.ui.components.ClanButton
+import dev.clanman.android.ui.components.ClanCard
 import dev.clanman.android.ui.components.EmptyState
+import dev.clanman.android.ui.components.StatusDot
 import dev.clanman.android.ui.components.UpdateBanner
+import dev.clanman.android.ui.components.relativeTime
 import dev.clanman.android.ui.screens.detail.Inspector
 import dev.clanman.android.ui.screens.detail.LocalTerminalFullscreen
 import dev.clanman.android.ui.screens.detail.SessionDetailScreen
@@ -61,6 +78,7 @@ import dev.clanman.android.ui.screens.settings.SettingsScreen
 import dev.clanman.android.ui.screens.usage.UsageScreen
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
+import dev.clanman.android.ui.theme.ClanType
 
 /** What the tablet main area shows. */
 sealed interface TabletPage {
@@ -169,13 +187,13 @@ fun TabletRoot(
         }
         Box(Modifier.weight(1f).fillMaxHeight()) {
             when (page) {
-                TabletPage.Home -> Box(Modifier.fillMaxSize().statusBarsPadding(), contentAlignment = Alignment.Center) {
-                    EmptyState(
-                        icon = Icons.Outlined.Terminal,
-                        title = "No session open",
-                        description = "Pick a session on the left, or start a new one with +.",
-                    )
-                }
+                TabletPage.Home -> TabletResumeWorkHome(
+                    repo = repo,
+                    onOpenSession = { hostId, id ->
+                        repo.selectHost(hostId)
+                        go(TabletPage.Session(hostId, id))
+                    },
+                )
                 is TabletPage.Session -> ScopedViewModels(page.hostId to page.id) {
                     Box(Modifier.navigationBarsPadding()) {
                         SessionDetailScreen(
@@ -213,6 +231,125 @@ fun TabletRoot(
                 }
                 TabletPage.Hosts -> Box(Modifier.navigationBarsPadding()) {
                     HostsScreen(repo, onBack = { go(previous.takeIf { it != TabletPage.Hosts } ?: TabletPage.Home) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabletResumeWorkHome(
+    repo: ClanmanRepository,
+    onOpenSession: (hostId: String, sessionId: String) -> Unit,
+) {
+    val c = Clan.colors
+    val hosts by repo.hosts.collectAsState()
+    val byHost by repo.sessionsByHost.collectAsState()
+    val drafts by repo.drafts.collectAsState()
+    val allActive = remember(hosts, byHost) {
+        hosts.flatMap { h -> byHost[h.id].orEmpty().filterNot { it.archived }.map { h to it } }
+            .sortedByDescending { it.second.lastActivityAt }
+    }
+    val waiting = remember(allActive) {
+        allActive.filter { (_, s) ->
+            s.needsAttention != null || (s.status as? SessionStatus.Exited)?.code?.let { it != 0 } == true
+        }
+    }
+    if (allActive.isEmpty()) {
+        Box(Modifier.fillMaxSize().statusBarsPadding(), contentAlignment = Alignment.Center) {
+            EmptyState(
+                icon = Icons.Outlined.Terminal,
+                title = "No session open",
+                description = "Pick a session on the left, or start a new one with +.",
+            )
+        }
+        return
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(Modifier.widthIn(max = 680.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            Text("Resume Work", style = ClanType.pageTitle, color = c.text)
+            if (waiting.isNotEmpty()) {
+                ClanCard(padding = PaddingValues(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.NotificationsActive, null, tint = c.yellow, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Attention Inbox", style = ClanType.cardTitle, color = c.text, modifier = Modifier.weight(1f))
+                        Badge("${waiting.size} waiting", BadgeTone.Yellow)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    waiting.forEach { (h, s) ->
+                        val attention = s.needsAttention
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(ClanRadius.row))
+                                .background(c.panel)
+                                .clickable { onOpenSession(h.id, s.id) }
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusDot(s.status)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(s.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${h.name} · ${s.project} · ${attention?.reason ?: "Exited"}",
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (s.status is SessionStatus.Exited) {
+                                ClanButton("Restart", { repo.restartSession(s.id, hostId = h.id) }, kind = ButtonKind.Secondary, icon = Icons.Outlined.Refresh, height = 30.dp)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            ClanButton(if (attention != null) "Open prompt" else "Inspect", { onOpenSession(h.id, s.id) }, kind = ButtonKind.Primary, height = 30.dp)
+                        }
+                    }
+                }
+            }
+            ClanCard(padding = PaddingValues(16.dp)) {
+                Text("Recent sessions", style = ClanType.cardTitle, color = c.text)
+                Spacer(Modifier.height(10.dp))
+                allActive.take(6).forEach { (h, s) ->
+                    val hasDraft = drafts[repo.draftKey(h.id, s.id)]?.isNotBlank() == true
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(ClanRadius.row))
+                            .background(c.panel)
+                            .clickable { onOpenSession(h.id, s.id) }
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(s.status)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(s.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (hasDraft) Badge("Draft", BadgeTone.Accent)
+                            }
+                            Text(
+                                "${h.name} · ${Harness.shortName(s.harness)} · ${s.project} · ${relativeTime(s.lastActivityAt)}",
+                                color = c.textFaint,
+                                style = ClanType.monoStyle(11),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        ClanButton("Resume", { onOpenSession(h.id, s.id) }, kind = ButtonKind.Secondary, height = 30.dp)
+                    }
                 }
             }
         }

@@ -11,6 +11,7 @@ import dev.clanman.android.data.model.ImportSessionResponse
 import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.RemoteHost
 import dev.clanman.android.data.model.Session
+import dev.clanman.android.data.model.SessionTemplate
 import dev.clanman.android.data.model.UpdateSessionRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** One machine's agents, profiles, models and recent workspace folders (New Session form). */
 data class MachineSetup(
@@ -63,6 +66,14 @@ class ClanmanRepository(
 
     val settings: StateFlow<AppSettings> =
         settingsStore.settings.stateIn(scope, SharingStarted.Eagerly, AppSettings())
+
+    /** Per-(hostId:sessionId) unsent chat drafts, persisted across app restarts. */
+    val drafts: StateFlow<Map<String, String>> =
+        settingsStore.drafts.stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    /** Local reusable session templates (never synced with secrets). */
+    val templates: StateFlow<List<SessionTemplate>> =
+        settingsStore.templates.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     /** One-off messages (errors from optimistic updates etc.) for a snackbar. */
@@ -110,6 +121,13 @@ class ClanmanRepository(
 
     private val _hostStatus = MutableStateFlow<Map<String, HostStatus>>(emptyMap())
     val hostStatus: StateFlow<Map<String, HostStatus>> = _hostStatus.asStateFlow()
+
+    private val _lastRefreshByHost = MutableStateFlow<Map<String, Long>>(emptyMap())
+    /** Epoch millis of the last successful session fetch per host. */
+    val lastRefreshByHost: StateFlow<Map<String, Long>> = _lastRefreshByHost.asStateFlow()
+
+    private val mutationSeq = ConcurrentHashMap<Pair<String, String>, Long>()
+    private val nextMutationId = AtomicLong(0L)
 
     private val _sessionsByHost = MutableStateFlow<Map<String, List<Session>>>(emptyMap())
     /** host id → its sessions (last successful fetch). */
@@ -222,7 +240,14 @@ class ClanmanRepository(
     fun api(): ClanmanApi? = openHost()?.let { runCatching { apiFor(it) }.getOrNull() }
 
     private fun apiOrCurrent(hostId: String?): Pair<Host, ClanmanApi>? {
-        val host = hostId?.let(::host) ?: openHost() ?: return null
+        val host = if (hostId != null) {
+            host(hostId) ?: run {
+                _messages.tryEmit("That computer is no longer available.")
+                return null
+            }
+        } else {
+            openHost() ?: return null
+        }
         return runCatching { host to apiFor(host) }.getOrNull()
     }
 
@@ -413,8 +438,10 @@ class ClanmanRepository(
         val list = result.getOrElse { return recordFailure(host, it) }
         val known = _sessionsByHost.value[host.id]
         if (known != null) detectAttention(host.id, known, list)
+        mutationSeq.keys.removeIf { it.first == host.id }
         _sessionsByHost.update { it + (host.id to list) }
         _errorsByHost.update { it - host.id }
+        _lastRefreshByHost.update { it + (host.id to System.currentTimeMillis()) }
         val status = HostStatus(HostReachability.Online)
         _hostStatus.update { it + (host.id to status) }
         return status
@@ -473,8 +500,8 @@ class ClanmanRepository(
     }
 
     /**
-     * Optimistic PATCH on [hostId] (default: the open host): applies locally, rolls back and
-     * reports on failure (e.g. 409 mid-turn).
+     * Optimistic PATCH on [hostId] (default: the open host): applies locally, rolls back only
+     * the affected session on failure if no newer mutation or refresh superseded it.
      */
     fun updateSession(
         id: String,
@@ -483,13 +510,23 @@ class ClanmanRepository(
         hostId: String? = null,
     ) {
         val (host, api) = apiOrCurrent(hostId) ?: return
-        val previous = _sessionsByHost.value[host.id].orEmpty()
+        val key = host.id to id
+        val token = nextMutationId.incrementAndGet()
+        mutationSeq[key] = token
+        val previous = _sessionsByHost.value[host.id]?.firstOrNull { it.id == id }
         replaceSessions(host.id) { list -> list.map { if (it.id == id) it.applying(req) else it } }
         scope.launch {
             runCatching { api.updateSession(id, req) }
-                .onSuccess { updated -> replaceSessions(host.id) { list -> list.map { if (it.id == id) updated else it } } }
+                .onSuccess { updated ->
+                    if (mutationSeq[key] == token) {
+                        replaceSessions(host.id) { list -> list.map { if (it.id == id) updated else it } }
+                    }
+                }
                 .onFailure { e ->
-                    replaceSessions(host.id) { previous }
+                    val isLatest = mutationSeq[key] == token
+                    replaceSessions(host.id) { list ->
+                        SessionListReconciler.rollbackUpdate(list, id, previous, isLatest)
+                    }
                     val busy = e is ApiException && e.code == 409
                     _messages.tryEmit(if (busy) "The agent is mid-turn; try again once it finishes." else "$failure: ${e.message}")
                 }
@@ -543,11 +580,17 @@ class ClanmanRepository(
 
     fun deleteSession(id: String, hostId: String? = null) {
         val (host, api) = apiOrCurrent(hostId) ?: return
-        val previous = _sessionsByHost.value[host.id].orEmpty()
+        val key = host.id to id
+        val token = nextMutationId.incrementAndGet()
+        mutationSeq[key] = token
+        val deleted = _sessionsByHost.value[host.id]?.firstOrNull { it.id == id }
         replaceSessions(host.id) { list -> list.filterNot { it.id == id } }
         scope.launch {
             runCatching { api.deleteSession(id) }.onFailure {
-                replaceSessions(host.id) { previous }
+                val isLatest = mutationSeq[key] == token
+                replaceSessions(host.id) { list ->
+                    SessionListReconciler.rollbackDelete(list, deleted, isLatest)
+                }
                 _messages.tryEmit("Couldn't end session: ${it.message}")
             }
         }
@@ -595,14 +638,39 @@ class ClanmanRepository(
         result
     }
 
-    suspend fun models(force: Boolean = false): ModelCatalog? {
-        val host = openHost() ?: return null
+    suspend fun models(force: Boolean = false, hostId: String? = null): ModelCatalog? {
+        val host = if (hostId != null) host(hostId) ?: return null else openHost() ?: return null
         if (!force) modelCache[host.id]?.let { return it }
         return runCatching { apiFor(host).models() }.getOrNull()?.also { modelCache[host.id] = it }
     }
 
     fun post(message: String) {
         _messages.tryEmit(message)
+    }
+
+    fun draftKey(hostId: String?, sessionId: String): String = "${hostId ?: "local"}:$sessionId"
+
+    fun draftFor(hostId: String?, sessionId: String): String =
+        drafts.value[draftKey(hostId, sessionId)].orEmpty()
+
+    fun saveDraft(hostId: String?, sessionId: String, text: String) {
+        val key = draftKey(hostId, sessionId)
+        val current = drafts.value
+        val next = if (text.isBlank()) current - key else current + (key to text)
+        if (next != current) {
+            scope.launch { settingsStore.saveDrafts(next) }
+        }
+    }
+
+    fun saveTemplate(tpl: SessionTemplate) {
+        val next = (listOf(tpl) + templates.value.filterNot { it.name == tpl.name }).take(12)
+        scope.launch { settingsStore.saveTemplates(next) }
+        _messages.tryEmit("Saved template \"${tpl.name}\"")
+    }
+
+    fun deleteTemplate(id: String) {
+        val next = templates.value.filterNot { it.id == id }
+        scope.launch { settingsStore.saveTemplates(next) }
     }
 
     // ------------------------------------------------------------ Settings passthrough
@@ -636,3 +704,29 @@ private fun Session.applying(r: UpdateSessionRequest) = copy(
     pinned = r.pinned ?: pinned,
     archived = r.archived ?: archived,
 )
+
+/**
+ * Per-session rollback helper so a failed optimistic mutation never overwrites concurrent
+ * successful edits to other sessions or a newer server refresh.
+ */
+internal object SessionListReconciler {
+    fun rollbackUpdate(
+        current: List<Session>,
+        sessionId: String,
+        previous: Session?,
+        isLatestMutation: Boolean,
+    ): List<Session> {
+        if (!isLatestMutation || previous == null) return current
+        return current.map { if (it.id == sessionId) previous else it }
+    }
+
+    fun rollbackDelete(
+        current: List<Session>,
+        deleted: Session?,
+        isLatestMutation: Boolean,
+    ): List<Session> {
+        if (!isLatestMutation || deleted == null) return current
+        if (current.any { it.id == deleted.id }) return current
+        return listOf(deleted) + current
+    }
+}

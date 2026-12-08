@@ -481,3 +481,17 @@ data class Host(
     val baseUrl: String,
     val connectId: String? = null,
 )
+
+/** Local reusable session launch template (never stores credentials). */
+@Serializable
+data class SessionTemplate(
+    val id: String,
+    val name: String,
+    val workspacePath: String,
+    val harness: String,
+    val profileId: String = "native",
+    val modelOverride: String = "",
+    val useWorktree: Boolean = false,
+    val skipPermissions: Boolean = false,
+    val initialPrompt: String = "",
+)

@@ -3,7 +3,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{harness_icon, short_path, status_color, status_label};
+use super::{harness_icon, project_label, relative_time, short_path, status_color, status_label};
 use crate::app::{
     ActiveTab, CONFIRM_BAR_H, ClanmanApp, PaletteMode, ResizeTarget, SessionViewMode, ShellDock,
 };
@@ -84,7 +84,36 @@ impl ClanmanApp {
             .cloned();
 
         let Some(s) = selected else {
-            // ---- No session selected ----------------------------------------------------
+            // ---- No session selected: Resume Work + Attention Inbox ---------------------
+            let mut inbox_items: Vec<clanman_protocol::Session> = self
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !s.archived
+                        && (matches!(s.status, SessionStatus::NeedsAttention { .. })
+                            || matches!(s.status, SessionStatus::Exited { code } if code != 0))
+                })
+                .cloned()
+                .collect();
+            inbox_items.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
+
+            let mut recent_sessions: Vec<clanman_protocol::Session> = self
+                .sessions
+                .iter()
+                .filter(|s| !s.archived)
+                .cloned()
+                .collect();
+            recent_sessions.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
+            recent_sessions.truncate(6);
+
+            let templates = self.session_templates.clone();
+            let recent_projects = self.recent_projects.clone();
+            let host_label = self
+                .active_host
+                .as_ref()
+                .map(|h| h.hostname.clone())
+                .unwrap_or_else(|| "This machine".into());
+
             return div()
                 .size_full()
                 .flex()
@@ -110,78 +139,472 @@ impl ClanmanApp {
                                         })),
                                     )
                                 })
+                                .child(ui::icon(IconName::House, 14.0, t.accent()))
                                 .child(
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text())
-                                        .child("Sessions"),
-                                ),
+                                        .child("Resume Work"),
+                                )
+                                .child(ui::badge(host_label, t.text_muted(), &t)),
                         )
                         .child(ui::drag_area())
+                        .child(
+                            ui::button(
+                                "home-new-session",
+                                Some(IconName::Plus),
+                                "New session",
+                                Btn::Primary,
+                                &t,
+                            )
+                            .h(px(28.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_new_session(cx);
+                            })),
+                        )
                         .child(self.inspector_toggle(cx)),
                 )
                 .child(
                     div()
+                        .id("resume-work-scroll")
                         .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_6()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .justify_center()
-                        .child(if self.daemon_online {
-                            ui::empty_state(
-                                IconName::SquareTerminal,
-                                "No session selected",
-                                "Pick a session from the sidebar, launch a new agent, or press Ctrl+K to jump anywhere.",
-                                &t,
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        ui::button(
-                                            "empty-new-session",
-                                            Some(IconName::Plus),
-                                            "New session",
-                                            Btn::Primary,
-                                            &t,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_new_session(cx)
-                                        })),
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                .when(!self.daemon_online, |el| {
+                                    el.child(
+                                        ui::card(&t)
+                                            .border_color(t.yellow().alpha(0.35))
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(ui::icon(IconName::Unplug, 16.0, t.yellow()))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text())
+                                                            .child("Clanman daemon isn't reachable"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted())
+                                                    .child("Run `clanmand` locally or `clanman doctor` to verify daemon, auth, tmux, and harnesses."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        ui::button(
+                                                            "empty-retry-daemon",
+                                                            Some(IconName::RefreshCw),
+                                                            "Retry connection",
+                                                            Btn::Primary,
+                                                            &t,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.refresh_all(cx);
+                                                        })),
+                                                    ),
+                                            ),
                                     )
-                                    .child(
-                                        ui::button(
-                                            "empty-cmd-palette",
-                                            Some(IconName::Search),
-                                            "Command palette",
-                                            Btn::Secondary,
+                                })
+                                .when(!inbox_items.is_empty(), |el| {
+                                    let count = inbox_items.len();
+                                    el.child(
+                                        ui::card(&t)
+                                            .border_color(t.yellow().alpha(0.35))
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(ui::icon(IconName::Bell, 15.0, t.yellow()))
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(t.text())
+                                                                    .child("Attention Inbox"),
+                                                            ),
+                                                    )
+                                                    .child(ui::badge(format!("{count} waiting"), t.yellow(), &t)),
+                                            )
+                                            .children(inbox_items.into_iter().enumerate().map(|(idx, item)| {
+                                                let item_open = item.clone();
+                                                let item_id = item.id;
+                                                let is_exited = matches!(item.status, SessionStatus::Exited { .. });
+                                                let detail = match &item.status {
+                                                    SessionStatus::NeedsAttention { reason, prompt_snippet, .. } => {
+                                                        if !prompt_snippet.trim().is_empty() {
+                                                            prompt_snippet.trim().to_string()
+                                                        } else {
+                                                            reason.clone()
+                                                        }
+                                                    }
+                                                    SessionStatus::Exited { code } => format!("Exited with status {code}"),
+                                                    _ => String::new(),
+                                                };
+                                                div()
+                                                    .id(SharedString::from(format!("inbox-row-{idx}")))
+                                                    .p_2p5()
+                                                    .rounded(px(8.0))
+                                                    .bg(t.panel())
+                                                    .border_1()
+                                                    .border_color(t.border_hairline())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(ui::status_dot(
+                                                        if is_exited { t.red() } else { t.yellow() },
+                                                        !is_exited,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(t.text())
+                                                                            .child(item.name.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(ui::mono())
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(t.text_faint())
+                                                                            .child(format!(
+                                                                                "{} · {}",
+                                                                                project_label(&item.workspace_path),
+                                                                                relative_time(item.last_activity_at)
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(t.text_muted())
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .whitespace_nowrap()
+                                                                    .child(detail),
+                                                            ),
+                                                    )
+                                                    .when(is_exited, |r| {
+                                                        r.child(
+                                                            ui::button(
+                                                                SharedString::from(format!("inbox-restart-{idx}")),
+                                                                Some(IconName::RotateCw),
+                                                                "Restart",
+                                                                Btn::Secondary,
+                                                                &t,
+                                                            )
+                                                            .h(px(26.0))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.restart_session(item_id, cx);
+                                                            })),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        ui::button(
+                                                            SharedString::from(format!("inbox-open-{idx}")),
+                                                            None,
+                                                            if is_exited { "Inspect" } else { "Open prompt" },
+                                                            Btn::Primary,
+                                                            &t,
+                                                        )
+                                                        .h(px(26.0))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_session_with_mode(
+                                                                &item_open,
+                                                                SessionViewMode::Chat,
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                    )
+                                            })),
+                                    )
+                                })
+                                .when(!recent_sessions.is_empty(), |el| {
+                                    el.child(
+                                        ui::card(&t)
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text())
+                                                            .child("Recent sessions"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(t.text_faint())
+                                                            .child(format!("{} to jump anywhere", ui::mod_key("K"))),
+                                                    ),
+                                            )
+                                            .children(recent_sessions.into_iter().enumerate().map(|(idx, item)| {
+                                                let has_draft = self
+                                                    .session_drafts
+                                                    .get(&self.draft_key(item.id))
+                                                    .is_some_and(|d| !d.trim().is_empty());
+                                                let (s_dot, s_halo) = status_color(&item.status, &t);
+                                                let s_chat = item.clone();
+                                                let s_term = item.clone();
+                                                let s_diff = item.clone();
+                                                div()
+                                                    .id(SharedString::from(format!("resume-row-{idx}")))
+                                                    .p_2p5()
+                                                    .rounded(px(8.0))
+                                                    .bg(t.panel())
+                                                    .border_1()
+                                                    .border_color(t.border_hairline())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(ui::status_dot(s_dot, s_halo))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(t.text())
+                                                                            .overflow_hidden()
+                                                                            .text_ellipsis()
+                                                                            .whitespace_nowrap()
+                                                                            .child(item.name.clone()),
+                                                                    )
+                                                                    .when(has_draft, |el| {
+                                                                        el.child(ui::badge("Draft", t.accent(), &t))
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(ui::mono())
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(t.text_faint())
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .whitespace_nowrap()
+                                                                    .child(format!(
+                                                                        "{} · {} · {}",
+                                                                        item.harness.display_name(),
+                                                                        short_path(&item.workspace_path),
+                                                                        relative_time(item.last_activity_at),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                ui::button(
+                                                                    SharedString::from(format!("res-chat-{idx}")),
+                                                                    Some(IconName::MessagesSquare),
+                                                                    "Chat",
+                                                                    Btn::Secondary,
+                                                                    &t,
+                                                                )
+                                                                .h(px(26.0))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_session_with_mode(
+                                                                        &s_chat,
+                                                                        SessionViewMode::Chat,
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                            )
+                                                            .child(
+                                                                ui::button(
+                                                                    SharedString::from(format!("res-term-{idx}")),
+                                                                    Some(IconName::SquareTerminal),
+                                                                    "Terminal",
+                                                                    Btn::Ghost,
+                                                                    &t,
+                                                                )
+                                                                .h(px(26.0))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_session_with_mode(
+                                                                        &s_term,
+                                                                        SessionViewMode::Terminal,
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                            )
+                                                            .child(
+                                                                ui::button(
+                                                                    SharedString::from(format!("res-diff-{idx}")),
+                                                                    Some(IconName::GitBranch),
+                                                                    "Changes",
+                                                                    Btn::Ghost,
+                                                                    &t,
+                                                                )
+                                                                .h(px(26.0))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_session_with_mode(
+                                                                        &s_diff,
+                                                                        SessionViewMode::Chat,
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                            ),
+                                                    )
+                                            })),
+                                    )
+                                })
+                                .when(!templates.is_empty() || !recent_projects.is_empty(), |el| {
+                                    el.child(
+                                        ui::card(&t)
+                                            .gap_3()
+                                            .when(!templates.is_empty(), |card| {
+                                                card.child(ui::section_label("Session templates", &t))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_2()
+                                                            .children(templates.into_iter().enumerate().map(|(idx, tpl)| {
+                                                                let tpl_click = tpl.clone();
+                                                                ui::chip(
+                                                                    SharedString::from(format!("home-tpl-{idx}")),
+                                                                    tpl.name.clone(),
+                                                                    false,
+                                                                    &t,
+                                                                )
+                                                                .child(ui::icon(
+                                                                    harness_icon(&tpl.harness),
+                                                                    11.0,
+                                                                    t.accent(),
+                                                                ))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_new_session(cx);
+                                                                    this.apply_template(&tpl_click, cx);
+                                                                }))
+                                                            })),
+                                                    )
+                                            })
+                                            .when(!recent_projects.is_empty(), |card| {
+                                                card.child(ui::section_label("Quick launch workspace", &t))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_1p5()
+                                                            .children(recent_projects.into_iter().take(6).enumerate().map(|(idx, ws)| {
+                                                                let ws_click = ws.clone();
+                                                                ui::chip(
+                                                                    SharedString::from(format!("home-ws-{idx}")),
+                                                                    project_label(&ws),
+                                                                    false,
+                                                                    &t,
+                                                                )
+                                                                .child(ui::icon(IconName::Folder, 11.0, t.text_faint()))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_new_session_in(ws_click.clone(), cx);
+                                                                }))
+                                                            })),
+                                                    )
+                                            }),
+                                    )
+                                })
+                                .when(self.daemon_online && self.sessions.is_empty(), |el| {
+                                    el.child(
+                                        ui::empty_state(
+                                            IconName::SquareTerminal,
+                                            "Ready for your first session",
+                                            "Pick a workspace and launch Claude, Codex, or Antigravity in a persistent tmux session.",
                                             &t,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_command_palette(PaletteMode::Root, cx)
-                                        })),
-                                    ),
-                            )
-                        } else {
-                            ui::empty_state(
-                                IconName::LoaderCircle,
-                                "Connecting to clanmand",
-                                "Waiting for the local daemon on :7420. Run `clanmand` if it isn't installed as a service.",
-                                &t,
-                            )
-                            .child(
-                                ui::button(
-                                    "empty-retry-daemon",
-                                    Some(IconName::RefreshCw),
-                                    "Retry connection",
-                                    Btn::Secondary,
-                                    &t,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))),
-                            )
-                        }),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    ui::button(
+                                                        "empty-new-session",
+                                                        Some(IconName::Plus),
+                                                        "New session",
+                                                        Btn::Primary,
+                                                        &t,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_new_session(cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui::button(
+                                                        "empty-cmd-palette",
+                                                        Some(IconName::Search),
+                                                        "Command palette",
+                                                        Btn::Secondary,
+                                                        &t,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_command_palette(PaletteMode::Root, cx);
+                                                    })),
+                                                ),
+                                        ),
+                                    )
+                                }),
+                        ),
                 )
                 .into_any_element();
         };
@@ -364,6 +787,24 @@ impl ClanmanApp {
                     .child(div().w(px(4.0)))
                     .when(is_chat, |el| {
                         el.child(
+                            ui::icon_button(
+                                "btn-chat-find",
+                                IconName::Search,
+                                self.show_chat_find,
+                                &t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.show_chat_find = !this.show_chat_find;
+                                    if this.show_chat_find {
+                                        let fh = this.input_chat_find.read(cx).focus_handle();
+                                        window.focus(&fh, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
                             ui::icon_button(
                                 "btn-toggle-thinking",
                                 IconName::Brain,

@@ -53,8 +53,20 @@ class SessionDetailViewModel(
     /** The machine this session lives on, pinned when the screen opens. */
     val hostId: String? = hostId ?: repo.openHost()?.id
 
-    private fun api(): ClanmanApi? =
-        hostId?.let(repo::host)?.let { runCatching { repo.apiFor(it) }.getOrNull() } ?: repo.api()
+    /** Strictly resolves the session's pinned host; never falls back to a different machine. */
+    private fun api(): ClanmanApi? {
+        val pinned = hostId ?: return repo.api()
+        val host = repo.host(pinned) ?: return null
+        return runCatching { repo.apiFor(host) }.getOrNull()
+    }
+
+    private fun requireApi(action: String): ClanmanApi? {
+        val client = api()
+        if (client == null) {
+            repo.post("Couldn't $action: this session's computer is no longer available.")
+        }
+        return client
+    }
 
     private val _attachments = MutableStateFlow<List<PendingAttachment>>(emptyList())
     /** Files picked in the composer (uploading, uploaded or failed). */
@@ -104,7 +116,54 @@ class SessionDetailViewModel(
     private val _catalogLoading = MutableStateFlow(false)
     val catalogLoading: StateFlow<Boolean> = _catalogLoading.asStateFlow()
 
-    val draft = MutableStateFlow("")
+    val draft = MutableStateFlow(repo.draftFor(this.hostId, sessionId))
+
+    private val _findOpen = MutableStateFlow(false)
+    val findOpen: StateFlow<Boolean> = _findOpen.asStateFlow()
+    private val _findQuery = MutableStateFlow("")
+    val findQuery: StateFlow<String> = _findQuery.asStateFlow()
+    private val _findMatchIdx = MutableStateFlow(0)
+    val findMatchIdx: StateFlow<Int> = _findMatchIdx.asStateFlow()
+
+    private val _viewedDiffFiles = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
+    val viewedDiffFiles: StateFlow<Map<String, Pair<Int, Int>>> = _viewedDiffFiles.asStateFlow()
+
+    fun updateDraft(text: String) {
+        draft.value = text
+        repo.saveDraft(hostId, sessionId, text)
+    }
+
+    fun toggleFind() {
+        val next = !_findOpen.value
+        _findOpen.value = next
+        if (!next) {
+            _findQuery.value = ""
+            _findMatchIdx.value = 0
+        }
+    }
+
+    fun setFindQuery(q: String) {
+        _findQuery.value = q
+        _findMatchIdx.value = 0
+    }
+
+    fun stepFindMatch(delta: Int, total: Int) {
+        if (total <= 0) {
+            _findMatchIdx.value = 0
+            return
+        }
+        val cur = _findMatchIdx.value.coerceIn(0, total - 1)
+        _findMatchIdx.value = ((cur + delta) % total + total) % total
+    }
+
+    fun isDiffFileViewed(path: String, ins: Int, del: Int): Boolean =
+        _viewedDiffFiles.value[path] == (ins to del)
+
+    fun toggleDiffFileViewed(path: String, ins: Int, del: Int) {
+        _viewedDiffFiles.update { map ->
+            if (map[path] == (ins to del)) map - path else map + (path to (ins to del))
+        }
+    }
 
     private val _tab = MutableStateFlow(DetailTab.Chat)
     val tab: StateFlow<DetailTab> = _tab.asStateFlow()
@@ -224,7 +283,11 @@ class SessionDetailViewModel(
     }
 
     suspend fun loadChat() {
-        val api = api() ?: return
+        val api = api()
+        if (api == null) {
+            if (hostId != null) _chatError.value = "This session's computer is no longer available."
+            return
+        }
         runCatching { api.chat(sessionId) }
             .onSuccess { snap ->
                 val prev = _chat.value
@@ -274,7 +337,9 @@ class SessionDetailViewModel(
         }
         val api = api()
         if (api == null) {
-            updateAttachment(a.key) { it.copy(state = UploadState.Failed, error = "No computer selected") }
+            updateAttachment(a.key) {
+                it.copy(state = UploadState.Failed, error = "This session's computer is no longer available")
+            }
             return
         }
         val known = a.size?.takeIf { it > 0 }
@@ -325,7 +390,7 @@ class SessionDetailViewModel(
 
     fun cancelTurn() {
         if (_cancelling.value) return
-        val api = api() ?: return
+        val api = requireApi("stop turn") ?: return
         _cancelling.value = true
         viewModelScope.launch {
             runCatching { api.cancelTurn(sessionId) }
@@ -343,7 +408,7 @@ class SessionDetailViewModel(
     fun send(onSent: () -> Unit) {
         if (draft.value.isBlank() && _attachments.value.isEmpty() && _patchComments.value.isEmpty()) return
         if (_sending.value) return
-        val api = api() ?: return
+        val api = requireApi("send prompt") ?: return
         _sending.value = true
         viewModelScope.launch {
             uploadJobs.values.toList().joinAll()
@@ -362,7 +427,7 @@ class SessionDetailViewModel(
             val composedText = formatPromptWithComments(rawText, comments)
             val paths = atts.mapNotNull { it.path }
             val shown = AttachmentText.compose(composedText, paths)
-            draft.value = ""
+            updateDraft("")
             _attachments.value = emptyList()
             _patchComments.value = emptyList()
             userTurnsAtSend = _chat.value?.turns?.count { it.role == "user" } ?: 0
@@ -381,7 +446,7 @@ class SessionDetailViewModel(
                 }
                 .onFailure { e ->
                     _pending.value = _pending.value - shown
-                    if (draft.value.isEmpty()) draft.value = rawText
+                    if (draft.value.isEmpty()) updateDraft(rawText)
                     if (_attachments.value.isEmpty()) _attachments.value = atts
                     if (_patchComments.value.isEmpty()) _patchComments.value = comments
                     repo.post("Couldn't send: ${e.message}")
@@ -393,21 +458,26 @@ class SessionDetailViewModel(
     }
 
     suspend fun respondToInput(inputId: String, answer: String) {
-        val api = api() ?: return
+        val api = requireApi("send reply") ?: return
         runCatching { api.respondToInput(sessionId, inputId, answer) }
             .onSuccess { repo.refreshSessions(); loadChat() }
             .onFailure { repo.post("Couldn't send reply: ${it.message}") }
     }
 
     fun approve(yes: Boolean) {
-        (hostId?.let { repo.session(it, sessionId) } ?: repo.session(sessionId))?.let { repo.approve(it, yes, hostId) }
+        val target = if (hostId != null) repo.session(hostId, sessionId) else repo.session(sessionId)
+        if (target == null) {
+            repo.post("Couldn't respond: this session's computer is no longer available.")
+            return
+        }
+        repo.approve(target, yes, hostId)
         viewModelScope.launch { delay(700); loadChat() }
     }
 
     fun loadCatalog(force: Boolean = false) {
         viewModelScope.launch {
             _catalogLoading.value = true
-            _catalog.value = repo.models(force) ?: _catalog.value
+            _catalog.value = repo.models(force, hostId = hostId) ?: _catalog.value
             _catalogLoading.value = false
         }
     }
@@ -418,7 +488,11 @@ class SessionDetailViewModel(
     }
 
     fun loadDiff() {
-        val api = api() ?: return
+        val api = api()
+        if (api == null) {
+            if (hostId != null) _diffError.value = "This session's computer is no longer available."
+            return
+        }
         viewModelScope.launch {
             _diffLoading.value = true
             runCatching { api.diff(sessionId) }
@@ -453,7 +527,7 @@ class SessionDetailViewModel(
 
     fun gitStage(paths: List<String> = emptyList()) {
         if (_gitBusy.value) return
-        val api = api() ?: return
+        val api = requireApi("stage files") ?: return
         _gitBusy.value = true
         viewModelScope.launch {
             runCatching { api.gitStage(sessionId, paths) }
@@ -465,7 +539,7 @@ class SessionDetailViewModel(
 
     fun gitUnstage(paths: List<String> = emptyList()) {
         if (_gitBusy.value) return
-        val api = api() ?: return
+        val api = requireApi("unstage files") ?: return
         _gitBusy.value = true
         viewModelScope.launch {
             runCatching { api.gitUnstage(sessionId, paths) }
@@ -477,7 +551,7 @@ class SessionDetailViewModel(
 
     fun gitDiscard(path: String) {
         if (_gitBusy.value) return
-        val api = api() ?: return
+        val api = requireApi("discard changes") ?: return
         _gitBusy.value = true
         viewModelScope.launch {
             runCatching { api.gitDiscard(sessionId, path) }
@@ -496,7 +570,7 @@ class SessionDetailViewModel(
     fun gitCommit(message: String, onCommitted: () -> Unit = {}) {
         val clean = message.trim()
         if (clean.isEmpty() || _gitBusy.value) return
-        val api = api() ?: return
+        val api = requireApi("commit staged changes") ?: return
         _gitBusy.value = true
         viewModelScope.launch {
             runCatching { api.gitCommit(sessionId, clean) }

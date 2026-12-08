@@ -1,7 +1,11 @@
 package dev.clanman.android.ui.screens.sessions
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,11 +16,18 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -30,12 +41,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.clanman.android.data.model.CreateSessionRequest
 import dev.clanman.android.data.model.Harness
 import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.Session
+import dev.clanman.android.data.model.SessionTemplate
 import dev.clanman.android.data.repo.ClanmanRepository
 import dev.clanman.android.data.repo.HostReachability
 import dev.clanman.android.data.repo.MachineSetup
@@ -47,8 +62,10 @@ import dev.clanman.android.ui.components.Dot
 import dev.clanman.android.ui.components.SectionLabel
 import dev.clanman.android.ui.components.SelectablePill
 import dev.clanman.android.ui.theme.Clan
+import dev.clanman.android.ui.theme.ClanRadius
 import dev.clanman.android.ui.theme.ClanType
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
  * New session: machine (online ones), workspace (+ that machine's recent folders), agent
@@ -70,6 +87,7 @@ fun NewSessionSheet(
     val hosts by repo.hosts.collectAsState()
     val status by repo.hostStatus.collectAsState()
     val open by repo.currentHost.collectAsState()
+    val templates by repo.templates.collectAsState()
     // Online machines only; the open machine stays listed until its status is known.
     val machines = hosts.filter { h ->
         val r = status[h.id]?.reachability
@@ -150,6 +168,43 @@ fun NewSessionSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text("New session", style = ClanType.cardTitle, color = c.text)
+
+            if (templates.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Templates")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        templates.forEach { tpl ->
+                            val chipShape = RoundedCornerShape(50)
+                            Row(
+                                Modifier
+                                    .clip(chipShape)
+                                    .background(c.elevated)
+                                    .border(1.dp, c.border, chipShape)
+                                    .clickable {
+                                        workspace = tpl.workspacePath
+                                        harness = tpl.harness
+                                        profile = tpl.profileId
+                                        model = tpl.modelOverride
+                                        useWorktree = tpl.useWorktree
+                                        skipPermissions = tpl.skipPermissions
+                                        prompt = tpl.initialPrompt
+                                    }
+                                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(tpl.name, color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                Spacer(Modifier.width(4.dp))
+                                Box(
+                                    Modifier.size(18.dp).clip(CircleShape).clickable { repo.deleteTemplate(tpl.id) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Outlined.Close, "Delete template", tint = c.textFaint, modifier = Modifier.size(12.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if (hosts.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -284,7 +339,35 @@ fun NewSessionSheet(
 
             error?.let { Text(it, color = c.red, style = ClanType.meta) }
 
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                ClanButton(
+                    "Save template",
+                    onClick = {
+                        val ws = workspace.trim()
+                        if (ws.isNotEmpty()) {
+                            val label = name.trim().ifBlank {
+                                "${ws.trimEnd('/').substringAfterLast('/')} · ${Harness.shortName(harness)}"
+                            }
+                            repo.saveTemplate(
+                                SessionTemplate(
+                                    id = UUID.randomUUID().toString(),
+                                    name = label,
+                                    workspacePath = ws,
+                                    harness = harness,
+                                    profileId = profile,
+                                    modelOverride = model.trim(),
+                                    useWorktree = useWorktree,
+                                    skipPermissions = skipPermissions,
+                                    initialPrompt = prompt.trim(),
+                                ),
+                            )
+                        }
+                    },
+                    kind = ButtonKind.Ghost,
+                    icon = Icons.Outlined.BookmarkBorder,
+                    enabled = workspace.isNotBlank(),
+                )
+                Spacer(Modifier.weight(1f))
                 if (busy) CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                 ClanButton("Cancel", onDismiss, kind = ButtonKind.Ghost)
                 ClanButton(

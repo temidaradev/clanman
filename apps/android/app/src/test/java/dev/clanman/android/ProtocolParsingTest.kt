@@ -12,13 +12,16 @@ import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.PatchComment
 import dev.clanman.android.data.model.Session
 import dev.clanman.android.data.model.SessionStatus
+import dev.clanman.android.data.model.SessionTemplate
 import dev.clanman.android.data.model.UpdateSessionRequest
+import dev.clanman.android.data.repo.SessionListReconciler
 import dev.clanman.android.ui.components.ChatItem
 import dev.clanman.android.ui.components.Markdown
 import dev.clanman.android.ui.components.MdBlock
 import dev.clanman.android.ui.components.splitActivity
 import dev.clanman.android.ui.screens.detail.SessionDetailViewModel
 import dev.clanman.android.ui.screens.detail.annotateDiffLines
+import dev.clanman.android.ui.screens.sessions.groupProjectsByWorkspace
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -169,6 +172,41 @@ class ProtocolParsingTest {
         assertTrue(formatted.contains("- `src/ui.kt:7`: Use theme token"))
         assertTrue(formatted.endsWith("\n\nPlease apply these."))
         assertEquals("plain", SessionDetailViewModel.formatPromptWithComments("plain", emptyList()))
+    }
+
+    @Test
+    fun reconcilerRollsBackOnlyFailedSessionWithoutOverwritingConcurrentSuccess() {
+        val baseA = Session("a", "alpha", "cm-a", "/p/app", null, "main", "claude", null, null, SessionStatus.Running, "2026-12-07T00:00:00Z", "2026-12-07T00:00:00Z", pinned = false)
+        val baseB = Session("b", "beta", "cm-b", "/p/app", null, "main", "codex", null, null, SessionStatus.Running, "2026-12-07T00:00:00Z", "2026-12-07T00:00:00Z", pinned = false)
+        // Both sessions were optimistically pinned; B succeeded while A failed.
+        val current = listOf(baseA.copy(pinned = true), baseB.copy(pinned = true))
+        val afterRollback = SessionListReconciler.rollbackUpdate(current, "a", baseA, isLatestMutation = true)
+        assertFalse(afterRollback.first { it.id == "a" }.pinned)
+        assertTrue(afterRollback.first { it.id == "b" }.pinned)
+
+        // If a newer mutation superseded A's failed request, rollback must be ignored.
+        val ignored = SessionListReconciler.rollbackUpdate(current, "a", baseA, isLatestMutation = false)
+        assertTrue(ignored.first { it.id == "a" }.pinned)
+    }
+
+    @Test
+    fun groupsProjectsByWorkspacePathAndDisambiguatesCollisions() {
+        val s1 = Session("1", "s1", "cm-1", "/work/client-a/api", null, "main", "claude", null, null, SessionStatus.Running, "2026-12-07T00:00:00Z", "2026-12-07T00:00:00Z")
+        val s2 = Session("2", "s2", "cm-2", "/work/client-b/api", null, "main", "codex", null, null, SessionStatus.Running, "2026-12-07T00:00:00Z", "2026-12-07T00:00:00Z")
+        val s3 = Session("3", "s3", "cm-3", "/work/unique", null, "main", "agy", null, null, SessionStatus.Running, "2026-12-07T00:00:00Z", "2026-12-07T00:00:00Z")
+        val groups = groupProjectsByWorkspace(listOf(s1, s2, s3))
+        assertEquals(3, groups.size)
+        val labels = groups.map { it.label }.toSet()
+        assertTrue("client-a/api" in labels)
+        assertTrue("client-b/api" in labels)
+        assertTrue("unique" in labels)
+    }
+
+    @Test
+    fun roundTripsSessionTemplateJson() {
+        val tpl = SessionTemplate("t1", "API · Claude", "/work/api", "claude", "native", "opus", true, false, "Check tests")
+        val decoded = ClanJson.decodeFromString<SessionTemplate>(ClanJson.encodeToString(SessionTemplate.serializer(), tpl))
+        assertEquals(tpl, decoded)
     }
 
     @Test

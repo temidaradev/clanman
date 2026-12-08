@@ -292,6 +292,68 @@ impl ClanmanApp {
                                     &t,
                                 ))
                             })
+                            // Saved session templates
+                            .when(!self.session_templates.is_empty(), |el| {
+                                let templates = self.session_templates.clone();
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(ui::section_label("Templates", &t))
+                                        .child(
+                                            div().flex().flex_wrap().gap_1p5().children(
+                                                templates.into_iter().enumerate().map(|(idx, tpl)| {
+                                                    let tpl_apply = tpl.clone();
+                                                    let del_id = tpl.id.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!("tpl-pill-{idx}")))
+                                                        .h(px(26.0))
+                                                        .pl_2()
+                                                        .pr_1()
+                                                        .rounded(px(6.0))
+                                                        .bg(t.surface())
+                                                        .border_1()
+                                                        .border_color(t.border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(t.elevated()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.apply_template(&tpl_apply, cx);
+                                                        }))
+                                                        .child(ui::icon(
+                                                            harness_icon(&tpl.harness),
+                                                            11.0,
+                                                            t.accent(),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(t.text())
+                                                                .child(tpl.name.clone()),
+                                                        )
+                                                        .child(
+                                                            ui::icon_button(
+                                                                SharedString::from(format!("tpl-del-{idx}")),
+                                                                IconName::X,
+                                                                false,
+                                                                &t,
+                                                            )
+                                                            .size(px(16.0))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.delete_template(&del_id, cx);
+                                                                },
+                                                            )),
+                                                        )
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
                             // Workspace
                             .child(
                                 div()
@@ -442,6 +504,11 @@ impl ClanmanApp {
                                         ),
                                     ),
                             )
+                            .child(ui::field(
+                                "Starter prompt (optional)",
+                                self.input_template_prompt.clone(),
+                                &t,
+                            ))
                             .child(
                                 ui::switch(
                                     "skip-permissions-check",
@@ -468,10 +535,16 @@ impl ClanmanApp {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_faint())
-                                    .child("Esc to close"),
+                                ui::button(
+                                    "save-session-template",
+                                    Some(IconName::Bookmark),
+                                    "Save as template",
+                                    Btn::Ghost,
+                                    &t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_current_as_template(cx);
+                                })),
                             )
                             .child(
                                 div()

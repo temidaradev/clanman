@@ -1,3 +1,4 @@
+mod doctor;
 mod update;
 
 use anyhow::{Result, anyhow};
@@ -75,6 +76,15 @@ enum Commands {
     },
     /// Show remote connectivity status and generate a mobile pairing QR code
     Pair,
+    /// Check daemon, authentication, tmux, harnesses, and workspace setup
+    Doctor {
+        /// Output diagnostics as JSON (secrets redacted)
+        #[arg(long)]
+        json: bool,
+        /// Workspace directory to verify
+        #[arg(long, default_value = ".")]
+        workspace: String,
+    },
     /// Install the latest release of the Clanman binaries in place
     Update {
         /// Only report whether an update is available
@@ -341,6 +351,17 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Doctor { json, workspace } => {
+            let report = doctor::run_doctor(&client, client.base_url(), &workspace).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                doctor::print_human(&report);
+            }
+            if !report.healthy {
+                std::process::exit(1);
+            }
+        }
         Commands::Pair => {
             let remote = client.remote_status().await?;
             let pair = client.create_pairing().await?;

@@ -2,10 +2,69 @@ use clanman_protocol::{Session, SessionStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+pub(crate) struct WorkspaceGroup {
+    pub key: String,
+    pub label: String,
+    pub workspace_path: String,
+    pub sessions: Vec<Session>,
+}
+
+/// Group sessions by normalized full `workspace_path` so two directories sharing
+/// a basename (e.g. `/work/a/api` and `/work/b/api`) never merge, and disambiguate
+/// colliding display labels with their parent directory.
+pub(crate) fn group_projects_by_workspace(sessions: Vec<Session>) -> Vec<WorkspaceGroup> {
+    let mut by_path: BTreeMap<String, (String, Vec<Session>)> = BTreeMap::new();
+    for s in sessions {
+        let norm = s.workspace_path.trim_end_matches('/').to_string();
+        let key = if norm.is_empty() {
+            project_label(&s.workspace_path)
+        } else {
+            norm
+        };
+        by_path
+            .entry(key)
+            .or_insert_with(|| (s.workspace_path.clone(), Vec::new()))
+            .1
+            .push(s);
+    }
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for key in by_path.keys() {
+        *base_counts.entry(project_label(key)).or_insert(0) += 1;
+    }
+    let mut out: Vec<WorkspaceGroup> = by_path
+        .into_iter()
+        .map(|(key, (workspace_path, list))| {
+            let base = project_label(&key);
+            let label = if base_counts.get(&base).copied().unwrap_or(0) > 1 {
+                let parent = std::path::Path::new(&key)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if !parent.is_empty() {
+                    format!("{parent}/{base}")
+                } else {
+                    key.clone()
+                }
+            } else {
+                base
+            };
+            WorkspaceGroup {
+                key,
+                label,
+                workspace_path,
+                sessions: list,
+            }
+        })
+        .collect();
+    out.sort_by_key(|a| a.label.to_lowercase());
+    out
+}
 
 use super::{project_label, relative_time, status_color};
-use crate::app::{ActiveTab, ClanmanApp, PaletteMode, SIDEBAR_W};
+use crate::app::{ActiveTab, ClanmanApp, PaletteMode, SIDEBAR_W, SidebarFilter};
 use crate::theme::ThemeKind;
 use crate::ui::{self, TOOLBAR_H, TRAFFIC_LIGHT_PAD};
 
@@ -33,6 +92,7 @@ impl ClanmanApp {
                 || [
                     s.name.as_str(),
                     project_label(&s.workspace_path).as_str(),
+                    s.workspace_path.as_str(),
                     s.branch.as_deref().unwrap_or(""),
                     s.model_override.as_deref().unwrap_or(""),
                     s.harness.display_name(),
@@ -40,14 +100,40 @@ impl ClanmanApp {
                 .iter()
                 .any(|f| f.to_lowercase().contains(&query))
         };
-        let mut sorted: Vec<&Session> = self.sessions.iter().filter(|s| matches_query(s)).collect();
+        let matches_filter = |s: &Session| match self.sidebar_filter {
+            SidebarFilter::All => true,
+            SidebarFilter::Attention => {
+                !s.archived
+                    && (matches!(s.status, SessionStatus::NeedsAttention { .. })
+                        || matches!(s.status, SessionStatus::Exited { code } if code != 0))
+            }
+            SidebarFilter::Running => {
+                !s.archived && matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+            }
+            SidebarFilter::Archived => s.archived,
+        };
+        let mut sorted: Vec<&Session> = self
+            .sessions
+            .iter()
+            .filter(|s| matches_query(s) && matches_filter(s))
+            .collect();
         sorted.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
 
         let mut groups: Vec<AnyElement> = Vec::new();
-        if !query.is_empty() {
-            // Flat Results list while searching (design-system.md).
+        if !query.is_empty() || self.sidebar_filter != SidebarFilter::All {
+            // Flat Results list while searching or filtering (design-system.md).
             if !sorted.is_empty() {
                 let count = sorted.len();
+                let heading = if !query.is_empty() {
+                    "Results"
+                } else {
+                    match self.sidebar_filter {
+                        SidebarFilter::All => "Sessions",
+                        SidebarFilter::Attention => "Attention Inbox",
+                        SidebarFilter::Running => "Running",
+                        SidebarFilter::Archived => "Archived",
+                    }
+                };
                 groups.push(
                     div()
                         .flex()
@@ -60,7 +146,7 @@ impl ClanmanApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(ui::section_label("Results", &t))
+                                .child(ui::section_label(heading, &t))
                                 .child(
                                     div()
                                         .text_xs()
@@ -81,7 +167,7 @@ impl ClanmanApp {
             let mut attention: Vec<Session> = Vec::new();
             let mut pinned: Vec<Session> = Vec::new();
             let mut archived: Vec<Session> = Vec::new();
-            let mut by_project: BTreeMap<String, (String, Vec<Session>)> = BTreeMap::new();
+            let mut unpinned: Vec<Session> = Vec::new();
             for s in sorted {
                 if s.archived {
                     archived.push(s.clone());
@@ -90,14 +176,15 @@ impl ClanmanApp {
                 } else if s.pinned {
                     pinned.push(s.clone());
                 } else {
-                    let label = project_label(&s.workspace_path);
-                    by_project
-                        .entry(label)
-                        .or_insert_with(|| (s.workspace_path.clone(), Vec::new()))
-                        .1
-                        .push(s.clone());
+                    unpinned.push(s.clone());
                 }
             }
+            let host_prefix = self
+                .active_host
+                .as_ref()
+                .map(|h| h.host_id.as_str())
+                .unwrap_or("local");
+            let by_project = group_projects_by_workspace(unpinned);
 
             if !attention.is_empty() {
                 groups.push(
@@ -153,11 +240,13 @@ impl ClanmanApp {
                         .into_any_element(),
                 );
             }
-            for (project, (workspace_path, list)) in by_project {
-                let count = list.len();
-                let collapsed = self.collapsed_projects.contains(&project);
-                let proj_toggle = project.clone();
-                let ws_new = workspace_path.clone();
+            for wg in by_project {
+                let count = wg.sessions.len();
+                let collapse_key = format!("{host_prefix}:{}", wg.key);
+                let collapsed = self.collapsed_projects.contains(&collapse_key);
+                let proj_toggle = collapse_key.clone();
+                let ws_new = wg.workspace_path.clone();
+                let label = wg.label.clone();
                 groups.push(
                     div()
                         .flex()
@@ -165,7 +254,7 @@ impl ClanmanApp {
                         .gap_px()
                         .child(
                             div()
-                                .id(SharedString::from(format!("proj-hdr-{project}")))
+                                .id(SharedString::from(format!("proj-hdr-{collapse_key}")))
                                 .h(px(24.0))
                                 .px_2()
                                 .rounded(px(6.0))
@@ -199,7 +288,7 @@ impl ClanmanApp {
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .child(project.clone()),
+                                        .child(label),
                                 )
                                 .when(collapsed, |el| {
                                     el.child(
@@ -211,7 +300,7 @@ impl ClanmanApp {
                                 })
                                 .child(
                                     ui::icon_button(
-                                        SharedString::from(format!("proj-new-{project}")),
+                                        SharedString::from(format!("proj-new-{collapse_key}")),
                                         IconName::Plus,
                                         false,
                                         &t,
@@ -227,7 +316,8 @@ impl ClanmanApp {
                         )
                         .when(!collapsed, |el| {
                             el.children(
-                                list.into_iter()
+                                wg.sessions
+                                    .into_iter()
                                     .map(|s| self.session_row(s, cx).into_any_element()),
                             )
                         })
@@ -484,6 +574,69 @@ impl ClanmanApp {
                             })),
                     ),
             )
+            // Compact status filter pills (All / Attention / Running / Archived)
+            .child(
+                div()
+                    .flex_none()
+                    .px_2p5()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(
+                        [
+                            (SidebarFilter::All, "All".to_string()),
+                            (
+                                SidebarFilter::Attention,
+                                if attention_total > 0 {
+                                    format!("Inbox {attention_total}")
+                                } else {
+                                    "Inbox".to_string()
+                                },
+                            ),
+                            (SidebarFilter::Running, "Active".to_string()),
+                            (SidebarFilter::Archived, "Archived".to_string()),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (filter, label))| {
+                            let active = self.sidebar_filter == filter;
+                            let is_attn = filter == SidebarFilter::Attention && attention_total > 0;
+                            div()
+                                .id(SharedString::from(format!("sb-filter-{idx}")))
+                                .flex_1()
+                                .h(px(22.0))
+                                .px_1()
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .when(active, |el| el.bg(t.elevated()).text_color(t.text()))
+                                .when(!active && is_attn, |el| {
+                                    el.bg(t.soft(t.yellow()))
+                                        .text_color(t.yellow())
+                                        .hover(move |s| s.bg(t.elevated()))
+                                })
+                                .when(!active && !is_attn, |el| {
+                                    el.text_color(t.text_faint()).hover(move |s| {
+                                        s.bg(t.surface()).text_color(t.text_muted())
+                                    })
+                                })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar_filter = filter;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+            )
             // Primary navigation
             .child(
                 div()
@@ -559,13 +712,99 @@ impl ClanmanApp {
                     .justify_between()
                     .child(ui::section_label("Workspaces", &t))
                     .child(
-                        ui::icon_button("sidebar-new-session", IconName::Plus, false, &t)
-                            .size(px(22.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_new_session(cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                ui::icon_button(
+                                    "sidebar-home-resume",
+                                    IconName::House,
+                                    self.active_tab == ActiveTab::Sessions
+                                        && self.selected_session_id.is_none(),
+                                    &t,
+                                )
+                                .size(px(22.0))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.save_current_draft(cx);
+                                        this.selected_session_id = None;
+                                        this.active_tab = ActiveTab::Sessions;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::icon_button("sidebar-new-session", IconName::Plus, false, &t)
+                                    .size(px(22.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_new_session(cx);
+                                    })),
+                            ),
                     ),
             )
+            // Non-destructive refresh error / cached data status strip
+            .when_some(self.sessions_error.clone(), |el, err| {
+                let age = self
+                    .last_refresh_at
+                    .map(|ts| format!("Cached · {}", relative_time(ts)))
+                    .unwrap_or_else(|| "Not loaded yet".into());
+                el.child(
+                    div()
+                        .flex_none()
+                        .mx_2()
+                        .mb_2()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(t.soft(t.yellow()))
+                        .border_1()
+                        .border_color(t.yellow().alpha(0.3))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.yellow())
+                                        .child(age),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-retry-refresh")
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.surface())
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text())
+                                        .hover(move |s| s.bg(t.elevated()))
+                                        .child("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_all(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(err),
+                        ),
+                )
+            })
             // Session list
             .child(
                 div()
@@ -579,6 +818,8 @@ impl ClanmanApp {
                     .flex_col()
                     .gap_3()
                     .when(groups.is_empty(), |el| {
+                        let filtered =
+                            !query.is_empty() || self.sidebar_filter != SidebarFilter::All;
                         el.child(
                             div()
                                 .mx_1()
@@ -591,30 +832,72 @@ impl ClanmanApp {
                                 .flex_col()
                                 .gap_2()
                                 .child(div().text_xs().text_color(t.text_muted()).child(
-                                    if !query.is_empty() {
-                                        "No matching sessions."
+                                    if filtered {
+                                        "No sessions match the current search or filter."
+                                    } else if self.sessions_error.is_some() {
+                                        "Couldn't load sessions from the daemon."
                                     } else if self.daemon_online {
                                         "No sessions yet. Launch an agent to get started."
                                     } else {
                                         "Waiting for the clanmand daemon…"
                                     },
                                 ))
-                                .when(self.daemon_online && query.is_empty(), |el| {
+                                .when(filtered, |el| {
                                     el.child(
                                         ui::button(
-                                            "sidebar-empty-new",
-                                            Some(IconName::Plus),
-                                            "New session",
-                                            ui::Btn::Primary,
+                                            "sidebar-clear-filter",
+                                            Some(IconName::X),
+                                            "Clear search & filter",
+                                            ui::Btn::Secondary,
                                             &t,
                                         )
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
-                                                this.open_new_session(cx);
+                                                this.sidebar_filter = SidebarFilter::All;
+                                                this.input_sidebar_search
+                                                    .update(cx, |i, cx| i.set_value("", cx));
+                                                cx.notify();
                                             }),
                                         ),
                                     )
-                                }),
+                                })
+                                .when(!filtered && self.sessions_error.is_some(), |el| {
+                                    el.child(
+                                        ui::button(
+                                            "sidebar-empty-retry",
+                                            Some(IconName::RefreshCw),
+                                            "Retry",
+                                            ui::Btn::Secondary,
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_all(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(
+                                    !filtered
+                                        && self.sessions_error.is_none()
+                                        && self.daemon_online,
+                                    |el| {
+                                        el.child(
+                                            ui::button(
+                                                "sidebar-empty-new",
+                                                Some(IconName::Plus),
+                                                "New session",
+                                                ui::Btn::Primary,
+                                                &t,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_new_session(cx);
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                ),
                         )
                     })
                     .children(groups),
@@ -1324,4 +1607,47 @@ enum NavTrail {
     None,
     Dot(Rgba),
     Count(usize, Rgba),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_projects_by_workspace;
+    use chrono::Utc;
+    use clanman_protocol::{HarnessKind, Session, SessionStatus};
+    use uuid::Uuid;
+
+    fn mock_session(name: &str, workspace: &str) -> Session {
+        let now = Utc::now();
+        Session {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            tmux_session: format!("cm-{name}"),
+            workspace_path: workspace.into(),
+            worktree_path: None,
+            branch: Some("main".into()),
+            harness: HarnessKind::Claude,
+            profile_id: None,
+            model_override: None,
+            status: SessionStatus::Running,
+            created_at: now,
+            last_activity_at: now,
+            pinned: false,
+            archived: false,
+            skip_permissions: Some(false),
+        }
+    }
+
+    #[test]
+    fn disambiguates_duplicate_folder_basenames_by_parent_path() {
+        let groups = group_projects_by_workspace(vec![
+            mock_session("s1", "/work/client-a/api"),
+            mock_session("s2", "/work/client-b/api"),
+            mock_session("s3", "/work/unique-app"),
+        ]);
+        assert_eq!(groups.len(), 3);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert!(labels.contains(&"client-a/api"), "labels={labels:?}");
+        assert!(labels.contains(&"client-b/api"), "labels={labels:?}");
+        assert!(labels.contains(&"unique-app"), "labels={labels:?}");
+    }
 }

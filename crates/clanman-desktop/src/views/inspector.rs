@@ -1,9 +1,10 @@
+use clanman_protocol::{ChatRole, SessionStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::compact_num;
-use crate::app::{ClanmanApp, InspectorTab};
+use crate::app::{ClanmanApp, InspectorTab, SessionViewMode};
 use crate::ui::{self, TOOLBAR_H};
 
 struct AnnotatedDiffLine<'a> {
@@ -119,6 +120,21 @@ impl ClanmanApp {
                             )
                             .child(
                                 ui::segment(
+                                    "insp-history",
+                                    Some(IconName::Clock),
+                                    "History",
+                                    tab == InspectorTab::History,
+                                    &t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.inspector_tab = InspectorTab::History;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::segment(
                                     "insp-usage",
                                     Some(IconName::Gauge),
                                     "Usage",
@@ -169,6 +185,7 @@ impl ClanmanApp {
             )
             .child(match tab {
                 InspectorTab::Diffs => self.render_diff_panel(cx).into_any_element(),
+                InspectorTab::History => self.render_history_panel(cx).into_any_element(),
                 InspectorTab::Usage => self.render_usage_panel(cx).into_any_element(),
                 InspectorTab::Harnesses => self.render_subagent_panel(cx).into_any_element(),
             })
@@ -220,19 +237,79 @@ impl ClanmanApp {
             .value()
             .trim()
             .to_lowercase();
-        let show_filter = diff.files.len() > 5 || !filter_q.is_empty();
+        let show_filter = diff.files.len() > 2 || !filter_q.is_empty();
         let filtered_files: Vec<_> = diff
             .files
             .iter()
             .filter(|f| filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q))
             .collect();
+        let ordered_paths: Vec<String> = filtered_files.iter().map(|f| f.path.clone()).collect();
         let selected_sid = self.selected_session_id;
+        let viewed_count = selected_sid
+            .map(|sid| {
+                diff.files
+                    .iter()
+                    .filter(|f| {
+                        self.is_diff_file_viewed(
+                            sid,
+                            &f.path,
+                            f.insertions as usize,
+                            f.deletions as usize,
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
 
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            // Non-destructive diff refresh error strip
+            .when_some(self.diff_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1p5()
+                        .bg(t.soft(t.yellow()))
+                        .border_b_1()
+                        .border_color(t.yellow().alpha(0.3))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(t.yellow())
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(format!("Cached diff · {err}")),
+                        )
+                        .child(
+                            ui::button(
+                                "diff-retry-err",
+                                Some(IconName::RefreshCw),
+                                "Retry",
+                                ui::Btn::Secondary,
+                                &t,
+                            )
+                            .h(px(20.0))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(sid) = selected_sid {
+                                        this.fetch_diff_for_session(sid, cx);
+                                    }
+                                },
+                            )),
+                        ),
+                )
+            })
             // Summary + ahead/behind + Refresh
             .child(
                 div()
@@ -312,7 +389,12 @@ impl ClanmanApp {
                         .justify_between()
                         .gap_2()
                         .child(div().text_size(px(11.0)).text_color(t.text_faint()).child(
-                            if staged_count > 0 {
+                            if viewed_count > 0 {
+                                format!(
+                                    "{staged_count} staged · {viewed_count}/{} viewed",
+                                    diff.files.len()
+                                )
+                            } else if staged_count > 0 {
                                 format!("{staged_count} staged · {} total", diff.files.len())
                             } else {
                                 format!("{} changed", diff.files.len())
@@ -446,6 +528,17 @@ impl ClanmanApp {
                     .children(filtered_files.into_iter().enumerate().map(|(idx, f)| {
                         let is_sel = selected_file.as_deref() == Some(f.path.as_str());
                         let fpath = f.path.clone();
+                        let is_viewed = selected_sid.is_some_and(|sid| {
+                            self.is_diff_file_viewed(
+                                sid,
+                                &f.path,
+                                f.insertions as usize,
+                                f.deletions as usize,
+                            )
+                        });
+                        let view_path = f.path.clone();
+                        let view_ins = f.insertions as usize;
+                        let view_del = f.deletions as usize;
                         let comment_count = self
                             .patch_comments
                             .iter()
@@ -609,11 +702,59 @@ impl ClanmanApp {
                                     .into_any_element()
                                 }
                             })
+                            .child(
+                                ui::icon_button(
+                                    SharedString::from(format!("diff-viewed-{idx}")),
+                                    if is_viewed {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Eye
+                                    },
+                                    is_viewed,
+                                    &t,
+                                )
+                                .size(px(20.0))
+                                .opacity(if is_viewed { 1.0 } else { 0.45 })
+                                .hover(|s| s.opacity(1.0))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(sid) = selected_sid {
+                                            this.toggle_diff_file_viewed(
+                                                sid, &view_path, view_ins, view_del, cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
                     })),
             )
-            // Patch viewer header when a file is selected
+            // Patch viewer header when a file is selected (with Prev/Next file + Viewed toggle)
             .when_some(selected_file.clone(), |el, path| {
                 let path_copy = path.clone();
+                let current_pos = ordered_paths.iter().position(|p| p == &path);
+                let prev_file = current_pos.and_then(|i| {
+                    if i > 0 {
+                        ordered_paths.get(i - 1).cloned()
+                    } else {
+                        ordered_paths.last().cloned()
+                    }
+                });
+                let next_file = current_pos.and_then(|i| {
+                    ordered_paths
+                        .get((i + 1) % ordered_paths.len().max(1))
+                        .cloned()
+                });
+                let cur_stats = diff
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .map(|f| (f.insertions as usize, f.deletions as usize))
+                    .unwrap_or((0, 0));
+                let cur_viewed = selected_sid.is_some_and(|sid| {
+                    self.is_diff_file_viewed(sid, &path, cur_stats.0, cur_stats.1)
+                });
+                let cur_view_path = path.clone();
                 let patch_text = self
                     .active_file_patch
                     .as_ref()
@@ -630,7 +771,27 @@ impl ClanmanApp {
                         .bg(t.surface().alpha(0.6))
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
+                        .when(ordered_paths.len() > 1, |row| {
+                            row.child(
+                                ui::icon_button("diff-prev-file", IconName::ChevronUp, false, &t)
+                                    .size(px(20.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = prev_file.clone() {
+                                            this.select_diff_file(p, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                ui::icon_button("diff-next-file", IconName::ChevronDown, false, &t)
+                                    .size(px(20.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = next_file.clone() {
+                                            this.select_diff_file(p, cx);
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -644,10 +805,35 @@ impl ClanmanApp {
                                 .child(path),
                         )
                         .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_faint())
-                                .child("Click line to comment"),
+                            ui::button(
+                                "diff-patch-viewed",
+                                Some(if cur_viewed {
+                                    IconName::CircleCheck
+                                } else {
+                                    IconName::Eye
+                                }),
+                                if cur_viewed { "Viewed" } else { "Mark viewed" },
+                                if cur_viewed {
+                                    ui::Btn::Secondary
+                                } else {
+                                    ui::Btn::Ghost
+                                },
+                                &t,
+                            )
+                            .h(px(20.0))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(sid) = selected_sid {
+                                        this.toggle_diff_file_viewed(
+                                            sid,
+                                            &cur_view_path,
+                                            cur_stats.0,
+                                            cur_stats.1,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
                         )
                         .child(
                             ui::icon_button("copy-diff-path", IconName::Copy, false, &t)
@@ -1427,6 +1613,235 @@ impl ClanmanApp {
                             }))
                     })),
             )
+            .into_any_element()
+    }
+
+    /// Run History timeline: compact summary of prompts, tool runs, errors, attention
+    /// pauses, and working-tree changes for the selected session.
+    fn render_history_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.palette();
+        let session = self
+            .selected_session_id
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .cloned();
+        let Some(s) = session else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(ui::empty_state(
+                    IconName::Clock,
+                    "No session selected",
+                    "Pick a session to see its run timeline.",
+                    &t,
+                ))
+                .into_any_element();
+        };
+
+        struct RunEvent {
+            icon: IconName,
+            color: Rgba,
+            title: String,
+            detail: String,
+            open_changes: bool,
+        }
+
+        let mut events: Vec<RunEvent> = Vec::new();
+        if let Some(chat) = &self.active_chat {
+            let mut tool_streak = 0usize;
+            let flush_tools = |events: &mut Vec<RunEvent>, streak: &mut usize| {
+                if *streak > 0 {
+                    events.push(RunEvent {
+                        icon: IconName::Wrench,
+                        color: t.text_muted(),
+                        title: if *streak == 1 {
+                            "Ran 1 tool".into()
+                        } else {
+                            format!("Ran {} tools", *streak)
+                        },
+                        detail: "Click to view in chat".into(),
+                        open_changes: false,
+                    });
+                    *streak = 0;
+                }
+            };
+            for turn in &chat.turns {
+                match turn.role {
+                    ChatRole::Tool => tool_streak += 1,
+                    ChatRole::User => {
+                        flush_tools(&mut events, &mut tool_streak);
+                        let snippet: String = turn
+                            .content
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("(attachment)")
+                            .chars()
+                            .take(72)
+                            .collect();
+                        events.push(RunEvent {
+                            icon: IconName::ArrowUp,
+                            color: t.accent(),
+                            title: "Prompt sent".into(),
+                            detail: snippet,
+                            open_changes: false,
+                        });
+                    }
+                    ChatRole::Status => {
+                        flush_tools(&mut events, &mut tool_streak);
+                        let is_err = turn.title.as_deref() == Some("Error")
+                            || turn.content.starts_with("Error");
+                        events.push(RunEvent {
+                            icon: if is_err {
+                                IconName::CircleAlert
+                            } else {
+                                IconName::Info
+                            },
+                            color: if is_err { t.red() } else { t.text_faint() },
+                            title: turn.title.clone().unwrap_or_else(|| "Status".into()),
+                            detail: turn.content.chars().take(80).collect(),
+                            open_changes: false,
+                        });
+                    }
+                    ChatRole::Assistant => {
+                        flush_tools(&mut events, &mut tool_streak);
+                        let snippet: String = turn
+                            .content
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .chars()
+                            .take(72)
+                            .collect();
+                        if !snippet.is_empty() {
+                            events.push(RunEvent {
+                                icon: IconName::Bot,
+                                color: t.green(),
+                                title: "Agent replied".into(),
+                                detail: snippet,
+                                open_changes: false,
+                            });
+                        }
+                    }
+                    ChatRole::Thinking => {}
+                }
+            }
+            flush_tools(&mut events, &mut tool_streak);
+        }
+
+        if let Some(diff) = &self.active_diff
+            && diff.is_git_repo
+            && !diff.files.is_empty()
+        {
+            let add: u32 = diff.files.iter().map(|f| f.insertions).sum();
+            let del: u32 = diff.files.iter().map(|f| f.deletions).sum();
+            events.push(RunEvent {
+                icon: IconName::GitCompare,
+                color: t.cyan(),
+                title: format!("{} files modified", diff.files.len()),
+                detail: format!("+{add} −{del} · click to review"),
+                open_changes: true,
+            });
+        }
+
+        match &s.status {
+            SessionStatus::NeedsAttention { reason, .. } => {
+                events.push(RunEvent {
+                    icon: IconName::Bell,
+                    color: t.yellow(),
+                    title: "Waiting for input".into(),
+                    detail: reason.clone(),
+                    open_changes: false,
+                });
+            }
+            SessionStatus::Exited { code } => {
+                events.push(RunEvent {
+                    icon: IconName::SquareTerminal,
+                    color: if *code == 0 { t.text_faint() } else { t.red() },
+                    title: format!("Session exited ({code})"),
+                    detail: "Use Restart to resume".into(),
+                    open_changes: false,
+                });
+            }
+            _ => {}
+        }
+
+        events.reverse();
+
+        if events.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(ui::empty_state(
+                    IconName::Clock,
+                    "No run events yet",
+                    "Prompts, tool runs, approvals, and diff changes will appear here.",
+                    &t,
+                ))
+                .into_any_element();
+        }
+
+        div()
+            .id("history-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .children(events.into_iter().enumerate().map(|(idx, ev)| {
+                let open_changes = ev.open_changes;
+                div()
+                    .id(SharedString::from(format!("run-ev-{idx}")))
+                    .p_2p5()
+                    .rounded(px(8.0))
+                    .bg(t.surface().alpha(0.6))
+                    .border_1()
+                    .border_color(t.border_hairline())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.elevated()))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt(px(2.0)).child(ui::icon(ev.icon, 13.0, ev.color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text())
+                                    .child(ev.title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted())
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(ev.detail),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if open_changes {
+                            this.inspector_tab = InspectorTab::Diffs;
+                        } else {
+                            this.session_view_mode = SessionViewMode::Chat;
+                        }
+                        cx.notify();
+                    }))
+            }))
             .into_any_element()
     }
 }

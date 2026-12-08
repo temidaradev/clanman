@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -87,6 +88,7 @@ fun SessionDetailScreen(
     val session = vm.hostId?.let { byHost[it] }?.firstOrNull { it.id == sessionId }
     val rawTab by vm.tab.collectAsState()
     val tab = if (tablet && rawTab !in TabletTabs) DetailTab.Chat else rawTab
+    val findOpen by vm.findOpen.collectAsState()
     val diff by vm.diff.collectAsState()
     val subagents by vm.subagents.collectAsState()
     val diffFileCount = if (diff?.isGitRepo == true) diff?.files?.size ?: 0 else 0
@@ -163,6 +165,9 @@ fun SessionDetailScreen(
                             height = 30.dp,
                             modifier = Modifier.padding(end = 4.dp),
                         )
+                    }
+                    if (tab == DetailTab.Chat) {
+                        ClanIconButton(Icons.Outlined.Search, "Find in conversation", vm::toggleFind, active = findOpen)
                     }
                     if (tablet) {
                         SegmentedTabs(TabletTabs, tab, onSelect = vm::selectTab, modifier = Modifier.width(220.dp).padding(horizontal = 6.dp))

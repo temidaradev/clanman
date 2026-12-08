@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.clanman.android.data.model.ClanJson
 import dev.clanman.android.data.model.Host
+import dev.clanman.android.data.model.SessionTemplate
 import dev.clanman.android.data.model.SyncAccount
 import dev.clanman.android.data.model.SyncDevice
 import dev.clanman.android.ui.theme.ThemeId
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 
 val Context.clanDataStore by preferencesDataStore(name = "clanman")
@@ -139,11 +141,15 @@ class SettingsStore(private val context: Context) {
         val updateCheckedAt = longPreferencesKey("update_checked_at")
         val updateRelease = stringPreferencesKey("update_release")
         val updateDismissed = stringPreferencesKey("update_dismissed")
+        val sessionDrafts = stringPreferencesKey("session_drafts")
+        val sessionTemplates = stringPreferencesKey("session_templates")
     }
 
     private val listSer = ListSerializer(String.serializer())
+    private val mapSer = MapSerializer(String.serializer(), String.serializer())
     private val hostsSer = ListSerializer(Host.serializer())
     private val devicesSer = ListSerializer(SyncDevice.serializer())
+    private val templatesSer = ListSerializer(SessionTemplate.serializer())
 
     private fun read(p: Preferences) = AppSettings(
         theme = p[K.theme]?.let { v -> ThemeId.entries.firstOrNull { it.name == v } } ?: ThemeId.Midnight,
@@ -279,4 +285,22 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun setUpdateDismissed(tag: String?) = set { if (tag == null) it.remove(K.updateDismissed) else it[K.updateDismissed] = tag }
+
+    // ------------------------------------------------------------ Drafts & Templates
+
+    val drafts: Flow<Map<String, String>> = context.clanDataStore.data.map { p ->
+        p[K.sessionDrafts]?.let { runCatching { ClanJson.decodeFromString(mapSer, it) }.getOrNull() } ?: emptyMap()
+    }
+
+    suspend fun saveDrafts(map: Map<String, String>) = set { p ->
+        if (map.isEmpty()) p.remove(K.sessionDrafts) else p[K.sessionDrafts] = ClanJson.encodeToString(mapSer, map)
+    }
+
+    val templates: Flow<List<SessionTemplate>> = context.clanDataStore.data.map { p ->
+        p[K.sessionTemplates]?.let { runCatching { ClanJson.decodeFromString(templatesSer, it) }.getOrNull() } ?: emptyList()
+    }
+
+    suspend fun saveTemplates(list: List<SessionTemplate>) = set { p ->
+        if (list.isEmpty()) p.remove(K.sessionTemplates) else p[K.sessionTemplates] = ClanJson.encodeToString(templatesSer, list)
+    }
 }

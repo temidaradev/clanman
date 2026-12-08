@@ -32,7 +32,11 @@ import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -65,6 +69,7 @@ import dev.clanman.android.ui.components.ClanButton
 import dev.clanman.android.ui.components.ClanIconButton
 import dev.clanman.android.ui.components.ClanTextField
 import dev.clanman.android.ui.components.EmptyState
+import dev.clanman.android.ui.components.SectionLabel
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanColors
 import dev.clanman.android.ui.theme.ClanRadius
@@ -111,17 +116,37 @@ fun ChangesTab(vm: SessionDetailViewModel) {
     val patch by vm.patch.collectAsState()
     val gitBusy by vm.gitBusy.collectAsState()
     val patchComments by vm.patchComments.collectAsState()
+    val viewedFiles by vm.viewedDiffFiles.collectAsState()
     val context = LocalContext.current
     var commitMsg by remember { mutableStateOf("") }
+    var fileFilter by remember { mutableStateOf("") }
     var discardTarget by remember { mutableStateOf<String?>(null) }
+
+    val allFiles = diff?.files.orEmpty()
+    val q = fileFilter.trim().lowercase()
+    val filteredFiles = remember(allFiles, q) {
+        if (q.isEmpty()) allFiles else allFiles.filter { it.path.lowercase().contains(q) }
+    }
 
     patch?.let { p ->
         BackHandler { vm.openPatch(null) }
+        val fileMeta = allFiles.firstOrNull { it.path == p.path }
+        val viewed = fileMeta != null && viewedFiles[p.path] == (fileMeta.insertions to fileMeta.deletions)
+        val navList = filteredFiles.ifEmpty { allFiles }
+        val pos = navList.indexOfFirst { it.path == p.path }
+        val prevPath = if (navList.size > 1 && pos >= 0) navList[(pos - 1 + navList.size) % navList.size].path else null
+        val nextPath = if (navList.size > 1 && pos >= 0) navList[(pos + 1) % navList.size].path else null
         PatchView(
             path = p.path,
             patch = p.patch,
+            viewed = viewed,
             comments = patchComments.filter { it.file == p.path },
             onBack = { vm.openPatch(null) },
+            onPrevFile = prevPath?.let { prev -> { vm.openPatch(prev) } },
+            onNextFile = nextPath?.let { next -> { vm.openPatch(next) } },
+            onToggleViewed = {
+                if (fileMeta != null) vm.toggleDiffFileViewed(p.path, fileMeta.insertions, fileMeta.deletions)
+            },
             onCopy = {
                 val cm = context.getSystemService(ClipboardManager::class.java)
                 cm?.setPrimaryClip(ClipData.newPlainText("Patch", p.patch))
@@ -156,6 +181,7 @@ fun ChangesTab(vm: SessionDetailViewModel) {
                 }
                 else -> {
                     val stagedCount = d.files.count { it.staged }
+                    val viewedCount = d.files.count { viewedFiles[it.path] == (it.insertions to it.deletions) }
                     item("summary") {
                         val ins = d.files.sumOf { it.insertions }
                         val del = d.files.sumOf { it.deletions }
@@ -181,7 +207,8 @@ fun ChangesTab(vm: SessionDetailViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                "$stagedCount/${d.files.size} staged",
+                                if (viewedCount > 0) "$stagedCount staged · $viewedCount/${d.files.size} viewed"
+                                else "$stagedCount/${d.files.size} staged",
                                 color = if (stagedCount > 0) c.green else c.textFaint,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -221,18 +248,88 @@ fun ChangesTab(vm: SessionDetailViewModel) {
                             }
                         }
                     }
-                    itemsIndexed(d.files, key = { i, f -> "file-$i-${f.path}" }) { _, f ->
-                        val noteCount = patchComments.count { it.file == f.path }
-                        FileRow(
-                            f = f,
-                            noteCount = noteCount,
-                            busy = gitBusy,
-                            onClick = { vm.openPatch(f.path) },
-                            onToggleStage = {
-                                if (f.staged) vm.gitUnstage(listOf(f.path)) else vm.gitStage(listOf(f.path))
-                            },
-                            onDiscard = { discardTarget = f.path },
-                        )
+                    if (d.files.size > 2 || fileFilter.isNotEmpty()) {
+                        item("file-filter") {
+                            ClanTextField(
+                                value = fileFilter,
+                                onValueChange = { fileFilter = it },
+                                placeholder = "Filter changed files…",
+                                leading = { Icon(Icons.Outlined.Search, null, tint = c.textFaint, modifier = Modifier.size(16.dp)) },
+                                trailing = if (fileFilter.isNotEmpty()) {
+                                    {
+                                        Box(
+                                            Modifier.size(22.dp).clip(CircleShape).clickable { fileFilter = "" },
+                                            contentAlignment = Alignment.Center,
+                                        ) { Icon(Icons.Outlined.Close, "Clear filter", tint = c.textFaint, modifier = Modifier.size(14.dp)) }
+                                    }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    if (filteredFiles.isEmpty()) {
+                        item("no-filter-match") {
+                            Text("No files match \"$fileFilter\".", color = c.textFaint, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
+                        }
+                    } else {
+                        val stagedList = filteredFiles.filter { it.staged }
+                        val unstagedList = filteredFiles.filterNot { it.staged }
+                        val splitSections = stagedList.isNotEmpty() && unstagedList.isNotEmpty()
+                        if (splitSections) {
+                            item("hdr-staged") {
+                                SectionLabel("Staged (${stagedList.size})", Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp))
+                            }
+                            itemsIndexed(stagedList, key = { i, f -> "staged-$i-${f.path}" }) { _, f ->
+                                val noteCount = patchComments.count { it.file == f.path }
+                                val isViewed = viewedFiles[f.path] == (f.insertions to f.deletions)
+                                FileRow(
+                                    f = f,
+                                    noteCount = noteCount,
+                                    viewed = isViewed,
+                                    busy = gitBusy,
+                                    onClick = { vm.openPatch(f.path) },
+                                    onToggleStage = { vm.gitUnstage(listOf(f.path)) },
+                                    onToggleViewed = { vm.toggleDiffFileViewed(f.path, f.insertions, f.deletions) },
+                                    onDiscard = { discardTarget = f.path },
+                                )
+                            }
+                            item("hdr-unstaged") {
+                                SectionLabel("Unstaged (${unstagedList.size})", Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp))
+                            }
+                            itemsIndexed(unstagedList, key = { i, f -> "unstaged-$i-${f.path}" }) { _, f ->
+                                val noteCount = patchComments.count { it.file == f.path }
+                                val isViewed = viewedFiles[f.path] == (f.insertions to f.deletions)
+                                FileRow(
+                                    f = f,
+                                    noteCount = noteCount,
+                                    viewed = isViewed,
+                                    busy = gitBusy,
+                                    onClick = { vm.openPatch(f.path) },
+                                    onToggleStage = { vm.gitStage(listOf(f.path)) },
+                                    onToggleViewed = { vm.toggleDiffFileViewed(f.path, f.insertions, f.deletions) },
+                                    onDiscard = { discardTarget = f.path },
+                                )
+                            }
+                        } else {
+                            itemsIndexed(filteredFiles, key = { i, f -> "file-$i-${f.path}" }) { _, f ->
+                                val noteCount = patchComments.count { it.file == f.path }
+                                val isViewed = viewedFiles[f.path] == (f.insertions to f.deletions)
+                                FileRow(
+                                    f = f,
+                                    noteCount = noteCount,
+                                    viewed = isViewed,
+                                    busy = gitBusy,
+                                    onClick = { vm.openPatch(f.path) },
+                                    onToggleStage = {
+                                        if (f.staged) vm.gitUnstage(listOf(f.path)) else vm.gitStage(listOf(f.path))
+                                    },
+                                    onToggleViewed = { vm.toggleDiffFileViewed(f.path, f.insertions, f.deletions) },
+                                    onDiscard = { discardTarget = f.path },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -271,9 +368,11 @@ private fun statusColor(status: String, c: ClanColors) = when (status.trim().tak
 private fun FileRow(
     f: GitFileChange,
     noteCount: Int,
+    viewed: Boolean,
     busy: Boolean,
     onClick: () -> Unit,
     onToggleStage: () -> Unit,
+    onToggleViewed: () -> Unit,
     onDiscard: () -> Unit,
 ) {
     val c = Clan.colors
@@ -301,6 +400,7 @@ private fun FileRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (f.staged) Badge("staged", BadgeTone.Green)
+                if (viewed) Badge("viewed", BadgeTone.Neutral)
                 if (noteCount > 0) Badge("$noteCount", BadgeTone.Accent)
             }
             val dir = f.path.substringBeforeLast('/', "")
@@ -343,6 +443,22 @@ private fun FileRow(
             Modifier
                 .size(34.dp)
                 .clip(RoundedCornerShape(ClanRadius.control))
+                .background(if (viewed) c.elevated else c.canvas.copy(alpha = 0f))
+                .clickable(onClick = onToggleViewed),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (viewed) Icons.Outlined.CheckCircleOutline else Icons.Outlined.Visibility,
+                contentDescription = if (viewed) "Mark unviewed" else "Mark viewed",
+                tint = if (viewed) c.accent else c.textFaint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Spacer(Modifier.width(2.dp))
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(ClanRadius.control))
                 .clickable(enabled = !busy, onClick = onDiscard),
             contentAlignment = Alignment.Center,
         ) {
@@ -360,8 +476,12 @@ private fun FileRow(
 private fun PatchView(
     path: String,
     patch: String,
+    viewed: Boolean,
     comments: List<PatchComment>,
     onBack: () -> Unit,
+    onPrevFile: (() -> Unit)?,
+    onNextFile: (() -> Unit)?,
+    onToggleViewed: () -> Unit,
     onCopy: () -> Unit,
     onAddComment: (line: Int, snippet: String, text: String) -> Unit,
     onRemoveComment: (String) -> Unit,
@@ -377,8 +497,19 @@ private fun PatchView(
             ClanIconButton(Icons.AutoMirrored.Outlined.ArrowBack, "Back to files", onBack)
             Column(Modifier.weight(1f).padding(end = 4.dp)) {
                 Text(path, color = c.text, style = ClanType.monoStyle(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("Tap a numbered line to add a review comment", color = c.textFaint, fontSize = 11.sp, maxLines = 1)
+                Text("Tap a numbered line to comment", color = c.textFaint, fontSize = 11.sp, maxLines = 1)
             }
+            if (onPrevFile != null && onNextFile != null) {
+                ClanIconButton(Icons.Outlined.KeyboardArrowUp, "Previous file", onPrevFile)
+                ClanIconButton(Icons.Outlined.KeyboardArrowDown, "Next file", onNextFile)
+            }
+            ClanIconButton(
+                if (viewed) Icons.Outlined.CheckCircleOutline else Icons.Outlined.Visibility,
+                if (viewed) "Mark unviewed" else "Mark viewed",
+                onToggleViewed,
+                active = viewed,
+                tint = if (viewed) c.accent else c.textMuted,
+            )
             if (patch.isNotEmpty()) {
                 ClanIconButton(Icons.Outlined.ContentCopy, "Copy patch", onCopy)
             }

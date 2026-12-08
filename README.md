@@ -14,7 +14,7 @@
 - `crates/clanman-client-core` — Shared Rust HTTP/WebSocket client library used by `clanman-desktop` and `clanman-cli`.
 - `crates/clanman-sync` — Self-hostable account sync, device registry, OAuth login, and WebSocket relay server.
 - `apps/apple` — Shared SwiftUI package (`ClanmanUI`) and native macOS app (`ClanmanMac`).
-- `apps/ios` — Native SwiftUI iOS companion app project wrapping `ClanmanUI`.
+- `apps/ios` — Placeholder iOS companion entry point (shared iOS UI lives in `apps/apple`'s `ClanmanUI`).
 - `apps/android` — Native Kotlin + Jetpack Compose Android companion app.
 
 ## Quick Start
@@ -23,7 +23,8 @@
 # 1. Start the headless daemon
 cargo run -p clanmand
 
-# 2. Create or inspect sessions via CLI
+# 2. Check setup or create/inspect sessions via CLI
+cargo run -p clanman-cli -- doctor
 cargo run -p clanman-cli -- ls
 cargo run -p clanman-cli -- new --harness claude --cwd .
 

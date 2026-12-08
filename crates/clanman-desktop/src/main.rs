@@ -37,7 +37,7 @@ fn main() {
                         size(px(1440.0), px(900.0)),
                         cx,
                     ))),
-                    window_min_size: Some(size(px(1040.0), px(640.0))),
+                    window_min_size: Some(size(px(760.0), px(540.0))),
                     // macOS: let the sidebar run under a transparent title bar. Linux
                     // window managers keep their own decorations.
                     titlebar: Some(TitlebarOptions {

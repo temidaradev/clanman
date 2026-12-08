@@ -37,8 +37,30 @@ pub enum ActiveTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Diffs,
+    History,
     Usage,
     Harnesses,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarFilter {
+    All,
+    Attention,
+    Running,
+    Archived,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionTemplate {
+    pub id: String,
+    pub name: String,
+    pub workspace_path: String,
+    pub harness: HarnessKind,
+    pub profile_id: String,
+    pub model_override: Option<String>,
+    pub use_worktree: bool,
+    pub skip_permissions: bool,
+    pub initial_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +174,10 @@ pub struct ClanmanApp {
     pub refresh_in_flight: bool,
     pub sending_prompt: bool,
     pub daemon_online: bool,
+    pub last_refresh_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub sessions_error: Option<String>,
+    pub chat_error: Option<String>,
+    pub diff_error: Option<String>,
     pub active_tab: ActiveTab,
     pub session_view_mode: SessionViewMode,
     pub inspector_tab: InspectorTab,
@@ -326,6 +352,19 @@ pub struct ClanmanApp {
     pub git_busy: bool,
     pub confirming_discard_file: Option<String>,
     pub input_cliproxy_model_filter: Entity<TextInput>,
+
+    // Audit Phase 2 features: filters, inbox, drafts, templates, find-in-chat, review mode
+    pub sidebar_filter: SidebarFilter,
+    pub show_attention_inbox: bool,
+    pub session_drafts: std::collections::HashMap<String, String>,
+    pub session_templates: Vec<SessionTemplate>,
+    pub input_template_prompt: Entity<TextInput>,
+    pub last_view_mode: std::collections::HashMap<Uuid, SessionViewMode>,
+    pub show_chat_find: bool,
+    pub focus_chat_find: bool,
+    pub chat_find_match_idx: usize,
+    pub input_chat_find: Entity<TextInput>,
+    pub viewed_diff_files: std::collections::HashMap<String, (usize, usize)>,
 }
 
 impl ClanmanApp {
@@ -436,6 +475,17 @@ impl ClanmanApp {
             cx.new(|cx| TextInput::new("in-commit-msg", "Commit message…", "", cx));
         let input_cliproxy_model_filter =
             cx.new(|cx| TextInput::new("in-cp-model-filter", "Filter discovered models…", "", cx));
+        let input_template_prompt = cx.new(|cx| {
+            TextInput::new(
+                "in-template-prompt",
+                "Optional starter prompt sent when the session opens…",
+                "",
+                cx,
+            )
+        });
+        let input_chat_find = cx.new(|cx| {
+            TextInput::new("in-chat-find", "Find in conversation…", "", cx).borderless(true)
+        });
         let input_orch_msg = cx.new(|cx| {
             TextInput::new(
                 "in-orch-msg",
@@ -457,6 +507,10 @@ impl ClanmanApp {
             sending_prompt: false,
             base_url,
             daemon_online: false,
+            last_refresh_at: None,
+            sessions_error: None,
+            chat_error: None,
+            diff_error: None,
             active_tab: ActiveTab::Sessions,
             session_view_mode: SessionViewMode::Chat,
             inspector_tab: InspectorTab::Diffs,
@@ -593,6 +647,17 @@ impl ClanmanApp {
             git_busy: false,
             confirming_discard_file: None,
             input_cliproxy_model_filter,
+            sidebar_filter: SidebarFilter::All,
+            show_attention_inbox: false,
+            session_drafts: load_session_drafts(),
+            session_templates: load_session_templates(),
+            input_template_prompt,
+            last_view_mode: Default::default(),
+            show_chat_find: false,
+            focus_chat_find: false,
+            chat_find_match_idx: 0,
+            input_chat_find,
+            viewed_diff_files: Default::default(),
         };
 
         app.ensure_daemon_and_refresh(cx);
@@ -1830,24 +1895,38 @@ impl ClanmanApp {
             self.usage_fetched_at = Some(std::time::Instant::now());
         }
 
+        struct RefreshSnapshot {
+            online: bool,
+            sessions: Option<Result<Vec<Session>, String>>,
+            harnesses: Option<Vec<HarnessInfo>>,
+            profiles: Option<Vec<ProviderProfile>>,
+            cliproxy: Option<CliProxyStatus>,
+            remote: Option<RemoteStatus>,
+            usage: Option<UsageOverview>,
+            orchestrations: Option<Vec<Orchestration>>,
+            diff: Option<Result<GitDiffSummary, String>>,
+            chat: Option<Result<SessionChatSnapshot, String>>,
+            orch_detail: Option<OrchestrationDetail>,
+        }
+
         cx.spawn(async move |this, cx| {
             let snapshot = rt
                 .spawn(async move {
                     let online = client.health().await.unwrap_or(false);
                     if !online {
-                        return (
-                            false,
-                            vec![],
-                            vec![],
-                            vec![],
-                            None,
-                            None,
-                            None,
-                            vec![],
-                            None,
-                            None,
-                            None,
-                        );
+                        return RefreshSnapshot {
+                            online: false,
+                            sessions: None,
+                            harnesses: None,
+                            profiles: None,
+                            cliproxy: None,
+                            remote: None,
+                            usage: None,
+                            orchestrations: None,
+                            diff: None,
+                            chat: None,
+                            orch_detail: None,
+                        };
                     }
                     let (
                         sessions,
@@ -1860,9 +1939,9 @@ impl ClanmanApp {
                         diff,
                         chat,
                     ) = tokio::join!(
-                        async { client.list_sessions().await.unwrap_or_default() },
-                        async { client.list_harnesses().await.unwrap_or_default() },
-                        async { client.list_profiles().await.unwrap_or_default() },
+                        async { client.list_sessions().await.map_err(|e| e.to_string()) },
+                        async { client.list_harnesses().await.ok() },
+                        async { client.list_profiles().await.ok() },
                         async { client.cliproxy_status().await.ok() },
                         async { client.remote_status().await.ok() },
                         async {
@@ -1872,28 +1951,36 @@ impl ClanmanApp {
                                 None
                             }
                         },
-                        async { client.list_orchestrations().await.unwrap_or_default() },
+                        async { client.list_orchestrations().await.ok() },
                         async {
                             match requested_session_id {
-                                Some(id) => client.session_diff(id).await.ok(),
+                                Some(id) => {
+                                    Some(client.session_diff(id).await.map_err(|e| e.to_string()))
+                                }
                                 None => None,
                             }
                         },
                         async {
                             match requested_session_id {
-                                Some(id) => client.session_chat(id).await.ok(),
+                                Some(id) => {
+                                    Some(client.session_chat(id).await.map_err(|e| e.to_string()))
+                                }
                                 None => None,
                             }
                         },
                     );
-                    let orch_detail =
-                        match selected_orch_id.or_else(|| orchestrations.first().map(|o| o.id)) {
-                            Some(oid) => client.get_orchestration(oid).await.ok(),
-                            None => None,
-                        };
-                    (
-                        true,
-                        sessions,
+                    let orch_detail = match selected_orch_id.or_else(|| {
+                        orchestrations
+                            .as_ref()
+                            .and_then(|v| v.first())
+                            .map(|o| o.id)
+                    }) {
+                        Some(oid) => client.get_orchestration(oid).await.ok(),
+                        None => None,
+                    };
+                    RefreshSnapshot {
+                        online: true,
+                        sessions: Some(sessions),
                         harnesses,
                         profiles,
                         cliproxy,
@@ -1903,41 +1990,31 @@ impl ClanmanApp {
                         diff,
                         chat,
                         orch_detail,
-                    )
+                    }
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.refresh_in_flight = false;
+                // Guard BEFORE touching refresh_in_flight so an old host's slow
+                // response never clears the new host's single-flight guard.
                 if app.host_epoch != epoch {
                     return;
                 }
-                if let Ok((
-                    online,
-                    sessions,
-                    harnesses,
-                    profiles,
-                    cliproxy,
-                    remote,
-                    usage,
-                    orchestrations,
-                    diff,
-                    chat,
-                    orch_detail,
-                )) = snapshot
-                {
-                    app.daemon_online = online;
+                app.refresh_in_flight = false;
+                let Ok(snap) = snapshot else {
+                    app.sessions_error = Some("Background refresh interrupted".into());
+                    cx.notify();
+                    return;
+                };
 
-                    // Merge local session workspaces into recent projects
-                    if app.active_host.is_none() {
-                        for s in &sessions {
-                            if !app.recent_projects.contains(&s.workspace_path) {
-                                app.recent_projects.push(s.workspace_path.clone());
-                            }
-                        }
-                        app.recent_projects.truncate(8);
-                    }
+                app.daemon_online = snap.online;
+                if !snap.online {
+                    app.sessions_error = Some("Daemon unreachable — showing cached data".into());
+                    cx.notify();
+                    return;
+                }
 
+                if let Some(harnesses) = snap.harnesses {
                     // Default to an installed harness on first discovery
                     if !app.harness_defaulted && !harnesses.is_empty() {
                         app.harness_defaulted = true;
@@ -1952,56 +2029,99 @@ impl ClanmanApp {
                             app.spawn_harness = first_avail.kind.clone();
                         }
                     }
-
-                    app.sessions = sessions;
-                    if let Some(want) = app.pending_select
-                        && let Some(s) = app.sessions.iter().find(|s| s.id == want).cloned()
-                    {
-                        app.pending_select = None;
-                        app.select_session(&s, cx);
-                    }
                     app.harnesses = harnesses;
-                    app.profiles = profiles;
-
-                    // Hydrate saved CLIProxy & Sync URLs from daemon on first load
-                    if !app.settings_hydrated {
-                        if let Some(cp) = &cliproxy {
-                            let url = cp.base_url.clone();
-                            app.input_proxy_url.update(cx, |i, cx| i.set_value(url, cx));
-                            app.settings_hydrated = true;
-                        }
-                        if let Some(rm) = &remote
-                            && let Some(su) = &rm.sync_server_url
-                        {
-                            let url = su.clone();
-                            app.input_sync_url.update(cx, |i, cx| i.set_value(url, cx));
-                        }
-                    }
-
-                    app.cliproxy = cliproxy;
-                    app.remote = remote;
-                    if usage.is_some() {
-                        app.usage = usage;
-                    }
-                    app.orchestrations = orchestrations;
-                    app.selected_orch = orch_detail;
-
-                    // Apply diff & chat ONLY if the user is still viewing the session that requested it!
-                    if app.selected_session_id == requested_session_id {
-                        app.active_diff_session_id = requested_session_id;
-                        app.active_diff = diff;
-                        app.active_chat = chat;
-                        let working = app.active_chat.as_ref().is_some_and(|c| c.is_working);
-                        app.sync_working(working, cx);
-                    }
-
-                    if app.selected_session_id.is_none()
-                        && let Some(first) = app.sessions.first().cloned()
-                    {
-                        app.select_session(&first, cx);
-                    }
-                    cx.notify();
                 }
+                if let Some(profiles) = snap.profiles {
+                    app.profiles = profiles;
+                }
+
+                // Hydrate saved CLIProxy & Sync URLs from daemon on first load
+                if !app.settings_hydrated {
+                    if let Some(cp) = &snap.cliproxy {
+                        let url = cp.base_url.clone();
+                        app.input_proxy_url.update(cx, |i, cx| i.set_value(url, cx));
+                        app.settings_hydrated = true;
+                    }
+                    if let Some(rm) = &snap.remote
+                        && let Some(su) = &rm.sync_server_url
+                    {
+                        let url = su.clone();
+                        app.input_sync_url.update(cx, |i, cx| i.set_value(url, cx));
+                    }
+                }
+
+                if snap.cliproxy.is_some() {
+                    app.cliproxy = snap.cliproxy;
+                }
+                if snap.remote.is_some() {
+                    app.remote = snap.remote;
+                }
+                if snap.usage.is_some() {
+                    app.usage = snap.usage;
+                }
+                if let Some(orchestrations) = snap.orchestrations {
+                    app.orchestrations = orchestrations;
+                }
+                if snap.orch_detail.is_some() {
+                    app.selected_orch = snap.orch_detail;
+                }
+
+                match snap.sessions {
+                    Some(Ok(sessions)) => {
+                        // Merge local session workspaces into recent projects
+                        if app.active_host.is_none() {
+                            for s in &sessions {
+                                if !app.recent_projects.contains(&s.workspace_path) {
+                                    app.recent_projects.push(s.workspace_path.clone());
+                                }
+                            }
+                            app.recent_projects.truncate(8);
+                        }
+                        app.sessions = sessions;
+                        app.sessions_error = None;
+                        app.last_refresh_at = Some(chrono::Utc::now());
+                        if let Some(want) = app.pending_select
+                            && let Some(s) = app.sessions.iter().find(|s| s.id == want).cloned()
+                        {
+                            app.pending_select = None;
+                            app.select_session(&s, cx);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        app.sessions_error = Some(format!("Couldn't refresh sessions: {e}"));
+                    }
+                    None => {}
+                }
+
+                // Apply diff & chat ONLY if the user is still viewing the session that requested it,
+                // and preserve last successful snapshots on transient errors!
+                if app.selected_session_id == requested_session_id {
+                    match snap.diff {
+                        Some(Ok(diff)) => {
+                            app.active_diff_session_id = requested_session_id;
+                            app.active_diff = Some(diff);
+                            app.diff_error = None;
+                        }
+                        Some(Err(e)) => {
+                            app.diff_error = Some(format!("Couldn't refresh diff: {e}"));
+                        }
+                        None => {}
+                    }
+                    match snap.chat {
+                        Some(Ok(chat)) => {
+                            let working = chat.is_working;
+                            app.active_chat = Some(chat);
+                            app.chat_error = None;
+                            app.sync_working(working, cx);
+                        }
+                        Some(Err(e)) => {
+                            app.chat_error = Some(format!("Couldn't refresh chat: {e}"));
+                        }
+                        None => {}
+                    }
+                }
+
+                cx.notify();
             });
         })
         .detach();
@@ -2038,9 +2158,164 @@ impl ClanmanApp {
         .detach();
     }
 
+    pub fn active_host_key(&self) -> String {
+        self.active_host
+            .as_ref()
+            .map(|h| h.host_id.clone())
+            .unwrap_or_else(|| "local".into())
+    }
+
+    pub fn draft_key(&self, session_id: Uuid) -> String {
+        format!("{}:{session_id}", self.active_host_key())
+    }
+
+    pub fn save_current_draft(&mut self, cx: &Context<Self>) {
+        let Some(sid) = self.selected_session_id else {
+            return;
+        };
+        let key = self.draft_key(sid);
+        let text = self.input_chat_prompt.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            if self.session_drafts.remove(&key).is_some() {
+                save_session_drafts(&self.session_drafts);
+            }
+        } else if self.session_drafts.get(&key) != Some(&text) {
+            self.session_drafts.insert(key, text);
+            save_session_drafts(&self.session_drafts);
+        }
+    }
+
+    pub fn save_current_as_template(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.input_workspace.read(cx).value().trim().to_string();
+        if workspace.is_empty() {
+            self.set_banner("Enter a workspace path before saving a template.", true);
+            cx.notify();
+            return;
+        }
+        let custom_name = self.input_session_name.read(cx).value().trim().to_string();
+        let name = if custom_name.is_empty() {
+            format!(
+                "{} · {}",
+                crate::views::project_label(&workspace),
+                self.new_sess_harness.display_name()
+            )
+        } else {
+            custom_name
+        };
+        let model = self
+            .input_model_override
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let prompt = self
+            .input_template_prompt
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let tpl = SessionTemplate {
+            id: Uuid::new_v4().to_string(),
+            name: name.clone(),
+            workspace_path: workspace,
+            harness: self.new_sess_harness.clone(),
+            profile_id: self.new_sess_profile_id.clone(),
+            model_override: if model.is_empty() { None } else { Some(model) },
+            use_worktree: self.new_sess_worktree,
+            skip_permissions: self.new_sess_skip_permissions,
+            initial_prompt: if prompt.is_empty() {
+                None
+            } else {
+                Some(prompt)
+            },
+        };
+        self.session_templates.retain(|t| t.name != tpl.name);
+        self.session_templates.insert(0, tpl);
+        self.session_templates.truncate(12);
+        save_session_templates(&self.session_templates);
+        self.set_banner(format!("Saved template \"{name}\""), false);
+        cx.notify();
+    }
+
+    pub fn apply_template(&mut self, tpl: &SessionTemplate, cx: &mut Context<Self>) {
+        self.input_workspace
+            .update(cx, |i, cx| i.set_value(tpl.workspace_path.clone(), cx));
+        self.new_sess_harness = tpl.harness.clone();
+        self.new_sess_profile_id = tpl.profile_id.clone();
+        self.input_model_override.update(cx, |i, cx| {
+            i.set_value(tpl.model_override.clone().unwrap_or_default(), cx)
+        });
+        self.new_sess_worktree = tpl.use_worktree;
+        self.new_sess_skip_permissions = tpl.skip_permissions;
+        self.input_template_prompt.update(cx, |i, cx| {
+            i.set_value(tpl.initial_prompt.clone().unwrap_or_default(), cx)
+        });
+        cx.notify();
+    }
+
+    pub fn delete_template(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.session_templates.retain(|t| t.id != id);
+        save_session_templates(&self.session_templates);
+        cx.notify();
+    }
+
+    pub fn open_session_with_mode(
+        &mut self,
+        session: &Session,
+        mode: SessionViewMode,
+        open_changes: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session(session, cx);
+        self.session_view_mode = mode;
+        self.last_view_mode.insert(session.id, mode);
+        if mode == SessionViewMode::Terminal {
+            self.ensure_terminal_attached(cx);
+        }
+        if open_changes {
+            self.inspector_open = true;
+            self.inspector_tab = InspectorTab::Diffs;
+            self.persist_layout();
+        }
+        cx.notify();
+    }
+
+    pub fn is_diff_file_viewed(
+        &self,
+        session_id: Uuid,
+        path: &str,
+        ins: usize,
+        del: usize,
+    ) -> bool {
+        let key = format!("{session_id}:{path}");
+        self.viewed_diff_files.get(&key) == Some(&(ins, del))
+    }
+
+    pub fn toggle_diff_file_viewed(
+        &mut self,
+        session_id: Uuid,
+        path: &str,
+        ins: usize,
+        del: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{session_id}:{path}");
+        if self.viewed_diff_files.get(&key) == Some(&(ins, del)) {
+            self.viewed_diff_files.remove(&key);
+        } else {
+            self.viewed_diff_files.insert(key, (ins, del));
+        }
+        cx.notify();
+    }
+
     pub fn select_session(&mut self, session: &Session, cx: &mut Context<Self>) {
         let changed = self.selected_session_id != Some(session.id);
+        if changed && let Some(prev_id) = self.selected_session_id {
+            self.save_current_draft(cx);
+            self.last_view_mode.insert(prev_id, self.session_view_mode);
+        }
         self.selected_session_id = Some(session.id);
+        self.show_attention_inbox = false;
         self.seen_session_activity
             .insert(session.id, session.last_activity_at);
         self.input_harness_reply
@@ -2048,6 +2323,15 @@ impl ClanmanApp {
         self.confirming_end_session = None;
 
         if changed {
+            let restored_draft = self
+                .session_drafts
+                .get(&self.draft_key(session.id))
+                .cloned()
+                .unwrap_or_default();
+            self.input_chat_prompt
+                .update(cx, |i, cx| i.set_value(restored_draft, cx));
+            self.show_chat_find = false;
+            self.chat_find_match_idx = 0;
             self.active_terminal = None;
             self.attach_failure = None;
             self.shell_terminal = None;
@@ -2065,18 +2349,23 @@ impl ClanmanApp {
             self.subagents.clear();
             self.viewing_subagent = None;
             self.subagent_chat = None;
-            // Auto-select Chat for structured streaming harnesses (claude, codex, agy)
-            // and Terminal for interactive-only harnesses (autolith, opencode).
-            self.session_view_mode = match session.harness {
-                HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy => {
-                    SessionViewMode::Chat
-                }
-                _ => SessionViewMode::Terminal,
-            };
+            // Restore last view mode for this session, or default by harness type.
+            self.session_view_mode =
+                self.last_view_mode
+                    .get(&session.id)
+                    .copied()
+                    .unwrap_or(match session.harness {
+                        HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Agy => {
+                            SessionViewMode::Chat
+                        }
+                        _ => SessionViewMode::Terminal,
+                    });
             // Clear stale diff, chat & patch immediately when switching sessions
             self.active_diff_session_id = None;
             self.active_diff = None;
+            self.diff_error = None;
             self.active_chat = None;
+            self.chat_error = None;
             self.working = None;
             self.selected_diff_file = None;
             self.active_file_patch = None;
@@ -2354,9 +2643,14 @@ impl ClanmanApp {
     }
 
     fn reset_for_host_change(&mut self, cx: &mut Context<Self>) {
+        self.save_current_draft(cx);
         self.host_epoch = self.host_epoch.wrapping_add(1);
         self.refresh_in_flight = false;
         self.sending_prompt = false;
+        self.last_refresh_at = None;
+        self.sessions_error = None;
+        self.chat_error = None;
+        self.diff_error = None;
         self.selected_session_id = None;
         self.sessions.clear();
         self.active_terminal = None;
@@ -2486,16 +2780,25 @@ impl ClanmanApp {
             let res = rt
                 .spawn(async move { client.session_chat(session_id).await })
                 .await;
-            if let Ok(Ok(chat)) = res {
-                let _ = this.update(cx, |app, cx| {
-                    if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
-                        let working = chat.is_working;
-                        app.active_chat = Some(chat);
-                        app.sync_working(working, cx);
-                        cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
+                    match res {
+                        Ok(Ok(chat)) => {
+                            let working = chat.is_working;
+                            app.active_chat = Some(chat);
+                            app.chat_error = None;
+                            app.sync_working(working, cx);
+                        }
+                        Ok(Err(e)) => {
+                            app.chat_error = Some(format!("Couldn't load chat: {e}"));
+                        }
+                        Err(e) => {
+                            app.chat_error = Some(format!("Chat task failed: {e}"));
+                        }
                     }
-                });
-            }
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2566,10 +2869,14 @@ impl ClanmanApp {
         self.prompt_history_idx = None;
         self.sending_prompt = true;
         let epoch = self.host_epoch;
+        let draft_key = self.draft_key(session_id);
         let draft_backup = raw_prompt;
         let attachments_backup = std::mem::take(&mut self.pending_attachments);
         self.input_chat_prompt
             .update(cx, |i, cx| i.set_value("", cx));
+        if self.session_drafts.remove(&draft_key).is_some() {
+            save_session_drafts(&self.session_drafts);
+        }
         // Show the working indicator immediately rather than on the next poll.
         self.sync_working(true, cx);
 
@@ -2584,14 +2891,19 @@ impl ClanmanApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.sending_prompt = false;
                 if app.host_epoch != epoch {
                     return;
                 }
+                app.sending_prompt = false;
                 let same_session = app.selected_session_id == Some(session_id);
                 match res {
                     Ok(Ok(())) => app.fetch_chat_for_session(session_id, cx),
                     Ok(Err(e)) => {
+                        if !draft_backup.is_empty() {
+                            app.session_drafts
+                                .insert(draft_key.clone(), draft_backup.clone());
+                            save_session_drafts(&app.session_drafts);
+                        }
                         if same_session {
                             app.sync_working(false, cx);
                             if app.input_chat_prompt.read(cx).value().is_empty()
@@ -2611,6 +2923,11 @@ impl ClanmanApp {
                         app.set_banner(format!("Send prompt failed: {e}"), true);
                     }
                     Err(e) => {
+                        if !draft_backup.is_empty() {
+                            app.session_drafts
+                                .insert(draft_key.clone(), draft_backup.clone());
+                            save_session_drafts(&app.session_drafts);
+                        }
                         if same_session {
                             app.sync_working(false, cx);
                             if app.input_chat_prompt.read(cx).value().is_empty()
@@ -2795,15 +3112,24 @@ impl ClanmanApp {
             let res = rt
                 .spawn(async move { client.session_diff(session_id).await })
                 .await;
-            if let Ok(Ok(diff)) = res {
-                let _ = this.update(cx, |app, cx| {
-                    if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
-                        app.active_diff_session_id = Some(session_id);
-                        app.active_diff = Some(diff);
-                        cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                if app.host_epoch == epoch && app.selected_session_id == Some(session_id) {
+                    match res {
+                        Ok(Ok(diff)) => {
+                            app.active_diff_session_id = Some(session_id);
+                            app.active_diff = Some(diff);
+                            app.diff_error = None;
+                        }
+                        Ok(Err(e)) => {
+                            app.diff_error = Some(format!("Couldn't load diff: {e}"));
+                        }
+                        Err(e) => {
+                            app.diff_error = Some(format!("Diff task failed: {e}"));
+                        }
                     }
-                });
-            }
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2868,6 +3194,16 @@ impl ClanmanApp {
             if v.is_empty() { None } else { Some(v) }
         };
 
+        let initial_prompt = {
+            let v = self
+                .input_template_prompt
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+
         let req = CreateSessionRequest {
             name,
             workspace_path: workspace_path.clone(),
@@ -2877,7 +3213,7 @@ impl ClanmanApp {
             use_worktree: self.new_sess_worktree,
             worktree_branch: None,
             skip_permissions: Some(self.new_sess_skip_permissions),
-            initial_prompt: None,
+            initial_prompt,
             resume_conversation: None,
         };
 
@@ -2916,6 +3252,8 @@ impl ClanmanApp {
                     Ok((session, base)) => {
                         app.show_new_session_panel = false;
                         app.launch_error = None;
+                        app.input_template_prompt
+                            .update(cx, |i, cx| i.set_value("", cx));
                         app.record_recent_project(&session.workspace_path);
                         app.set_banner(format!("Started {}", session.name), false);
                         if let Some(h) = target {
@@ -3902,9 +4240,19 @@ impl Render for ClanmanApp {
                             true
                         }
                         ("f", false, false) => {
-                            this.sidebar_open = true;
-                            let fh = this.input_sidebar_search.read(cx).focus_handle();
-                            window.focus(&fh, cx);
+                            if this.active_tab == ActiveTab::Sessions
+                                && this.selected_session_id.is_some()
+                                && this.session_view_mode == SessionViewMode::Chat
+                            {
+                                this.show_chat_find = true;
+                                this.focus_chat_find = true;
+                                let fh = this.input_chat_find.read(cx).focus_handle();
+                                window.focus(&fh, cx);
+                            } else {
+                                this.sidebar_open = true;
+                                let fh = this.input_sidebar_search.read(cx).focus_handle();
+                                window.focus(&fh, cx);
+                            }
                             true
                         }
                         (",", false, false) => {
@@ -4018,7 +4366,8 @@ impl Render for ClanmanApp {
                         || this.handoff_menu_for.is_some()
                         || this.confirming_end_session.is_some()
                         || this.renaming_session_id.is_some()
-                        || this.commenting_patch_line.is_some())
+                        || this.commenting_patch_line.is_some()
+                        || this.show_chat_find)
                 {
                     this.show_new_session_panel = false;
                     this.show_command_palette = false;
@@ -4030,6 +4379,7 @@ impl Render for ClanmanApp {
                     this.confirming_end_session = None;
                     this.renaming_session_id = None;
                     this.commenting_patch_line = None;
+                    this.show_chat_find = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -4107,7 +4457,7 @@ impl Render for ClanmanApp {
                     )
                     .child(self.render_center(window, cx)),
             )
-            .when(self.inspector_open, |el| {
+            .when(self.inspector_open && vp_w >= 1020.0, |el| {
                 let dragging = self.resizing_panel == Some(ResizeTarget::Inspector);
                 el.child(
                     div()
@@ -4132,6 +4482,34 @@ impl Render for ClanmanApp {
                         })),
                 )
                 .child(self.render_inspector(cx))
+            })
+            .when(self.inspector_open && vp_w < 1020.0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("inspector-drawer-scrim")
+                                .flex_1()
+                                .h_full()
+                                .bg(t.scrim())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.inspector_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-drawer")
+                                .occlude()
+                                .h_full()
+                                .shadow_2xl()
+                                .child(self.render_inspector(cx)),
+                        ),
+                )
             })
             .when(self.show_host_menu, |el| {
                 el.child(self.render_host_menu(cx))
@@ -4323,6 +4701,54 @@ impl Default for LayoutPrefs {
             shell_height: SHELL_PANEL_H,
             shell_width: SHELL_PANEL_W,
         }
+    }
+}
+
+fn drafts_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman")
+        .join("drafts.json")
+}
+
+fn load_session_drafts() -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(drafts_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_session_drafts(drafts: &std::collections::HashMap<String, String>) {
+    let path = drafts_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(drafts) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn templates_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("clanman")
+        .join("templates.json")
+}
+
+fn load_session_templates() -> Vec<SessionTemplate> {
+    std::fs::read_to_string(templates_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_session_templates(templates: &[SessionTemplate]) {
+    let path = templates_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(templates) {
+        let _ = std::fs::write(path, json);
     }
 }
 

@@ -3,6 +3,7 @@ package dev.clanman.android.ui.components
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -125,9 +126,12 @@ fun ChatTranscript(
     pending: List<String> = emptyList(),
     contentPadding: PaddingValues = PaddingValues(),
     expansion: TranscriptExpansion = rememberTranscriptExpansion(),
+    matchedTurns: Set<Int> = emptySet(),
+    activeMatchTurn: Int? = null,
     onCopy: ((String) -> Unit)? = null,
     empty: @Composable () -> Unit = {},
 ) {
+    val c = Clan.colors
     val items = remember(turns) { ChatItem.build(turns) }
     LazyColumn(
         state = listState,
@@ -144,7 +148,29 @@ fun ChatTranscript(
                 item.isActivity && previous?.isActivity == true -> 4.dp
                 else -> 18.dp
             }
-            Column(Modifier.padding(top = gap)) {
+            val itemIndices = when (item) {
+                is ChatItem.Turn -> listOf(item.index)
+                is ChatItem.ToolRun -> item.tools.map { it.first }
+            }
+            val isMatch = matchedTurns.isNotEmpty() && itemIndices.any { it in matchedTurns }
+            val isActive = activeMatchTurn != null && activeMatchTurn in itemIndices
+            val highlightShape = RoundedCornerShape(ClanRadius.panelBox)
+            Column(
+                Modifier
+                    .padding(top = gap)
+                    .then(
+                        if (isMatch) {
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(highlightShape)
+                                .background(c.accentSoft)
+                                .border(1.dp, if (isActive) c.accent else c.accentLine, highlightShape)
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
                 ChatItemView(item, expansion, onCopy = onCopy)
             }
         }
