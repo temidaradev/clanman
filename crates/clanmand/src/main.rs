@@ -12,6 +12,7 @@ mod handoff;
 mod harness;
 mod models;
 mod orchestrator;
+mod outputs;
 mod relay;
 mod remote;
 mod server;

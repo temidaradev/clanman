@@ -18,6 +18,7 @@ import dev.clanman.android.data.model.RemoteHostsResponse
 import dev.clanman.android.data.model.SendKeysRequest
 import dev.clanman.android.data.model.SendPromptRequest
 import dev.clanman.android.data.model.Session
+import dev.clanman.android.data.model.SessionOutput
 import dev.clanman.android.data.model.SubagentInfo
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.model.UsageOverview
@@ -127,6 +128,40 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
 
     suspend fun chat(id: String): ChatSnapshot = get("api/v1/sessions/$id/chat")
     suspend fun subagents(id: String): List<SubagentInfo> = get("api/v1/sessions/$id/subagents")
+
+    /** Files the agent produced (packages, images, documents, shared files). */
+    suspend fun outputs(id: String): List<SessionOutput> = get("api/v1/sessions/$id/outputs")
+
+    /** Streams one of [outputs] into [dest], reporting (bytesSoFar, total or -1). */
+    suspend fun downloadOutput(id: String, path: String, dest: java.io.File, onProgress: (Long, Long) -> Unit = { _, _ -> }) =
+        withContext(Dispatchers.IO) {
+            val url = base.newBuilder().addPathSegments("api/v1/sessions/$id/outputs/download")
+                .addQueryParameter("path", path).build()
+            val req = Request.Builder().url(url).apply {
+                token?.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
+            }.build()
+            Http.downloadClient.newCall(req).await().use { resp ->
+                if (!resp.isSuccessful) throw ApiException(resp.code, errorText(resp.code, resp.body.string()))
+                val total = resp.body.contentLength()
+                val tmp = java.io.File(dest.parentFile, dest.name + ".part")
+                var done = 0L
+                var last = 0L
+                resp.body.byteStream().use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            if (done - last >= 256 * 1024) { last = done; onProgress(done, total) }
+                        }
+                    }
+                }
+                if (!tmp.renameTo(dest)) { tmp.copyTo(dest, overwrite = true); tmp.delete() }
+                onProgress(done, total)
+            }
+        }
     suspend fun subagentChat(id: String, agentId: String): ChatSnapshot =
         get("api/v1/sessions/$id/subagents/${urlSegment(agentId)}")
 
@@ -269,6 +304,12 @@ object Http {
     val uploadClient: OkHttpClient = client.newBuilder()
         .writeTimeout(60, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    /** Agent output downloads (packages can be hundreds of MB, possibly through the relay). */
+    val downloadClient: OkHttpClient = client.newBuilder()
+        .readTimeout(120, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 

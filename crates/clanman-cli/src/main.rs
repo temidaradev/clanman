@@ -91,6 +91,29 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
+    /// Share files with the user from inside an agent session (copies them into
+    /// the session outbox so every Clanman app can download or install them)
+    Share {
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// Outbox folder (set automatically inside Clanman sessions)
+        #[arg(long, env = "CLANMAN_OUTBOX")]
+        outbox: Option<std::path::PathBuf>,
+    },
+    /// List files a session's agent produced (packages, images, documents, shared files)
+    Files { id_or_name: String },
+    /// Download a file a session's agent produced, optionally installing it
+    Get {
+        id_or_name: String,
+        /// File name, workspace-relative path or absolute path (see `clanman files`)
+        file: String,
+        /// Directory to save into (default: current directory)
+        #[arg(long, short, default_value = ".")]
+        out: std::path::PathBuf,
+        /// Run the package's installer after downloading (.deb, .rpm, .AppImage, .apk via adb, …)
+        #[arg(long)]
+        install: bool,
+    },
     /// Orchestration Mode: God agent -> Worker agents -> Subagents
     Orch {
         #[command(subcommand)]
@@ -274,6 +297,71 @@ async fn main() -> Result<()> {
         Commands::Attach { id_or_name } => {
             let session = resolve_session(&client, &id_or_name).await?;
             exec_tmux_attach(&session.tmux_session)?;
+        }
+        Commands::Share { files, outbox } => share_files(&files, outbox)?,
+        Commands::Files { id_or_name } => {
+            let session = resolve_session(&client, &id_or_name).await?;
+            let outputs = client.session_outputs(session.id).await?;
+            if outputs.is_empty() {
+                println!("No files yet. Agents can share files with `clanman share <file>`.");
+            }
+            for o in outputs {
+                println!(
+                    "{:<10} {:>9}  {}",
+                    format!("{:?}", o.kind).to_lowercase(),
+                    human_size(o.size),
+                    o.rel_path.as_deref().unwrap_or(&o.path)
+                );
+            }
+        }
+        Commands::Get {
+            id_or_name,
+            file,
+            out,
+            install,
+        } => {
+            let session = resolve_session(&client, &id_or_name).await?;
+            let outputs = client.session_outputs(session.id).await?;
+            let matches: Vec<_> = outputs
+                .iter()
+                .filter(|o| {
+                    o.path == file || o.rel_path.as_deref() == Some(&file) || o.name == file
+                })
+                .collect();
+            let output = match matches.as_slice() {
+                [one] => *one,
+                [] => {
+                    return Err(anyhow!(
+                        "no file '{file}' in this session (see `clanman files`)"
+                    ));
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "'{file}' is ambiguous; use its path from `clanman files`"
+                    ));
+                }
+            };
+            let bytes = client.download_output(session.id, &output.path).await?;
+            std::fs::create_dir_all(&out)?;
+            let dest = out.join(&output.name);
+            std::fs::write(&dest, bytes)?;
+            let dest = std::fs::canonicalize(&dest).unwrap_or(dest);
+            println!("Saved {}", dest.display());
+            let dest_str = dest.display().to_string();
+            match clanman_protocol::install_command(&dest_str) {
+                Some(cmd) if install => {
+                    println!("Running: {cmd}");
+                    let status = Command::new("sh").arg("-c").arg(&cmd).status()?;
+                    if !status.success() {
+                        return Err(anyhow!("install command failed ({status})"));
+                    }
+                }
+                Some(cmd) => println!("Install with: {cmd}   (or rerun with --install)"),
+                None if install => {
+                    return Err(anyhow!("don't know how to install {}", output.name));
+                }
+                None => {}
+            }
         }
         Commands::Kill {
             id_or_name,
@@ -515,6 +603,69 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Copy files into the session outbox. Works without the daemon, so agents can
+/// call it from any harness (and from headless turns that lack the env var).
+fn share_files(files: &[std::path::PathBuf], outbox: Option<std::path::PathBuf>) -> Result<()> {
+    let outbox = match outbox.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p,
+        None => {
+            // Nearest workspace that already has a `.clanman/` folder, else the git root, else cwd.
+            let cwd = std::env::current_dir()?;
+            let root = cwd
+                .ancestors()
+                .find(|d| d.join(".clanman").is_dir())
+                .or_else(|| cwd.ancestors().find(|d| d.join(".git").exists()))
+                .unwrap_or(&cwd)
+                .to_path_buf();
+            root.join(".clanman").join("outbox")
+        }
+    };
+    std::fs::create_dir_all(&outbox)?;
+    if let Some(parent) = outbox.parent() {
+        let ignore = parent.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(ignore, "# Clanman session files\n*\n");
+        }
+    }
+    for file in files {
+        if !file.is_file() {
+            return Err(anyhow!("not a file: {}", file.display()));
+        }
+        let name = file
+            .file_name()
+            .ok_or_else(|| anyhow!("bad file name: {}", file.display()))?;
+        let dest = outbox.join(name);
+        std::fs::copy(file, &dest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(file) {
+                let _ = std::fs::set_permissions(
+                    &dest,
+                    std::fs::Permissions::from_mode(meta.permissions().mode()),
+                );
+            }
+        }
+        println!("Shared {} -> {}", file.display(), dest.display());
+    }
+    Ok(())
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
 }
 
 async fn resolve_session(client: &ClanmanClient, needle: &str) -> Result<Session> {

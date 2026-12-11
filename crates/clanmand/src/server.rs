@@ -57,6 +57,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             )),
         )
         .route("/api/v1/sessions/{id}/chat", get(session_chat))
+        .route("/api/v1/sessions/{id}/outputs", get(list_outputs))
+        .route(
+            "/api/v1/sessions/{id}/outputs/download",
+            get(download_output),
+        )
         .route("/api/v1/sessions/{id}/subagents", get(list_subagents))
         .route(
             "/api/v1/sessions/{id}/subagents/{agent_id}",
@@ -704,6 +709,146 @@ async fn upload_attachment(
     }
 }
 
+/// Prefer the harness's own transcript (Claude JSONL, Codex rollout, Antigravity
+/// log) over the daemon's chat log when it's at least as complete.
+async fn harness_turns(
+    st: &Arc<DaemonState>,
+    s: &clanman_protocol::Session,
+    turns: Vec<clanman_protocol::ChatTurn>,
+    pane_alive: bool,
+    pane: &str,
+) -> Vec<clanman_protocol::ChatTurn> {
+    let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
+    let richer = match s.harness {
+        clanman_protocol::HarnessKind::Claude => {
+            let prov_id = st.store.get_provider_session_id(s.id);
+            crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
+        }
+        clanman_protocol::HarnessKind::Codex => {
+            crate::codex::load_live_history(st, s, dir, pane_alive, pane).await
+        }
+        clanman_protocol::HarnessKind::Agy => {
+            crate::agy::load_live_history(st, s, dir, pane_alive, pane).await
+        }
+        _ => None,
+    };
+    match richer {
+        Some(r) if pane_alive || r.len() >= turns.len() => r,
+        _ => turns,
+    }
+}
+
+async fn session_outputs_for(
+    st: &Arc<DaemonState>,
+    s: &clanman_protocol::Session,
+) -> Vec<clanman_protocol::SessionOutput> {
+    let pane_alive = st.tmux.pane_alive(&s.tmux_session).await;
+    let pane = if pane_alive {
+        st.tmux
+            .capture_pane(&s.tmux_session, 30)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let turns = st.store.list_chat_turns(s.id).unwrap_or_default();
+    let turns = harness_turns(st, s, turns, pane_alive, &pane).await;
+    // TUI-only harnesses (Autolith, custom) only show their work in the
+    // terminal, so look further back there for mentioned files.
+    let scrollback = if pane_alive {
+        st.tmux
+            .capture_pane(&s.tmux_session, 400)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || crate::outputs::list(&s, &turns, &scrollback))
+        .await
+        .unwrap_or_default()
+}
+
+/// Files the agent produced (built packages, images, documents, shared files).
+async fn list_outputs(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let Some(s) = st.store.get_session(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        );
+    };
+    let list = session_outputs_for(&st, &s).await;
+    (StatusCode::OK, Json(serde_json::json!(list)))
+}
+
+#[derive(Deserialize)]
+struct OutputQuery {
+    path: String,
+}
+
+/// Download one of the files returned by `list_outputs`.
+async fn download_output(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<OutputQuery>,
+) -> axum::response::Response {
+    let err = |code: StatusCode, msg: String| {
+        (code, Json(serde_json::json!({ "error": msg }))).into_response()
+    };
+    let Some(s) = st.store.get_session(id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    let outputs = session_outputs_for(&st, &s).await;
+    let out = match crate::outputs::resolve(&outputs, &q.path) {
+        Ok(o) => o,
+        Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    let bytes = match tokio::fs::read(&out.path).await {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let ascii: String = out
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = out
+        .name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                crate::outputs::mime_for(&out.name).to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn session_chat(
     State(st): State<Arc<DaemonState>>,
     Path(id): Path<Uuid>,
@@ -725,35 +870,7 @@ async fn session_chat(
     };
 
     if let Some(s) = &session {
-        let dir = s.worktree_path.as_deref().unwrap_or(&s.workspace_path);
-        match s.harness {
-            clanman_protocol::HarnessKind::Claude => {
-                let prov_id = st.store.get_provider_session_id(id);
-                if let Some(jsonl_turns) =
-                    crate::chat_runner::load_claude_jsonl_history(dir, prov_id.as_deref())
-                    && (pane_alive || jsonl_turns.len() >= turns.len())
-                {
-                    turns = jsonl_turns;
-                }
-            }
-            clanman_protocol::HarnessKind::Codex => {
-                if let Some(codex_turns) =
-                    crate::codex::load_live_history(&st, s, dir, pane_alive, &pane).await
-                    && (pane_alive || codex_turns.len() >= turns.len())
-                {
-                    turns = codex_turns;
-                }
-            }
-            clanman_protocol::HarnessKind::Agy => {
-                if let Some(agy_turns) =
-                    crate::agy::load_live_history(&st, s, dir, pane_alive, &pane).await
-                    && (pane_alive || agy_turns.len() >= turns.len())
-                {
-                    turns = agy_turns;
-                }
-            }
-            _ => {}
-        }
+        turns = harness_turns(&st, s, turns, pane_alive, &pane).await;
     }
 
     // Work driven from the tmux TUI never goes through the chat runner, so also

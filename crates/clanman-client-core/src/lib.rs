@@ -431,6 +431,38 @@ impl ClanmanClient {
         Self::decode_json(req.send().await?).await
     }
 
+    /// Files the agent produced for the user (packages, images, documents, …).
+    pub async fn session_outputs(&self, id: Uuid) -> Result<Vec<clanman_protocol::SessionOutput>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sessions/{id}/outputs", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    /// Download one of [`Self::session_outputs`] by its `path`.
+    pub async fn download_output(&self, id: Uuid, path: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/v1/sessions/{id}/outputs/download",
+                self.base_url
+            ))
+            .query(&[("path", path)])
+            // Packages can be large; the client default is 30 s.
+            .timeout(std::time::Duration::from_secs(900))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::check_ok(resp)
+                .await
+                .err()
+                .unwrap_or_else(|| anyhow!("download failed")));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub async fn session_chat(&self, id: Uuid) -> Result<SessionChatSnapshot> {
         let resp = self
             .http

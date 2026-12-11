@@ -93,6 +93,7 @@ fun SessionDetailScreen(
     val subagents by vm.subagents.collectAsState()
     val diffFileCount = if (diff?.isGitRepo == true) diff?.files?.size ?: 0 else 0
     val runningAgents = subagents?.count { it.status == "running" } ?: 0
+    val outputs by vm.outputs.collectAsState()
     val shellOpen by vm.shellOpen.collectAsState()
     val settings by repo.settings.collectAsState()
     var menu by remember { mutableStateOf(false) }
@@ -219,6 +220,7 @@ fun SessionDetailScreen(
                         when (t) {
                             DetailTab.Changes -> if (diffFileCount > 0) "${t.label}·$diffFileCount" else t.label
                             DetailTab.Agents -> if (runningAgents > 0) "${t.label}·$runningAgents" else t.label
+                            DetailTab.Files -> filesLabel(t.label, outputs)
                             else -> t.label
                         }
                     },
@@ -252,6 +254,7 @@ fun SessionDetailScreen(
                     DetailTab.Terminal -> TerminalTab(vm, TerminalKind.Agent)
                     DetailTab.Shell -> TerminalTab(vm, TerminalKind.Shell)
                     DetailTab.Changes -> ChangesTab(vm)
+                    DetailTab.Files -> FilesTab(vm)
                     DetailTab.Agents -> AgentsTab(vm, onOpenSubagent)
                 }
             }

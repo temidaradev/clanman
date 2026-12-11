@@ -31,6 +31,7 @@ fun Inspector(
     val tab by vm.inspector.collectAsState()
     val diff by vm.diff.collectAsState()
     val subagents by vm.subagents.collectAsState()
+    val outputs by vm.outputs.collectAsState()
     val diffCount = if (diff?.isGitRepo == true) diff?.files?.size ?: 0 else 0
     val runningAgents = subagents?.count { it.status == "running" } ?: 0
     Row(Modifier.width(width).fillMaxHeight()) {
@@ -45,6 +46,7 @@ fun Inspector(
                     when (t) {
                         InspectorTab.Changes -> if (diffCount > 0) "${t.label}·$diffCount" else t.label
                         InspectorTab.Agents -> if (runningAgents > 0) "${t.label}·$runningAgents" else t.label
+                        InspectorTab.Files -> filesLabel(t.label, outputs)
                         InspectorTab.Usage -> t.label
                     }
                 },
@@ -53,6 +55,7 @@ fun Inspector(
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     InspectorTab.Changes -> ChangesTab(vm)
+                    InspectorTab.Files -> FilesTab(vm)
                     InspectorTab.Agents -> AgentsTab(vm, onOpenSubagent)
                     InspectorTab.Usage -> UsageScreen(vm.repo, embedded = true)
                 }

@@ -13,6 +13,7 @@ import dev.clanman.android.data.model.GitDiffSummary
 import dev.clanman.android.data.model.GitFilePatch
 import dev.clanman.android.data.model.ModelCatalog
 import dev.clanman.android.data.model.PatchComment
+import dev.clanman.android.data.model.SessionOutput
 import dev.clanman.android.data.model.SubagentInfo
 import dev.clanman.android.data.model.UpdateSessionRequest
 import dev.clanman.android.data.repo.ClanmanRepository
@@ -39,10 +40,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
-enum class DetailTab(val label: String) { Chat("Chat"), Terminal("Terminal"), Shell("Shell"), Changes("Changes"), Agents("Agents") }
+enum class DetailTab(val label: String) { Chat("Chat"), Terminal("Terminal"), Shell("Shell"), Changes("Changes"), Files("Files"), Agents("Agents") }
 
 /** The tablet inspector's tabs (right column). */
-enum class InspectorTab(val label: String) { Changes("Changes"), Agents("Agents"), Usage("Usage") }
+enum class InspectorTab(val label: String) { Changes("Changes"), Files("Files"), Agents("Agents"), Usage("Usage") }
 
 class SessionDetailViewModel(
     val repo: ClanmanRepository,
@@ -188,6 +189,7 @@ class SessionDetailViewModel(
         when (t) {
             DetailTab.Changes -> if (_diff.value == null) loadDiff()
             DetailTab.Agents -> loadSubagents()
+            DetailTab.Files -> loadOutputs()
             else -> Unit
         }
     }
@@ -203,6 +205,7 @@ class SessionDetailViewModel(
         when (_inspector.value) {
             InspectorTab.Changes -> if (_diff.value == null) loadDiff()
             InspectorTab.Agents -> loadSubagents()
+            InspectorTab.Files -> loadOutputs()
             InspectorTab.Usage -> Unit
         }
     }
@@ -239,6 +242,8 @@ class SessionDetailViewModel(
                 if (tick == 0 && _diff.value == null) loadDiff()
                 val agentsShown = _tab.value == DetailTab.Agents || (inspectorVisible && _inspector.value == InspectorTab.Agents)
                 if (agentsShown && tick % 2 == 0) loadSubagents()
+                val filesShown = _tab.value == DetailTab.Files || (inspectorVisible && _inspector.value == InspectorTab.Files)
+                if (tick == 0 || (filesShown && tick % 4 == 0)) loadOutputs()
                 tick++
                 val working = _chat.value?.isWorking == true || _pending.value.isNotEmpty()
                 val base = repo.settings.value.pollSeconds * 1000L
@@ -300,6 +305,8 @@ class SessionDetailViewModel(
                 if (_pending.value.isNotEmpty() && userTurns > userTurnsAtSend) _pending.value = emptyList()
                 _chat.value = snap
                 _chatError.value = null
+                // A finished turn may have built or shared files.
+                if (prev?.isWorking == true && !snap.isWorking) loadOutputs()
             }
             .onFailure { _chatError.value = it.message }
     }
@@ -594,6 +601,57 @@ class SessionDetailViewModel(
         }
     }
 
+    private val _outputs = MutableStateFlow<List<SessionOutput>?>(null)
+    /** Files the agent produced; null until loaded. */
+    val outputs: StateFlow<List<SessionOutput>?> = _outputs.asStateFlow()
+    private val _outputsError = MutableStateFlow<String?>(null)
+    val outputsError: StateFlow<String?> = _outputsError.asStateFlow()
+    private val _downloads = MutableStateFlow<Map<String, OutputDownload>>(emptyMap())
+    /** Download state per output path. */
+    val downloads: StateFlow<Map<String, OutputDownload>> = _downloads.asStateFlow()
+
+    fun loadOutputs() {
+        val api = api() ?: return
+        viewModelScope.launch {
+            runCatching { api.outputs(sessionId) }
+                .onSuccess { _outputs.value = it; _outputsError.value = null }
+                .onFailure { _outputsError.value = it.message }
+        }
+    }
+
+    /**
+     * Downloads [output] into [dir] (the app cache, shared through the FileProvider) and calls
+     * [onReady] with the local file. Reuses a finished download of the same file version.
+     */
+    fun downloadOutput(output: SessionOutput, dir: java.io.File, onReady: (java.io.File) -> Unit) {
+        val key = output.path
+        val current = _downloads.value[key]
+        if (current is OutputDownload.Running) return
+        if (current is OutputDownload.Done && current.file.exists() && current.file.length() == output.size) {
+            onReady(current.file)
+            return
+        }
+        val api = requireApi("download ${output.name}") ?: return
+        viewModelScope.launch {
+            _downloads.update { it + (key to OutputDownload.Running(0f)) }
+            val sub = java.io.File(dir, sessionId.take(8) + "/" + Integer.toHexString(key.hashCode())).apply { mkdirs() }
+            val dest = java.io.File(sub, output.name.replace('/', '_').ifBlank { "file" })
+            runCatching {
+                api.downloadOutput(sessionId, output.path, dest) { done, total ->
+                    val f = if (total > 0) done.toFloat() / total else if (output.size > 0) done.toFloat() / output.size else -1f
+                    _downloads.update { it + (key to OutputDownload.Running(f.coerceAtMost(1f))) }
+                }
+            }.onSuccess {
+                _downloads.update { it + (key to OutputDownload.Done(dest)) }
+                onReady(dest)
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                _downloads.update { it - key }
+                repo.post("Couldn't download ${output.name}: ${e.message}")
+            }
+        }
+    }
+
     override fun onCleared() {
         closeEventsSocket()
         if (repo.viewingSessionId == sessionId) repo.viewingSessionId = null
@@ -619,4 +677,10 @@ class SessionDetailViewModel(
             return chunks.firstOrNull { it.startsWith("diff --git") && (it.contains(" b/$path\n") || it.contains(" a/$path ")) }
         }
     }
+}
+
+sealed interface OutputDownload {
+    /** [progress] in 0..1, or negative when the size is unknown. */
+    data class Running(val progress: Float) : OutputDownload
+    data class Done(val file: java.io.File) : OutputDownload
 }

@@ -249,3 +249,115 @@ pub struct ImportSessionResponse {
     #[serde(default)]
     pub warnings: Vec<String>,
 }
+
+/// What a file produced by an agent is, so clients can pick the right action
+/// (install a package, preview an image, open a document, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    /// Installable package: `.apk`, `.deb`, `.rpm`, `.AppImage`, `.dmg`, `.msi`, `.whl`, …
+    Package,
+    /// A native executable (ELF / Mach-O / PE) built in the workspace.
+    Executable,
+    Archive,
+    Image,
+    Document,
+    Media,
+    Other,
+}
+
+/// How the daemon found an output file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputSource {
+    /// Explicitly shared by the agent (copied into `.clanman/outbox/`, e.g. via `clanman share`).
+    Shared,
+    /// A build artifact created or updated in the workspace during the session.
+    Workspace,
+    /// A path the agent wrote to or mentioned in the conversation.
+    Chat,
+}
+
+/// A file an agent produced for the user (`GET /api/v1/sessions/{id}/outputs`).
+/// Download it with `GET /api/v1/sessions/{id}/outputs/download?path=<path>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionOutput {
+    pub name: String,
+    /// Absolute path on the session's machine.
+    pub path: String,
+    /// Path relative to the session workspace, when inside it.
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<DateTime<Utc>>,
+    pub kind: OutputKind,
+    pub source: OutputSource,
+}
+
+impl OutputKind {
+    /// Classify a file by name (and whether it carries an executable binary header).
+    pub fn from_name(name: &str) -> OutputKind {
+        let lower = name.to_ascii_lowercase();
+        for ext in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"] {
+            if lower.ends_with(ext) {
+                return OutputKind::Archive;
+            }
+        }
+        let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        match ext {
+            "apk" | "apks" | "xapk" | "aab" | "ipa" | "deb" | "rpm" | "appimage" | "dmg"
+            | "pkg" | "msi" | "msix" | "appx" | "exe" | "flatpak" | "flatpakref" | "snap"
+            | "whl" | "vsix" | "xpi" | "crx" | "jar" | "nupkg" | "gem" => OutputKind::Package,
+            "zip" | "tar" | "tgz" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" => {
+                OutputKind::Archive
+            }
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "bmp" | "svg" | "ico" => {
+                OutputKind::Image
+            }
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+            | "epub" | "csv" | "rtf" => OutputKind::Document,
+            "mp4" | "mov" | "webm" | "mkv" | "mp3" | "wav" | "ogg" | "flac" | "m4a" | "opus" => {
+                OutputKind::Media
+            }
+            _ => OutputKind::Other,
+        }
+    }
+}
+
+/// A shell command that installs `file` (a local path) on a desktop machine,
+/// when the format has an obvious installer. Android/iOS clients hand packages
+/// to the system installer instead.
+pub fn install_command(file: &str) -> Option<String> {
+    let lower = file.to_ascii_lowercase();
+    let q = shell_quote(file);
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    Some(match ext {
+        "deb" => format!("sudo apt install -y {q}"),
+        "rpm" => format!("sudo dnf install -y {q}"),
+        "appimage" => format!("chmod +x {q} && {q}"),
+        "flatpak" | "flatpakref" => format!("flatpak install --user -y {q}"),
+        "snap" => format!("sudo snap install --dangerous {q}"),
+        "whl" => format!("pip install --user {q}"),
+        "vsix" => format!("code --install-extension {q}"),
+        "apk" => format!("adb install -r {q}"),
+        "dmg" => format!("open {q}"),
+        "pkg" => format!("sudo installer -pkg {q} -target /"),
+        "msi" => format!("msiexec /i {q}"),
+        "exe" => q.clone(),
+        "jar" => format!("java -jar {q}"),
+        "gem" => format!("gem install {q}"),
+        _ => return None,
+    })
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '+' | ':'))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}

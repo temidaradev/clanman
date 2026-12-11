@@ -48,6 +48,16 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <!-- Files downloaded from agent sessions (install APKs, open documents). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.outputs"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/output_paths" />
+        </provider>
         <!-- PackageInstaller session results for in-app updates. -->
         <receiver
             android:name=".data.update.InstallReceiver"

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Agent outputs downloaded from a session, shared with installers/viewers via content:// URIs. -->
+<paths>
+    <cache-path name="outputs" path="outputs/" />
+</paths>

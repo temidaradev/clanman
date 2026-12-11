@@ -495,3 +495,25 @@ data class SessionTemplate(
     val skipPermissions: Boolean = false,
     val initialPrompt: String = "",
 )
+
+// ---------------------------------------------------------------- Outputs
+
+/**
+ * A file the agent produced for the user (`GET /api/v1/sessions/{id}/outputs`): a package it built,
+ * an image, a document, or anything shared with `clanman share`. `kind` is one of
+ * `package`, `executable`, `archive`, `image`, `document`, `media`, `other`;
+ * `source` is `shared`, `workspace` or `chat`.
+ */
+@Serializable
+data class SessionOutput(
+    val name: String = "",
+    /** Absolute path on the session's machine; pass it back to download. */
+    val path: String = "",
+    @SerialName("rel_path") val relPath: String? = null,
+    val size: Long = 0,
+    val modified: String? = null,
+    val kind: String = "other",
+    val source: String = "workspace",
+) {
+    val isApk: Boolean get() = name.lowercase().endsWith(".apk")
+}

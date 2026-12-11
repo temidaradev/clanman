@@ -86,6 +86,9 @@ impl DaemonState {
     ) -> Result<Session> {
         self.harnesses
             .validate_skip_permissions(&req.harness, req.skip_permissions)?;
+        if req.harness == HarnessKind::Agy {
+            crate::agy::validate_launch()?;
+        }
         let id = forced_session_id.unwrap_or_else(Uuid::new_v4);
         let short = &id.simple().to_string()[..8];
         let name = req
@@ -142,6 +145,7 @@ impl DaemonState {
             req.skip_permissions,
             autolith_cliproxy.as_ref(),
         );
+        crate::outputs::add_env(&mut env_vars, id, &effective_cwd);
         // Only pass auth token to orchestration sessions that need `clanman orch ...`.
         if is_orchestration {
             env_vars.insert("CLANMAN_AUTH_TOKEN".into(), self.auth_token.clone());
@@ -236,7 +240,7 @@ impl DaemonState {
             .unwrap_or_else(|| "/bin/sh".into());
         let mut env = std::collections::BTreeMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
-        env.insert("CLANMAN_SESSION_ID".to_string(), session.id.to_string());
+        crate::outputs::add_env(&mut env, session.id, &cwd);
         let escaped_shell = crate::harness::shell_escape(&shell);
         self.tmux
             .create_session(&name, &cwd, &env, &format!("exec {escaped_shell} -l"))
@@ -266,9 +270,9 @@ impl DaemonState {
             .store
             .get_session(id)?
             .ok_or_else(|| anyhow!("session not found"))?;
-        self.chat.cancel(id);
-        self.chat.input.clear_session(id).await;
-        let _ = self.tmux.kill_session(&session.tmux_session).await;
+        if session.harness == HarnessKind::Agy {
+            crate::agy::validate_launch()?;
+        }
 
         let effective_cwd = session
             .worktree_path
@@ -288,7 +292,7 @@ impl DaemonState {
             None
         };
         let resume_id = self.store.get_provider_session_id(id);
-        let (shell_cmd, env_vars) = self.harnesses.build_launch(
+        let (shell_cmd, mut env_vars) = self.harnesses.build_launch(
             id,
             &session.harness,
             profile.as_ref(),
@@ -298,6 +302,10 @@ impl DaemonState {
             session.skip_permissions,
             autolith_cliproxy.as_ref(),
         );
+        crate::outputs::add_env(&mut env_vars, id, &effective_cwd);
+        self.chat.cancel(id);
+        self.chat.input.clear_session(id).await;
+        let _ = self.tmux.kill_session(&session.tmux_session).await;
         self.tmux
             .create_session(&session.tmux_session, &effective_cwd, &env_vars, &shell_cmd)
             .await?;
@@ -415,6 +423,7 @@ impl DaemonState {
         let bin = resolve_binary(bin_name)
             .ok_or_else(|| anyhow!("'{bin_name}' is not installed or not found in PATH."))?;
         let bin_str = if matches!(kind, HarnessKind::Agy) {
+            crate::agy::validate_launch()?;
             let (launcher, args) = crate::agy::launch();
             std::iter::once(launcher)
                 .chain(args)
