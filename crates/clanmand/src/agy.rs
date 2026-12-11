@@ -387,32 +387,83 @@ pub fn launch() -> (String, Vec<String>) {
     let binary = resolve_binary("agy")
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "agy".into());
-    if let Some(loader) = std::env::var_os("CLANMAN_AGY_LOADER")
-        .filter(|path| !path.is_empty() && cfg!(target_os = "linux") && needs_linux_loader(&binary))
-    {
+    if let Some(loader) = std::env::var_os("CLANMAN_AGY_LOADER").filter(|path| {
+        !path.is_empty() && cfg!(target_os = "linux") && linux_interpreter(&binary).is_some()
+    }) {
         return (loader.to_string_lossy().into_owned(), vec![binary]);
     }
     (binary, Vec::new())
 }
 
+pub fn validate_launch() -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let Some(binary) = resolve_binary("agy") else {
+        return Ok(());
+    };
+    let Some(interpreter) = linux_interpreter(&binary.to_string_lossy()) else {
+        return Ok(());
+    };
+    if let Some(loader) = std::env::var_os("CLANMAN_AGY_LOADER").filter(|path| !path.is_empty()) {
+        if !Path::new(&loader).is_file() {
+            bail!(
+                "CLANMAN_AGY_LOADER does not point to a file on this machine: {}",
+                Path::new(&loader).display()
+            );
+        }
+    } else if std::fs::canonicalize(interpreter).is_ok_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("-stub-ld-"))
+    }) {
+        bail!(
+            "Antigravity needs a glibc loader on this NixOS machine. Run the Nix-packaged clanmand or set CLANMAN_AGY_LOADER in the daemon service."
+        );
+    }
+    Ok(())
+}
+
 // Go's distribution uses the generic Linux interpreter path. Locally patched
 // binaries and wrapper scripts can be launched directly.
-fn needs_linux_loader(binary: &str) -> bool {
-    use std::io::Read;
+fn linux_interpreter(binary: &str) -> Option<&'static str> {
+    elf64_linux_interpreter(std::fs::File::open(binary).ok()?)
+}
 
-    let Ok(file) = std::fs::File::open(binary) else {
-        return false;
-    };
-    let mut header = Vec::new();
-    if file.take(4096).read_to_end(&mut header).is_err() || !header.starts_with(b"\x7fELF") {
-        return false;
+fn elf64_linux_interpreter(mut elf: impl std::io::Read + std::io::Seek) -> Option<&'static str> {
+    use std::io::SeekFrom;
+
+    let mut header = [0; 64];
+    elf.read_exact(&mut header).ok()?;
+    // The supported Linux binaries are little-endian ELF64.
+    if !header.starts_with(b"\x7fELF\x02\x01\x01") {
+        return None;
     }
-    [
-        b"/lib64/ld-linux-x86-64.so.2\0".as_slice(),
-        b"/lib/ld-linux-aarch64.so.1\0",
-    ]
-    .iter()
-    .any(|path| header.windows(path.len()).any(|bytes| bytes == *path))
+    let table_offset = u64::from_le_bytes(header[32..40].try_into().ok()?);
+    let entry_size = u16::from_le_bytes(header[54..56].try_into().ok()?);
+    let entry_count = u16::from_le_bytes(header[56..58].try_into().ok()?);
+    let mut entry = [0; 56];
+    if usize::from(entry_size) != entry.len() {
+        return None;
+    }
+    elf.seek(SeekFrom::Start(table_offset)).ok()?;
+    for _ in 0..entry_count {
+        elf.read_exact(&mut entry).ok()?;
+        const PT_INTERP: u32 = 3;
+        if entry[..4] == PT_INTERP.to_le_bytes() {
+            let offset = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+            let size = usize::try_from(u64::from_le_bytes(entry[32..40].try_into().ok()?)).ok()?;
+            let mut interpreter = [0; 32];
+            let bytes = interpreter.get_mut(..size)?;
+            elf.seek(SeekFrom::Start(offset)).ok()?;
+            elf.read_exact(bytes).ok()?;
+            return match &*bytes {
+                b"/lib64/ld-linux-x86-64.so.2\0" => Some("/lib64/ld-linux-x86-64.so.2"),
+                b"/lib/ld-linux-aarch64.so.1\0" => Some("/lib/ld-linux-aarch64.so.1"),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 pub async fn run(
@@ -421,6 +472,7 @@ pub async fn run(
     profile: Option<&ProviderProfile>,
     prompt: &str,
 ) -> Result<()> {
+    validate_launch()?;
     let (bin, args) = acp_launch(
         session
             .skip_permissions
@@ -632,6 +684,26 @@ fn flush(state: &DaemonState, id: Uuid, buffer: &mut Option<(ChatRole, String)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_elf_interpreter_beyond_the_first_page() {
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
+        let offset = 8192usize;
+        let mut elf = vec![0; offset + path.len()];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let entry = &mut elf[64..120];
+        entry[..4].copy_from_slice(&3u32.to_le_bytes());
+        entry[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+        entry[32..40].copy_from_slice(&(path.len() as u64).to_le_bytes());
+        elf[offset..].copy_from_slice(path);
+        assert_eq!(
+            elf64_linux_interpreter(std::io::Cursor::new(elf)),
+            Some("/lib64/ld-linux-x86-64.so.2")
+        );
+    }
 
     #[test]
     fn acp_permission_reply_preserves_the_option_and_request_ids() {

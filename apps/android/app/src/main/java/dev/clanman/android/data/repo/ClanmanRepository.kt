@@ -606,7 +606,14 @@ class ClanmanRepository(
                     _messages.tryEmit("Restarted ${updated.name}")
                     onRestarted()
                 }
-                .onFailure { _messages.tryEmit("Couldn't restart session: ${it.message}") }
+                .onFailure { error ->
+                    val detail = if (error is ApiException && error.code == 404 && error.message == "Not found") {
+                        "Restart is unavailable on ${host.name}. Check that its Clanman daemon is up to date."
+                    } else {
+                        "Couldn't restart session: ${error.message}"
+                    }
+                    _messages.tryEmit(detail)
+                }
         }
     }
 
