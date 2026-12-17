@@ -159,6 +159,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+          submodules: recursive
 
       - name: Verify tag matches Cargo.toml version
         run: |

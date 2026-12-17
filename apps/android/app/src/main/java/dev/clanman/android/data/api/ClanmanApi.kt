@@ -204,6 +204,31 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
     suspend fun akortAnswer(requestId: String, req: dev.clanman.android.data.model.AkortAnswerRequest): dev.clanman.android.data.model.AkortReceipt =
         decode(request("POST", "api/v1/akort/requests/${urlSegment(requestId)}/answer", ClanJson.encodeToString(dev.clanman.android.data.model.AkortAnswerRequest.serializer(), req)))
 
+    suspend fun akortRevive(id: String): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/agents/${urlSegment(id)}/revive"))
+
+    suspend fun akortSetRoute(id: String, req: dev.clanman.android.data.model.AkortRouteRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/agents/${urlSegment(id)}/route", ClanJson.encodeToString(dev.clanman.android.data.model.AkortRouteRequest.serializer(), req)))
+
+    suspend fun akortStart(): dev.clanman.android.data.model.AkortStatus =
+        decode(request("POST", "api/v1/akort/start"))
+
+    suspend fun akortDefaults(): dev.clanman.android.data.model.AkortRouteDefaults =
+        get("api/v1/akort/defaults")
+
+    suspend fun akortSetDefaults(req: dev.clanman.android.data.model.AkortRouteDefaults): dev.clanman.android.data.model.AkortRouteDefaults =
+        decode(request("POST", "api/v1/akort/defaults", ClanJson.encodeToString(dev.clanman.android.data.model.AkortRouteDefaults.serializer(), req)))
+
+    suspend fun akortAccounts(): List<dev.clanman.android.data.model.AkortAccount> = get("api/v1/akort/accounts")
+
+    suspend fun akortSetAccountStatus(id: String, req: dev.clanman.android.data.model.AkortAccountStatusRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/accounts/${urlSegment(id)}/status", ClanJson.encodeToString(dev.clanman.android.data.model.AkortAccountStatusRequest.serializer(), req)))
+
+    suspend fun akortFallback(): dev.clanman.android.data.model.AkortFallbackPolicy = get("api/v1/akort/fallback")
+
+    suspend fun akortSetFallback(req: dev.clanman.android.data.model.AkortFallbackPolicy): dev.clanman.android.data.model.AkortFallbackPolicy =
+        decode(request("POST", "api/v1/akort/fallback", ClanJson.encodeToString(dev.clanman.android.data.model.AkortFallbackPolicy.serializer(), req)))
+
     suspend fun models(): ModelCatalog = get("api/v1/models")
     suspend fun harnesses(): List<HarnessInfo> = get("api/v1/harnesses")
     suspend fun profiles(): List<ProviderProfile> = get("api/v1/profiles")

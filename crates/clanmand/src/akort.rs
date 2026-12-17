@@ -9,10 +9,11 @@ use akort_client::{AkortStore, BackendMode, Collection, DeviceScope, InterestSpe
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use clanman_protocol::{
-    AkortAgent, AkortAgentCounts, AkortAnswerRequest, AkortCreateMissionRequest,
-    AkortCreateProjectRequest, AkortHarness, AkortMission, AkortMissionDetail, AkortModel,
-    AkortOption, AkortOverview, AkortProject, AkortReceipt, AkortRequest, AkortRouteRequest,
-    AkortSpawnRequest, AkortStatus, AkortTranscript, AkortTranscriptItem,
+    AkortAccount, AkortAccountStatusRequest, AkortAgent, AkortAgentCounts, AkortAnswerRequest,
+    AkortCreateMissionRequest, AkortCreateProjectRequest, AkortFallbackEntry, AkortFallbackPolicy,
+    AkortHarness, AkortMission, AkortMissionDetail, AkortModel, AkortOption, AkortOverview,
+    AkortProject, AkortReceipt, AkortRequest, AkortRouteRequest, AkortSpawnRequest, AkortStatus,
+    AkortTranscript, AkortTranscriptItem,
 };
 use clanman_protocol::{AkortRouteDefaults, ModelCatalog};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +68,12 @@ pub struct AkortManager {
     /// Agents already nudged into their first turn (see `kick_stuck_agents`).
     kicked: Mutex<BTreeSet<String>>,
     stuck_since: Mutex<BTreeMap<String, std::time::Instant>>,
+    /// Workspace ids akortd was started with; new ones only resolve after an idle restart.
+    booted_workspaces: Mutex<BTreeSet<String>>,
+    /// Last model catalog seen by the REST handlers (for reconnect/revive route resolution).
+    catalog: Mutex<ModelCatalog>,
+    /// Cached route defaults so background revival needs no DB handle.
+    defaults: Mutex<AkortRouteDefaults>,
     lifecycle: tokio::sync::Mutex<()>,
     wake: Notify,
 }
@@ -122,6 +129,9 @@ impl AkortManager {
             claude_proxy: Mutex::new(None),
             kicked: Mutex::new(BTreeSet::new()),
             stuck_since: Mutex::new(BTreeMap::new()),
+            booted_workspaces: Mutex::new(BTreeSet::new()),
+            catalog: Mutex::new(ModelCatalog { groups: Vec::new() }),
+            defaults: Mutex::new(AkortRouteDefaults::default()),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         }
@@ -138,14 +148,37 @@ impl AkortManager {
         }
     }
 
+    /// Remember the latest model catalog from `/api/v1/models` (used when reviving agents).
+    pub fn set_catalog(&self, catalog: &ModelCatalog) {
+        *self.catalog.lock().unwrap() = catalog.clone();
+    }
+
+    fn catalog(&self) -> ModelCatalog {
+        self.catalog.lock().unwrap().clone()
+    }
+
     pub fn route_defaults(&self, db: &Store) -> AkortRouteDefaults {
-        db.get_kv(DEFAULTS_KV)
+        let parsed: AkortRouteDefaults = db
+            .get_kv(DEFAULTS_KV)
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        *self.defaults.lock().unwrap() = parsed.clone();
+        parsed
+    }
+
+    fn cached_defaults(&self) -> AkortRouteDefaults {
+        self.defaults.lock().unwrap().clone()
     }
 
     pub fn set_route_defaults(&self, db: &Store, d: &AkortRouteDefaults) -> Result<()> {
-        db.set_kv(DEFAULTS_KV, &serde_json::to_string(d)?)?;
+        let clean = AkortRouteDefaults {
+            coordinator_harness: clean_opt(d.coordinator_harness.as_deref()),
+            coordinator_model: clean_opt(d.coordinator_model.as_deref()),
+            agent_harness: clean_opt(d.agent_harness.as_deref()),
+            agent_model: clean_opt(d.agent_model.as_deref()),
+        };
+        db.set_kv(DEFAULTS_KV, &serde_json::to_string(&clean)?)?;
+        *self.defaults.lock().unwrap() = clean;
         // The Claude wrapper bakes in the subagent model: rebuild it on the next idle restart.
         *self.restart_wanted.lock().unwrap() = true;
         Ok(())
@@ -160,6 +193,20 @@ impl AkortManager {
     /// Wake the supervisor now (manual "check for update").
     pub fn kick(&self) {
         self.wake.notify_one();
+    }
+
+    /// Start (or adopt) akortd now, e.g. from the mobile "Start Akort" button.
+    pub async fn start_now(&self, db: &Store) -> Result<AkortStatus> {
+        if !self.enabled {
+            bail!("akortd integration is disabled (CLANMAN_AKORT=off)");
+        }
+        self.route_defaults(db);
+        self.ensure_running(db).await?;
+        if !*self.harnesses_synced.lock().unwrap() {
+            let _ = self.sync_harnesses().await;
+        }
+        self.kick();
+        Ok(self.status())
     }
 
     fn set_error(&self, err: Option<String>) {
@@ -186,7 +233,7 @@ impl AkortManager {
         let kicker = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 if let Err(e) = kicker.kick_stuck_agents().await {
                     tracing::debug!("akort kicker: {e:#}");
                 }
@@ -296,6 +343,9 @@ impl AkortManager {
         // one the user runs). Adopt it.
         if self.connect().await.is_ok() {
             let pid = self.pid_alive();
+            // The running akortd was started with the workspaces known at that time; treat
+            // everything in the store as booted so an adopted daemon stays usable.
+            *self.booted_workspaces.lock().unwrap() = self.workspaces(store).into_keys().collect();
             let mut s = self.status.lock().unwrap();
             s.managed = pid.is_some();
             s.pid = pid.as_ref().map(|(p, _)| *p);
@@ -532,7 +582,8 @@ impl AkortManager {
             .open(self.root.join("akortd.log"))?;
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--state-dir").arg(&self.state_dir);
-        for (id, dir) in self.workspaces(store) {
+        let workspaces = self.workspaces(store);
+        for (id, dir) in &workspaces {
             cmd.arg("--workspace").arg(format!("{id}={dir}"));
         }
         let proxy = self.claude_proxy.lock().unwrap().clone();
@@ -602,6 +653,7 @@ impl AkortManager {
             format!("{pid} {}", rev.clone().unwrap_or_default()),
         )?;
         info!("started akortd pid {pid} ({})", bin.display());
+        *self.booted_workspaces.lock().unwrap() = workspaces.into_keys().collect();
         let mut s = self.status.lock().unwrap();
         s.managed = true;
         s.pid = Some(pid);
@@ -839,30 +891,252 @@ impl AkortManager {
         Ok(key)
     }
 
-    /// Re-pin a stuck agent through a fresh account and restart its turn (stop + resume).
-    pub async fn revive(&self, agent_id: &str) -> Result<AkortReceipt> {
-        let store = self.store()?;
-        let harness = store
-            .snapshot()
-            .pins
-            .get(agent_id)
-            .and_then(|p| p.route.as_ref().map(|r| r.harness_key.clone()))
-            .unwrap_or_else(|| "claude".into());
-        self.fresh_account(&store, &harness).await?;
-        let _ = receipt(store.stop_agent(agent_id, "")).await;
-        let _ = receipt(store.resume_agent(agent_id)).await;
-        // Relaunch the session so the pending turn is actually dispatched.
-        receipt(store.restart_agent(agent_id, v1::ContextPolicy::Keep)).await
+    /// Queued items for one agent thread, oldest first.
+    async fn queue_items(&self, store: &AkortStore, thread_id: &str) -> Result<Vec<v1::QueueItem>> {
+        let rows = rpc(store.client().list_queue(v1::ListQueueRequest {
+            window: self.window(v1::Target {
+                thread_id: Some(thread_id.to_owned()),
+                ..self.env_target(store)
+            }),
+        }))
+        .await?
+        .rows;
+        let mut items: Vec<v1::QueueItem> = rows
+            .into_iter()
+            .filter(|q| q.thread_id == thread_id)
+            .collect();
+        items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+        Ok(items)
     }
 
-    /// Unstick agents akortd never starts. Seen with akort `main`:
-    /// - a spawned agent's task is queued sealed to its parent and nothing dispatches it;
-    /// - an account's launch window fills up and never grows back, so new agents get no pin.
+    async fn remove_queue_item(
+        &self,
+        store: &AkortStore,
+        thread_id: &str,
+        item: &v1::QueueItem,
+    ) -> Result<()> {
+        let item_id = rid(&item.r#ref);
+        let request = v1::EditQueueRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: uuid::Uuid::now_v7().to_string(),
+                target: Some(v1::Target {
+                    thread_id: Some(thread_id.to_owned()),
+                    entity_id: Some(item_id.clone()),
+                    ..self.env_target(store)
+                }),
+                expected_revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
+                device_id: DEVICE_ID.into(),
+            }),
+            item_id,
+            edit: Some(v1::edit_queue_request::Edit::Remove(Default::default())),
+            before_id: None,
+        };
+        receipt(store.client().edit_queue(request))
+            .await
+            .context("removing a queued akort message")?;
+        Ok(())
+    }
+
+    /// The active (latest) turn of a thread, from its transcript.
+    async fn current_turn_id(&self, store: &AkortStore, thread_id: &str) -> Result<Option<String>> {
+        let target = v1::Target {
+            thread_id: Some(thread_id.to_owned()),
+            ..self.env_target(store)
+        };
+        let rows = rpc(store.client().list_transcript(v1::ListTranscriptRequest {
+            window: self.window(target),
+            bounds: None,
+        }))
+        .await?
+        .rows;
+        Ok(rows
+            .into_iter()
+            .filter(|t| !t.turn_id.is_empty())
+            .max_by_key(|t| t.ordinal)
+            .map(|t| t.turn_id))
+    }
+
+    /// Latest owner-authored text on a thread, used to replay a task after a restart.
+    async fn last_owner_text(&self, store: &AkortStore, thread_id: &str) -> Result<Option<String>> {
+        let target = v1::Target {
+            thread_id: Some(thread_id.to_owned()),
+            ..self.env_target(store)
+        };
+        let mut rows = rpc(store.client().list_transcript(v1::ListTranscriptRequest {
+            window: self.window(target),
+            bounds: None,
+        }))
+        .await?
+        .rows;
+        rows.sort_by_key(|t| t.ordinal);
+        Ok(rows.into_iter().rev().find_map(|t| match t.body {
+            Some(v1::transcript_item::Body::Text(seg))
+                if seg.author_role
+                    == Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32) =>
+            {
+                (!seg.text.trim().is_empty()).then_some(seg.text)
+            }
+            _ => None,
+        }))
+    }
+
+    async fn find_agent(&self, agent_id: &str) -> Result<Option<AkortAgent>> {
+        self.find_agent_where(|a| a.id == agent_id).await
+    }
+
+    async fn find_agent_by_thread(&self, thread_id: &str) -> Result<Option<AkortAgent>> {
+        self.find_agent_where(|a| a.thread_id == thread_id).await
+    }
+
+    async fn find_agent_where<F>(&self, mut matches: F) -> Result<Option<AkortAgent>>
+    where
+        F: FnMut(&AkortAgent) -> bool,
+    {
+        for m in self.list_missions_raw().await? {
+            let detail = self.mission(&rid(&m.r#ref)).await?;
+            if let Some(a) = detail.agents.into_iter().find(|a| matches(a)) {
+                return Ok(Some(a));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Make sure `agent_id` is pinned to `expected` (when given), creating a fresh account if
+    /// akortd could not re-pin it (its per-account launch window never refills).
+    async fn ensure_route(
+        &self,
+        store: &AkortStore,
+        agent_id: &str,
+        expected: Option<(String, String)>,
+    ) -> Result<()> {
+        let current = self.find_agent(agent_id).await?.and_then(|a| {
+            a.harness
+                .zip(a.model)
+                .filter(|(h, m)| !h.is_empty() && !m.is_empty())
+        });
+        let desired = match expected {
+            Some(route) => Some(route),
+            None => current.clone().or_else(|| {
+                let d = self.cached_defaults();
+                let h = d.agent_harness.or(d.coordinator_harness)?;
+                let m = d
+                    .agent_model
+                    .or(d.coordinator_model)
+                    .or_else(|| catalog_models(&self.catalog(), &h).into_iter().next())?;
+                Some((h, m))
+            }),
+        };
+        let Some((harness, model)) = desired else {
+            return Ok(());
+        };
+        if current.as_ref() == Some(&(harness.clone(), model.clone())) {
+            return Ok(());
+        }
+        let route = make_route(store, &harness, &model);
+        let pin = |route: v1::RouteTarget| {
+            let store = store.clone();
+            let agent_id = agent_id.to_owned();
+            async move {
+                receipt(store.set_agent_route(
+                    &agent_id,
+                    route,
+                    v1::ContextPolicy::Keep,
+                    v1::RouteApplyTiming::NextTurn,
+                    None,
+                ))
+                .await
+            }
+        };
+        if pin(route.clone()).await.is_err() {
+            // The harness's accounts are out of launch capacity; add a fresh one to the pool.
+            self.fresh_account(store, &harness).await?;
+            pin(route).await?;
+        }
+        Ok(())
+    }
+
+    /// Start a clean turn with `text` on an agent akortd left queued or half-started.
+    ///
+    /// akortd refuses `Send` while an agent is marked running/queued, and queued items are not
+    /// drained when a turn settles. Stop → drop the stale queue → Send → Resume is the supported
+    /// path that carries a pending Send across the resume fence into a live turn.
+    async fn start_agent_turn(
+        &self,
+        store: &AkortStore,
+        agent: &AkortAgent,
+        text: &str,
+        expected_route: Option<(String, String)>,
+        fresh_first: bool,
+    ) -> Result<AkortReceipt> {
+        if fresh_first && let Some((harness, _)) = &expected_route {
+            self.fresh_account(store, harness).await?;
+        }
+        let _ = receipt(store.stop_agent(&agent.id, "")).await;
+        for item in self.queue_items(store, &agent.thread_id).await? {
+            if item.claim_id.is_none()
+                && let Err(e) = self.remove_queue_item(store, &agent.thread_id, &item).await
+            {
+                warn!(
+                    "akort agent {}: dropping stale queued message: {e:#}",
+                    agent.id
+                );
+            }
+        }
+        // Install the pin while stopped, before the Send is minted: the Send's origin fence
+        // carries the pin generation that Resume continues it onto.
+        self.ensure_route(store, &agent.id, expected_route).await?;
+        let sent = receipt(store.send_message(&agent.thread_id, text)).await?;
+        receipt(store.resume_agent(&agent.id)).await?;
+        Ok(sent)
+    }
+
+    /// Re-pin a stuck agent to a fresh account and deliver the task it never got to run.
+    pub async fn revive(&self, agent_id: &str) -> Result<AkortReceipt> {
+        let store = self.store()?;
+        let agent = self
+            .find_agent(agent_id)
+            .await?
+            .ok_or_else(|| anyhow!("unknown akort agent {agent_id}"))?;
+        let expected = match (&agent.harness, &agent.model) {
+            (Some(h), Some(m)) if !h.is_empty() && !m.is_empty() => Some((h.clone(), m.clone())),
+            _ => None,
+        };
+        let harness = expected
+            .as_ref()
+            .map(|(h, _)| h.clone())
+            .unwrap_or_else(|| {
+                let d = self.cached_defaults();
+                d.agent_harness
+                    .or(d.coordinator_harness)
+                    .unwrap_or_else(|| "claude".into())
+            });
+        self.fresh_account(&store, &harness).await?;
+        let text = match self
+            .queue_items(&store, &agent.thread_id)
+            .await?
+            .into_iter()
+            .find(|q| q.claim_id.is_none() && !q.text_preview.trim().is_empty())
+        {
+            Some(item) => item.text_preview,
+            None => self
+                .last_owner_text(&store, &agent.thread_id)
+                .await?
+                .unwrap_or_default(),
+        };
+        if text.trim().is_empty() {
+            let _ = receipt(store.stop_agent(agent_id, "")).await;
+            return receipt(store.resume_agent(agent_id)).await;
+        }
+        self.start_agent_turn(&store, &agent, &text, expected, false)
+            .await
+    }
+
+    /// Unstick agents akortd never starts: a spawned agent's task is queued and never sent,
+    /// and an account's launch window fills up and never grows back.
     ///
     /// An agent marked running/queued that has produced nothing for 20s gets its queued task
-    /// moved into its turn, a fresh account, and a restart (once per agent).
+    /// re-delivered on a fresh account (once per agent).
     async fn kick_stuck_agents(&self) -> Result<()> {
-        let store = self.store()?;
         let mut seen_now = BTreeSet::new();
         for m in self.list_missions_raw().await? {
             let busy = m.counts.as_ref().is_some_and(|c| c.running + c.queued > 0);
@@ -877,10 +1151,9 @@ impl AkortManager {
                     continue;
                 }
                 let tr = self.transcript(&a.thread_id).await?;
-                let silent = tr
-                    .items
-                    .iter()
-                    .all(|i| i.kind == "text" && i.author.as_deref() == Some("Owner"));
+                let silent = tr.items.iter().all(|i| {
+                    i.kind == "text" && matches!(i.author.as_deref(), Some("Owner" | "you"))
+                });
                 if !silent {
                     continue;
                 }
@@ -896,9 +1169,6 @@ impl AkortManager {
                 }
                 self.kicked.lock().unwrap().insert(a.id.clone());
                 info!("akort agent {} never started; reviving it", a.id);
-                if let Err(e) = self.move_queued_task(&store, &a).await {
-                    warn!("akort agent {}: {e:#}", a.id);
-                }
                 if let Err(e) = self.revive(&a.id).await {
                     warn!("reviving akort agent {}: {e:#}", a.id);
                 }
@@ -908,59 +1178,6 @@ impl AkortManager {
             .lock()
             .unwrap()
             .retain(|id, _| seen_now.contains(id));
-        Ok(())
-    }
-
-    /// The queued body is sealed to the parent agent, so the owner can't promote it; the preview
-    /// carries the task text. Take it off the queue and record it as the first turn's text
-    /// (`turn-<agent>-1`, as akortd's spawn sets it) so a restart dispatches it.
-    async fn move_queued_task(&self, store: &AkortStore, a: &AkortAgent) -> Result<()> {
-        let item = rpc(store.client().list_queue(v1::ListQueueRequest {
-            window: self.window(v1::Target {
-                thread_id: Some(a.thread_id.clone()),
-                ..self.env_target(store)
-            }),
-        }))
-        .await?
-        .rows
-        .into_iter()
-        .filter(|q| q.thread_id == a.thread_id && q.claim_id.is_none() && !q.held)
-        .min_by(|x, y| x.order_key.cmp(&y.order_key));
-        let Some(item) = item else {
-            return Ok(());
-        };
-        let text = item.text_preview.clone();
-        if text.trim().is_empty() {
-            bail!("queued task has no text");
-        }
-        let item_id = rid(&item.r#ref);
-        let remove = v1::EditQueueRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: uuid::Uuid::new_v4().to_string(),
-                target: Some(v1::Target {
-                    thread_id: Some(a.thread_id.clone()),
-                    entity_id: Some(item_id.clone()),
-                    ..self.env_target(store)
-                }),
-                expected_revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
-                device_id: DEVICE_ID.into(),
-            }),
-            item_id,
-            edit: Some(v1::edit_queue_request::Edit::Remove(Default::default())),
-            before_id: None,
-        };
-        receipt(store.client().edit_queue(remove))
-            .await
-            .context("removing the sealed queue item")?;
-        receipt(store.steer_agent(
-            &a.id,
-            &format!("turn-{}-1", a.id),
-            v1::SteerMethod::SendNow,
-            Some(text),
-            None,
-        ))
-        .await
-        .context("recording the task as the first turn")?;
         Ok(())
     }
 
@@ -998,9 +1215,11 @@ impl AkortManager {
         catalog: &ModelCatalog,
     ) -> Result<AkortOverview> {
         let status = self.status();
+        let defaults = self.route_defaults(store_db);
         if !status.connected {
             return Ok(AkortOverview {
                 status,
+                defaults,
                 ..Default::default()
             });
         }
@@ -1092,6 +1311,7 @@ impl AkortManager {
             missions,
             harnesses,
             requests,
+            defaults,
         })
     }
 
@@ -1193,6 +1413,171 @@ impl AkortManager {
         })
     }
 
+    pub async fn accounts(&self) -> Result<Vec<AkortAccount>> {
+        let store = self.store()?;
+        let snapshot = store.snapshot();
+        let rows = rpc(store.client().list_accounts(v1::ListAccountsRequest {
+            window: self.window(self.env_target(&store)),
+            harness_key: None,
+            pool_key: None,
+        }))
+        .await?
+        .rows;
+        Ok(rows
+            .into_iter()
+            .map(|a| {
+                let id = rid(&a.r#ref);
+                AkortAccount {
+                    active_pins: snapshot.pins_on(&id) as u64,
+                    status: match a
+                        .status
+                        .and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok())
+                    {
+                        Some(v1::AccountLifecycleStatus::AccountStatusDraining) => "draining",
+                        Some(v1::AccountLifecycleStatus::AccountStatusCooldown) => "cooldown",
+                        Some(v1::AccountLifecycleStatus::AccountStatusDisabled) => "disabled",
+                        Some(v1::AccountLifecycleStatus::AccountStatusDisconnected) => {
+                            "disconnected"
+                        }
+                        _ => "active",
+                    }
+                    .into(),
+                    health: a
+                        .health
+                        .and_then(|h| v1::AccountHealth::try_from(h).ok())
+                        .map(|h| {
+                            match h {
+                                v1::AccountHealth::Healthy => "healthy",
+                                v1::AccountHealth::Degraded => "degraded",
+                                v1::AccountHealth::Unhealthy => "unhealthy",
+                                v1::AccountHealth::Unknown => "unknown",
+                            }
+                            .to_owned()
+                        }),
+                    reset_at: a
+                        .resets_at
+                        .and_then(|t| DateTime::<Utc>::from_timestamp(t.seconds, 0)),
+                    measured_at: a
+                        .measured_at
+                        .and_then(|t| DateTime::<Utc>::from_timestamp(t.seconds, 0)),
+                    slots_used: a.slots_used,
+                    slots_total: a.slots_total,
+                    harness: a.harness_key,
+                    label: a.label,
+                    id,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn set_account_status(
+        &self,
+        account_id: &str,
+        req: AkortAccountStatusRequest,
+    ) -> Result<AkortReceipt> {
+        let store = self.store()?;
+        let account = self
+            .accounts()
+            .await?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| anyhow!("unknown akort account {account_id}"))?;
+        let status = match req.status.as_str() {
+            "active" => v1::AccountLifecycleStatus::AccountStatusActive,
+            "draining" => v1::AccountLifecycleStatus::AccountStatusDraining,
+            "cooldown" => v1::AccountLifecycleStatus::AccountStatusCooldown,
+            "disabled" => v1::AccountLifecycleStatus::AccountStatusDisabled,
+            "disconnected" => v1::AccountLifecycleStatus::AccountStatusDisconnected,
+            other => bail!("unknown account status {other}"),
+        };
+        let drain = match req.drain_policy.as_deref() {
+            Some("force_migrate_pins") | Some("force_migrate") => {
+                v1::AccountDrainPolicy::AccountDrainForceMigratePins
+            }
+            _ => v1::AccountDrainPolicy::AccountDrainKeepPins,
+        };
+        receipt(store.set_account_status(&account.harness, account_id, status, drain)).await
+    }
+
+    /// Route defaults presented as the fallback chain for the mobile routing screen.
+    pub fn fallback_policy(&self, db: &Store, catalog: &ModelCatalog) -> AkortFallbackPolicy {
+        let defaults = self.route_defaults(db);
+        let coord_h = defaults
+            .coordinator_harness
+            .or(defaults.agent_harness.clone())
+            .unwrap_or_else(|| "claude".into());
+        let coord_m = defaults
+            .coordinator_model
+            .or_else(|| catalog_models(catalog, &coord_h).into_iter().next());
+        let agent_h = defaults.agent_harness.unwrap_or_else(|| coord_h.clone());
+        let agent_m = defaults
+            .agent_model
+            .or_else(|| (agent_h == coord_h).then(|| coord_m.clone()).flatten())
+            .or_else(|| catalog_models(catalog, &agent_h).into_iter().next());
+        let label = |h: &str| {
+            catalog
+                .groups
+                .iter()
+                .find(|g| {
+                    let g = match g.id.as_str() {
+                        "agy" => "antigravity",
+                        "open_code" => "opencode",
+                        other => other,
+                    };
+                    g == h
+                })
+                .map(|g| g.label.clone())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| h.to_owned())
+        };
+        let entry = |id: &str, pool: &str, h: &str, m: Option<String>| AkortFallbackEntry {
+            id: id.into(),
+            harness: h.into(),
+            harness_display: label(h),
+            model: m.unwrap_or_default(),
+            effort: "default".into(),
+            pool_label: pool.into(),
+        };
+        AkortFallbackPolicy {
+            scope_label: "Route defaults".into(),
+            revision: 1,
+            entries: vec![
+                entry("coordinator", "coordinator", &coord_h, coord_m),
+                entry("agents", "agents", &agent_h, agent_m),
+            ],
+            on_macro_quota: true,
+            on_provider_outage_after_secs: None,
+            on_model_error: true,
+            on_offline_use_local: false,
+            failback_policy: "new_agents_immediately".into(),
+        }
+    }
+
+    /// Save the mobile fallback chain back into the stored route defaults.
+    pub fn set_fallback_policy(
+        &self,
+        db: &Store,
+        policy: &AkortFallbackPolicy,
+    ) -> Result<AkortFallbackPolicy> {
+        let mut defaults = self.route_defaults(db);
+        let entry_for = |pool: &str| {
+            policy
+                .entries
+                .iter()
+                .find(|e| e.pool_label == pool && !e.harness.trim().is_empty())
+        };
+        if let Some(e) = entry_for("coordinator") {
+            defaults.coordinator_harness = Some(e.harness.clone());
+            defaults.coordinator_model = clean_opt(Some(&e.model));
+        }
+        if let Some(e) = entry_for("agents") {
+            defaults.agent_harness = Some(e.harness.clone());
+            defaults.agent_model = clean_opt(Some(&e.model));
+        }
+        self.set_route_defaults(db, &defaults)?;
+        Ok(policy.clone())
+    }
+
     // ---------------------------------------------------------------- commands
 
     pub async fn create_project(
@@ -1241,14 +1626,50 @@ impl AkortManager {
         receipt(store.submit(akort_client::Command::CreateProject(request))).await
     }
 
+    async fn project_workspace_id(
+        &self,
+        store: &AkortStore,
+        project_id: &str,
+    ) -> Result<Option<String>> {
+        let rows = rpc(store.client().list_projects(v1::ListProjectsRequest {
+            window: self.window(self.env_target(store)),
+        }))
+        .await?
+        .rows;
+        Ok(rows
+            .into_iter()
+            .find(|p| rid(&p.r#ref) == project_id)
+            .and_then(|p| p.workspace_ref.map(|w| w.id))
+            .filter(|id| !id.is_empty()))
+    }
+
     pub async fn create_mission(
         &self,
         db: &Store,
         req: AkortCreateMissionRequest,
         catalog: &ModelCatalog,
     ) -> Result<AkortReceipt> {
-        let store = self.store()?;
+        let mut store = self.store()?;
         let defaults = self.route_defaults(db);
+        // A project added while akortd was busy is only in akortd's resolver after an idle restart.
+        if let Some(workspace_id) = self.project_workspace_id(&store, &req.project_id).await?
+            && !self
+                .booted_workspaces
+                .lock()
+                .unwrap()
+                .contains(&workspace_id)
+        {
+            if self.is_managed() && self.is_idle().await {
+                self.restart(db).await?;
+                store = self.store()?;
+            } else {
+                *self.restart_wanted.lock().unwrap() = true;
+                self.kick();
+                bail!(
+                    "project {workspace_id} is waiting for akortd to restart once running agents go idle; try again then"
+                );
+            }
+        }
         let (coord_h, coord_m) = pick(
             req.harness.as_deref(),
             req.model.as_deref(),
@@ -1265,8 +1686,8 @@ impl AkortManager {
             .filter(|t| !t.trim().is_empty())
             .or_else(|| (!goal.is_empty()).then(|| goal.chars().take(60).collect()))
             .or_else(|| Some("Mission".into()));
-        // akortd records a create-time goal but never starts a turn for it, so create the
-        // mission idle and deliver the goal as the coordinator's first message.
+        // akortd records a create-time goal but never sends it to the coordinator, so create the
+        // mission idle and deliver the goal as the coordinator's first turn.
         let out = receipt(store.create_mission(
             &req.project_id,
             "",
@@ -1309,19 +1730,25 @@ impl AkortManager {
             .await?;
         if !goal.is_empty() {
             let detail = self.mission(&mission_id).await?;
-            let thread = detail
+            let coordinator = detail
                 .agents
                 .first()
-                .map(|a| a.thread_id.clone())
+                .cloned()
                 .ok_or_else(|| anyhow!("mission has no coordinator"))?;
             // The tree interest must be live so the store can target the coordinator's thread.
             for _ in 0..30 {
-                if store.snapshot().agent_by_thread(&thread).is_some() {
+                if store
+                    .snapshot()
+                    .agent_by_thread(&coordinator.thread_id)
+                    .is_some()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            self.message(&thread, &goal).await?;
+            let coord_route = (route.harness_key.clone(), route.model_key.clone());
+            self.start_agent_turn(&store, &coordinator, &goal, Some(coord_route), false)
+                .await?;
         }
         Ok(out)
     }
@@ -1434,20 +1861,6 @@ impl AkortManager {
             req.model = req.model.or(d.agent_model);
         }
         let store = self.store()?;
-        let request = v1::SpawnRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: String::new(),
-                target: Some(self.agent_target(&store, &req.parent_id)),
-                expected_revision: 0,
-                device_id: DEVICE_ID.into(),
-            }),
-            parent_id: req.parent_id.clone(),
-            role_key: req.role.clone(),
-            task_text: req.task.filter(|t| !t.trim().is_empty()),
-            ..Default::default()
-        };
-        let out = receipt(store.submit(akort_client::Command::Spawn(request))).await?;
-        // Pin the child to the requested harness/model (e.g. agy, or opencode → DeepSeek).
         let explicit = req.harness.as_deref().is_some_and(|h| !h.trim().is_empty());
         let route = if explicit {
             Some(
@@ -1462,15 +1875,41 @@ impl AkortManager {
         } else {
             None
         };
-        if let (Some(child), Some(route)) = (out.result_id.clone(), route) {
-            let _ = receipt(store.set_agent_route(
-                &child,
-                route,
-                v1::ContextPolicy::Keep,
-                v1::RouteApplyTiming::Immediate,
-                None,
-            ))
-            .await;
+        let task = req.task.clone().filter(|t| !t.trim().is_empty());
+        let request = v1::SpawnRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: String::new(),
+                target: Some(self.agent_target(&store, &req.parent_id)),
+                expected_revision: 0,
+                device_id: DEVICE_ID.into(),
+            }),
+            parent_id: req.parent_id.clone(),
+            role_key: req.role.clone(),
+            task_text: task.clone(),
+            ..Default::default()
+        };
+        let out = receipt(store.submit(akort_client::Command::Spawn(request))).await?;
+        let Some(child_id) = out.result_id.clone() else {
+            return Ok(out);
+        };
+        let expected_route = route
+            .as_ref()
+            .map(|r| (r.harness_key.clone(), r.model_key.clone()));
+        // akortd queues the child's task and never sends it: start the child's first turn now.
+        let mut child = self.find_agent(&child_id).await?;
+        for _ in 0..20 {
+            if child.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            child = self.find_agent(&child_id).await?;
+        }
+        if let (Some(child), Some(text)) = (child, task)
+            && let Err(e) = self
+                .start_agent_turn(&store, &child, &text, expected_route, false)
+                .await
+        {
+            warn!("starting akort child {}: {e:#}", child.id);
         }
         Ok(out)
     }
@@ -1505,12 +1944,48 @@ impl AkortManager {
         .await
     }
 
-    /// Start a turn with `text`; if the agent is mid-turn, queue it for the next one.
-    pub async fn message(&self, thread_id: &str, text: &str) -> Result<AkortReceipt> {
+    /// Send `text` to an agent: `Send` when it is idle, a live `SendNow` steer when mid-turn,
+    /// and a fresh turn (`start_agent_turn`) if akortd left it stuck; otherwise queue it.
+    pub async fn message(&self, db: &Store, thread_id: &str, text: &str) -> Result<AkortReceipt> {
         let store = self.store()?;
         match receipt(store.send_message(thread_id, text)).await {
             Ok(r) => Ok(r),
-            Err(_) => receipt(store.queue_message(thread_id, text)).await,
+            Err(send_err) => {
+                if let Some(agent) = self.find_agent_by_thread(thread_id).await? {
+                    if let Ok(Some(turn)) = self.current_turn_id(&store, thread_id).await
+                        && let Ok(r) = receipt(store.steer_agent(
+                            &agent.id,
+                            &turn,
+                            v1::SteerMethod::SendNow,
+                            Some(text.to_owned()),
+                            None,
+                        ))
+                        .await
+                    {
+                        return Ok(r);
+                    }
+                    let expected = agent
+                        .harness
+                        .clone()
+                        .zip(agent.model.clone())
+                        .filter(|(h, m)| !h.is_empty() && !m.is_empty())
+                        .or_else(|| {
+                            let d = self.route_defaults(db);
+                            d.agent_harness
+                                .or(d.coordinator_harness)
+                                .zip(d.agent_model.or(d.coordinator_model))
+                        });
+                    if let Ok(r) = self
+                        .start_agent_turn(&store, &agent, text, expected, false)
+                        .await
+                    {
+                        return Ok(r);
+                    }
+                }
+                receipt(store.queue_message(thread_id, text))
+                    .await
+                    .map_err(|q| anyhow!("send failed ({send_err:#}); queue failed ({q:#})"))
+            }
         }
     }
 
@@ -1603,6 +2078,12 @@ async fn receipt(fut: akort_client::Rpc<v1::Receipt>) -> Result<AkortReceipt> {
         );
     }
     Ok(out)
+}
+
+fn clean_opt(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Explicit request values win; otherwise the stored defaults (as a pair).

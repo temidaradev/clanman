@@ -26,3 +26,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Clanman"
 include(":app")
+include(":akort-ui")

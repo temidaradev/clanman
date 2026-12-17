@@ -120,6 +120,9 @@ pub struct AkortOverview {
     pub missions: Vec<AkortMission>,
     pub harnesses: Vec<AkortHarness>,
     pub requests: Vec<AkortRequest>,
+    /// Stored coordinator/agent route defaults (also editable via `/akort/defaults`).
+    #[serde(default)]
+    pub defaults: AkortRouteDefaults,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -220,4 +223,56 @@ pub struct AkortRouteDefaults {
     pub coordinator_model: Option<String>,
     pub agent_harness: Option<String>,
     pub agent_model: Option<String>,
+}
+
+/// One akortd harness account (routing/accounts screen).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AkortAccount {
+    pub id: String,
+    pub harness: String,
+    pub label: String,
+    /// `active`, `draining`, `cooldown`, `disabled`, `disconnected`.
+    pub status: String,
+    pub health: Option<String>,
+    pub active_pins: u64,
+    #[serde(default)]
+    pub reset_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub slots_used: Option<u64>,
+    #[serde(default)]
+    pub slots_total: Option<u64>,
+    #[serde(default)]
+    pub measured_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AkortAccountStatusRequest {
+    pub status: String,
+    #[serde(default)]
+    pub drain_policy: Option<String>,
+}
+
+/// One row of the route defaults / fallback chain shown in the mobile routing screen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AkortFallbackEntry {
+    pub id: String,
+    pub harness: String,
+    pub harness_display: String,
+    pub model: String,
+    pub effort: String,
+    pub pool_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AkortFallbackPolicy {
+    pub scope_label: String,
+    pub revision: u64,
+    pub entries: Vec<AkortFallbackEntry>,
+    pub on_macro_quota: bool,
+    #[serde(default)]
+    pub on_provider_outage_after_secs: Option<u64>,
+    pub on_model_error: bool,
+    pub on_offline_use_local: bool,
+    /// `new_agents_immediately`, `next_turn`, `manual`.
+    pub failback_policy: String,
 }

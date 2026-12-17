@@ -358,6 +358,30 @@ impl ClanmanClient {
         .await
     }
 
+    pub async fn akort_revive_agent(&self, id: &str) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("agents/{}/revive", encode_uri_component(id)),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Start (or adopt) akortd now.
+    pub async fn akort_start(&self) -> Result<clanman_protocol::AkortStatus> {
+        self.akort_post("start", &serde_json::json!({})).await
+    }
+
+    pub async fn akort_route_defaults(&self) -> Result<clanman_protocol::AkortRouteDefaults> {
+        self.akort_get("defaults").await
+    }
+
+    pub async fn akort_set_route_defaults(
+        &self,
+        req: &clanman_protocol::AkortRouteDefaults,
+    ) -> Result<clanman_protocol::AkortRouteDefaults> {
+        self.akort_post("defaults", req).await
+    }
+
     pub async fn akort_set_route(
         &self,
         agent_id: &str,

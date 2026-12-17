@@ -378,6 +378,41 @@ impl ClanmanApp {
                             .text_color(t.text())
                             .child(label),
                     )
+                    .when(status.enabled && !status.connected, |el| {
+                        el.child(
+                            ui::button(
+                                "akort-start",
+                                Some(IconName::Play),
+                                "Start akortd",
+                                Btn::Secondary,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let rt = this.rt.clone();
+                                let client = this.client.clone();
+                                this.set_banner("Starting akortd…", false);
+                                cx.spawn(async move |this, cx| {
+                                    let res =
+                                        rt.spawn(async move { client.akort_start().await }).await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        match res {
+                                            Ok(Ok(_)) => app.set_banner("akortd started", false),
+                                            Ok(Err(e)) => {
+                                                app.set_banner(format!("akortd: {e}"), true)
+                                            }
+                                            Err(e) => {
+                                                app.set_banner(format!("Task error: {e}"), true)
+                                            }
+                                        }
+                                        app.akort_fetched_at = None;
+                                        app.maybe_refresh_akort(cx);
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                        )
+                    })
                     .child(
                         ui::button(
                             "akort-check-update",
@@ -403,6 +438,28 @@ impl ClanmanApp {
                     .text_color(t.text_muted())
                     .child(update_line),
             )
+            .when_some(self.akort.as_ref(), |el, o| {
+                let d = &o.defaults;
+                if d.coordinator_harness.is_none()
+                    && d.coordinator_model.is_none()
+                    && d.agent_harness.is_none()
+                    && d.agent_model.is_none()
+                {
+                    return el;
+                }
+                let route = |h: &Option<String>, m: &Option<String>| {
+                    let h = h.as_deref().unwrap_or("default");
+                    match m.as_deref() {
+                        Some(m) => format!("{h} · {m}"),
+                        None => h.to_owned(),
+                    }
+                };
+                el.child(div().text_xs().text_color(t.text_muted()).child(format!(
+                    "Defaults · coordinator {} · agents {}",
+                    route(&d.coordinator_harness, &d.coordinator_model),
+                    route(&d.agent_harness, &d.agent_model)
+                )))
+            })
             .when_some(
                 self.akort_error.clone().or(status.last_error.clone()),
                 |el, err| el.child(div().text_xs().text_color(t.red()).child(err)),
@@ -801,6 +858,7 @@ impl ClanmanApp {
                     .unwrap_or_default();
                 let aid = a.id.clone();
                 let aid2 = a.id.clone();
+                let aid3 = a.id.clone();
                 ui::card(&t)
                     .child(
                         div()
@@ -833,6 +891,27 @@ impl ClanmanApp {
                                                     cx,
                                                     move |c| async move {
                                                         c.akort_resume_agent(&id).await
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "akort-agent-revive",
+                                            Some(IconName::RefreshCw),
+                                            "Revive",
+                                            Btn::Ghost,
+                                            &t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let id = aid3.clone();
+                                                this.akort_command(
+                                                    "Revived",
+                                                    cx,
+                                                    move |c| async move {
+                                                        c.akort_revive_agent(&id).await
                                                     },
                                                 );
                                             }),

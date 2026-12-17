@@ -1,0 +1,34 @@
+/home/temidaradev/clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/java/dev/akort/theme/AkortTheme.kt:198: Warning: Modifier parameter should be the first optional parameter [ModifierParameter from androidx.compose.ui]
+    modifier: Modifier = Modifier
+    ~~~~~~~~
+/home/temidaradev/clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/java/dev/akort/theme/AkortTheme.kt:249: Warning: Modifier parameter should be the first optional parameter [ModifierParameter from androidx.compose.ui]
+fun PinBlockMark(size: Dp = 24.dp, modifier: Modifier = Modifier) {
+                                   ~~~~~~~~
+
+   Explanation for issues of type "ModifierParameter":
+   The first (or only) Modifier parameter in a Composable function should
+   follow the following rules:
+   - Be named modifier
+   - Have a type of Modifier
+   - Either have no default value, or have a default value of Modifier
+   - If optional, be the first optional parameter in the parameter list
+
+   Vendor: Jetpack Compose
+   Identifier: androidx.compose.ui
+   Feedback: https://issuetracker.google.com/issues/new?component=612128
+
+/home/temidaradev/clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml:20: Warning: Replace "..." with ellipsis character (…, &#8230;) ? [TypographyEllipsis]
+    <string name="composer_placeholder">Message Coordinator...</string>
+                                        ~~~~~~~~~~~~~~~~~~~~~~
+/home/temidaradev/clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml:34: Warning: Replace "..." with ellipsis character (…, &#8230;) ? [TypographyEllipsis]
+    <string name="inbox_custom_placeholder">Custom answer...</string>
+                                            ~~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "TypographyEllipsis":
+   You can replace the string "..." with a dedicated ellipsis character,
+   ellipsis character (u2026, &#8230;). This can help make the text more
+   readable.
+
+   https://en.wikipedia.org/wiki/Ellipsis
+
+0 errors, 4 warnings

@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<incidents format="6" by="lint 9.5.3" type="incidents">
+
+    <incident
+        id="ModifierParameter"
+        severity="warning"
+        message="Modifier parameter should be the first optional parameter">
+        <location
+            file="${:akort-ui*debug*MAIN*sourceProvider*0*javaDir*1}/dev/akort/theme/AkortTheme.kt"
+            line="198"
+            column="5"
+            startOffset="7275"
+            endLine="198"
+            endColumn="13"
+            endOffset="7283"/>
+    </incident>
+
+    <incident
+        id="ModifierParameter"
+        severity="warning"
+        message="Modifier parameter should be the first optional parameter">
+        <location
+            file="${:akort-ui*debug*MAIN*sourceProvider*0*javaDir*1}/dev/akort/theme/AkortTheme.kt"
+            line="249"
+            column="36"
+            startOffset="9129"
+            endLine="249"
+            endColumn="44"
+            endOffset="9137"/>
+    </incident>
+
+    <incident
+        id="TypographyEllipsis"
+        severity="warning"
+        message="Replace &quot;...&quot; with ellipsis character (…, &amp;#8230;) ?">
+        <fix-replace
+            description="Replace with …"
+            oldString="..."
+            replacement="…"
+            priority="0"/>
+        <location
+            file="${:akort-ui*debug*MAIN*sourceProvider*0*resDir*1}/values/strings.xml"
+            line="20"
+            column="41"
+            startOffset="768"
+            endLine="20"
+            endColumn="63"
+            endOffset="790"/>
+    </incident>
+
+    <incident
+        id="TypographyEllipsis"
+        severity="warning"
+        message="Replace &quot;...&quot; with ellipsis character (…, &amp;#8230;) ?">
+        <fix-replace
+            description="Replace with …"
+            oldString="..."
+            replacement="…"
+            priority="0"/>
+        <location
+            file="${:akort-ui*debug*MAIN*sourceProvider*0*resDir*1}/values/strings.xml"
+            line="34"
+            column="45"
+            startOffset="1373"
+            endLine="34"
+            endColumn="61"
+            endOffset="1389"/>
+    </incident>
+
+</incidents>

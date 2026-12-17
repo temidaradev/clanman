@@ -56,6 +56,7 @@ data class AkortAgent(
     val role: String = "",
     val state: String = "",
     val depth: Int = 0,
+    @SerialName("child_count") val childCount: Long = 0,
     val harness: String? = null,
     val model: String? = null,
 )
@@ -67,6 +68,8 @@ data class AkortModel(val key: String, val label: String = "")
 data class AkortHarness(
     val key: String,
     val label: String = "",
+    val adapter: String = "",
+    val connected: Boolean = true,
     val models: List<AkortModel> = emptyList(),
 )
 
@@ -76,9 +79,11 @@ data class AkortOption(val key: String, val label: String = "")
 @Serializable
 data class AkortRequest(
     val id: String,
+    @SerialName("mission_id") val missionId: String? = null,
     @SerialName("mission_title") val missionTitle: String? = null,
     @SerialName("agent_title") val agentTitle: String? = null,
     val kind: String = "",
+    val blocking: Boolean = false,
     val summary: String = "",
     val options: List<AkortOption> = emptyList(),
 )
@@ -90,6 +95,7 @@ data class AkortOverview(
     val missions: List<AkortMission> = emptyList(),
     val harnesses: List<AkortHarness> = emptyList(),
     val requests: List<AkortRequest> = emptyList(),
+    val defaults: AkortRouteDefaults = AkortRouteDefaults(),
 )
 
 @Serializable
@@ -101,6 +107,7 @@ data class AkortTranscriptItem(
     val kind: String = "",
     val author: String? = null,
     val text: String = "",
+    val at: String? = null,
 )
 
 @Serializable
@@ -141,4 +148,54 @@ data class AkortMessageRequest(val text: String)
 data class AkortAnswerRequest(
     @SerialName("option_key") val optionKey: String? = null,
     val approval: String? = null,
+)
+
+@Serializable
+data class AkortRouteDefaults(
+    @SerialName("coordinator_harness") val coordinatorHarness: String? = null,
+    @SerialName("coordinator_model") val coordinatorModel: String? = null,
+    @SerialName("agent_harness") val agentHarness: String? = null,
+    @SerialName("agent_model") val agentModel: String? = null,
+)
+
+@Serializable
+data class AkortRouteRequest(val harness: String, val model: String)
+
+@Serializable
+data class AkortAccount(
+    val id: String,
+    val harness: String = "",
+    val label: String = "",
+    val status: String = "active",
+    val health: String? = null,
+    @SerialName("active_pins") val activePins: Long = 0,
+    @SerialName("reset_at") val resetAt: String? = null,
+    @SerialName("slots_used") val slotsUsed: Long? = null,
+    @SerialName("slots_total") val slotsTotal: Long? = null,
+    @SerialName("measured_at") val measuredAt: String? = null,
+)
+
+@Serializable
+data class AkortAccountStatusRequest(val status: String, @SerialName("drain_policy") val drainPolicy: String? = null)
+
+@Serializable
+data class AkortFallbackEntry(
+    val id: String = "",
+    val harness: String = "",
+    @SerialName("harness_display") val harnessDisplay: String = "",
+    val model: String = "",
+    val effort: String = "default",
+    @SerialName("pool_label") val poolLabel: String = "",
+)
+
+@Serializable
+data class AkortFallbackPolicy(
+    @SerialName("scope_label") val scopeLabel: String = "",
+    val revision: Long = 1,
+    val entries: List<AkortFallbackEntry> = emptyList(),
+    @SerialName("on_macro_quota") val onMacroQuota: Boolean = true,
+    @SerialName("on_provider_outage_after_secs") val onProviderOutageAfterSecs: Long? = null,
+    @SerialName("on_model_error") val onModelError: Boolean = true,
+    @SerialName("on_offline_use_local") val onOfflineUseLocal: Boolean = false,
+    @SerialName("failback_policy") val failbackPolicy: String = "new_agents_immediately",
 )

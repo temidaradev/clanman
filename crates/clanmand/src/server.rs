@@ -117,6 +117,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/akort/status", get(akort_status))
         .route("/api/v1/akort/update", post(akort_update))
+        .route("/api/v1/akort/start", post(akort_start))
         .route("/api/v1/akort/overview", get(akort_overview))
         .route(
             "/api/v1/akort/defaults",
@@ -140,6 +141,15 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/akort/threads/{id}/messages", post(akort_message))
         .route("/api/v1/akort/requests/{id}/answer", post(akort_answer))
+        .route("/api/v1/akort/accounts", get(akort_accounts))
+        .route(
+            "/api/v1/akort/accounts/{id}/status",
+            post(akort_account_status),
+        )
+        .route(
+            "/api/v1/akort/fallback",
+            get(akort_fallback).post(akort_set_fallback),
+        )
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1768,10 +1778,13 @@ async fn akort_catalog(st: &DaemonState) -> clanman_protocol::ModelCatalog {
     if let Some((at, cat)) = cache.lock().unwrap().as_ref()
         && at.elapsed() < Duration::from_secs(60)
     {
-        return cat.clone();
+        let cat = cat.clone();
+        st.akort.set_catalog(&cat);
+        return cat;
     }
     let cat = crate::models::catalog(st).await;
     *cache.lock().unwrap() = Some((Instant::now(), cat.clone()));
+    st.akort.set_catalog(&cat);
     cat
 }
 
@@ -1793,6 +1806,10 @@ async fn akort_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
 async fn akort_update(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     st.akort.kick();
     Json(st.akort.status())
+}
+
+async fn akort_start(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    akort_json(st.akort.start_now(&st.store).await)
 }
 
 async fn akort_get_defaults(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
@@ -1894,7 +1911,7 @@ async fn akort_message(
     Path(id): Path<String>,
     Json(req): Json<clanman_protocol::AkortMessageRequest>,
 ) -> impl IntoResponse {
-    akort_json(st.akort.message(&id, &req.text).await)
+    akort_json(st.akort.message(&st.store, &id, &req.text).await)
 }
 
 async fn akort_answer(
@@ -1903,4 +1920,33 @@ async fn akort_answer(
     Json(req): Json<clanman_protocol::AkortAnswerRequest>,
 ) -> impl IntoResponse {
     akort_json(st.akort.answer(&id, req).await)
+}
+
+async fn akort_accounts(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    akort_json(st.akort.accounts().await)
+}
+
+async fn akort_account_status(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<clanman_protocol::AkortAccountStatusRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.set_account_status(&id, req).await)
+}
+
+async fn akort_fallback(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let catalog = akort_catalog(&st).await;
+    Json(st.akort.fallback_policy(&st.store, &catalog))
+}
+
+async fn akort_set_fallback(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::AkortFallbackPolicy>,
+) -> impl IntoResponse {
+    let catalog = akort_catalog(&st).await;
+    akort_json(
+        st.akort
+            .set_fallback_policy(&st.store, &req)
+            .map(|_| st.akort.fallback_policy(&st.store, &catalog)),
+    )
 }

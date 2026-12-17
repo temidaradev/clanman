@@ -1,0 +1,285 @@
+{
+    "$schema" : "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+    "version" : "2.1.0",
+    "runs" : [
+        {
+            "tool": {
+                "driver": {
+                    "name": "Android Lint",
+                    "fullName": "Android Lint (in gradle)",
+                    "version": "9.5.3",
+                    "semanticVersion": "9.5.3",
+                    "organization": "Google",
+                    "informationUri": "https://developer.android.com/studio/write/lint",
+                    "fullDescription": {
+                        "text": "Static analysis originally for Android source code but now performing general analysis"
+                    },
+                    "language": "en-US",
+                    "rules": [
+                        {
+                            "id": "ModifierParameter",
+                            "shortDescription": {
+                                "text": "Guidelines for Modifier parameters in a Composable function"
+                            },
+                            "fullDescription": {
+                                "text": "The first (or only) Modifier parameter in a Composable function should follow the following rules:\n- Be named modifier\n- Have a type of Modifier\n- Either have no default value, or have a default value of Modifier\n- If optional, be the first optional parameter in the parameter list",
+                                "markdown": "The first (or only) Modifier parameter in a Composable function should follow the following rules:\n- Be named `modifier`\n- Have a type of `Modifier`\n- Either have no default value, or have a default value of `Modifier`\n- If optional, be the first optional parameter in the parameter list"
+                            },
+                            "defaultConfiguration": {
+                                "level": "warning",
+                                "rank": 80
+                            },
+                            "properties": {
+                                "tags": [
+                                    "Correctness"
+                                ]
+                            }
+                        },
+                        {
+                            "id": "TypographyEllipsis",
+                            "shortDescription": {
+                                "text": "Ellipsis string can be replaced with ellipsis character"
+                            },
+                            "fullDescription": {
+                                "text": "You can replace the string \"...\" with a dedicated ellipsis character, ellipsis character (u2026, &#8230;). This can help make the text more readable.",
+                                "markdown": "You can replace the string \"...\" with a dedicated ellipsis character, ellipsis character (\\u2026, &#8230;). This can help make the text more readable."
+                            },
+                            "defaultConfiguration": {
+                                "level": "warning",
+                                "rank": 60
+                            },
+                            "properties": {
+                                "tags": [
+                                    "Typography",
+                                    "Usability"
+                                ]
+                            }
+                        }
+                    ]
+                }
+            },
+            "originalUriBaseIds": {
+                "%SRCROOT%": {
+                    "uri": "file:///home/temidaradev/clanman/clanman/apps/android/"
+                },
+                "USER_HOME": {
+                    "uri": "file:///home/temidaradev/clanman/clanman/apps/android/"
+                }
+            },
+            "results": [
+                {
+                    "ruleId": "ModifierParameter",
+                    "ruleIndex": 0,
+                    "message": {
+                        "text": "Modifier parameter should be the first optional parameter"
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uriBaseId": "USER_HOME",
+                                    "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/java/dev/akort/theme/AkortTheme.kt"
+                                },
+                                "region": {
+                                    "startLine": 198,
+                                    "startColumn": 5,
+                                    "endLine": 198,
+                                    "endColumn": 13,
+                                    "charOffset": 7275,
+                                    "charLength": 8,
+                                    "snippet": {
+                                        "text": "modifier"
+                                    }
+                                },
+                                "contextRegion": {
+                                    "startLine": 196,
+                                    "endLine": 201,
+                                    "snippet": {
+                                        "text": "    state: AgentState,\n    overlay: ReconnectingOverlay? = null,\n    modifier: Modifier = Modifier\n) {\n    Row(\n"
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "partialFingerprints": {
+                        "sourceContext/v1": "ce74e9adff24f9f7"
+                    }
+                },
+                {
+                    "ruleId": "ModifierParameter",
+                    "ruleIndex": 0,
+                    "message": {
+                        "text": "Modifier parameter should be the first optional parameter"
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uriBaseId": "USER_HOME",
+                                    "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/java/dev/akort/theme/AkortTheme.kt"
+                                },
+                                "region": {
+                                    "startLine": 249,
+                                    "startColumn": 36,
+                                    "endLine": 249,
+                                    "endColumn": 44,
+                                    "charOffset": 9129,
+                                    "charLength": 8,
+                                    "snippet": {
+                                        "text": "modifier"
+                                    }
+                                },
+                                "contextRegion": {
+                                    "startLine": 247,
+                                    "endLine": 252,
+                                    "snippet": {
+                                        "text": "\n@Composable\nfun PinBlockMark(size: Dp = 24.dp, modifier: Modifier = Modifier) {\n    Canvas(modifier = modifier.size(size)) {\n        val scale = minOf(this.size.width, this.size.height) / 64f\n"
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "partialFingerprints": {
+                        "sourceContext/v1": "faba36d37e89611c"
+                    }
+                },
+                {
+                    "ruleId": "TypographyEllipsis",
+                    "ruleIndex": 1,
+                    "message": {
+                        "text": "Replace \"...\" with ellipsis character (…, &#8230;) ?"
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uriBaseId": "USER_HOME",
+                                    "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml"
+                                },
+                                "region": {
+                                    "startLine": 20,
+                                    "startColumn": 41,
+                                    "endLine": 20,
+                                    "endColumn": 63,
+                                    "charOffset": 768,
+                                    "charLength": 22,
+                                    "snippet": {
+                                        "text": "Message Coordinator..."
+                                    }
+                                },
+                                "contextRegion": {
+                                    "startLine": 18,
+                                    "endLine": 23,
+                                    "snippet": {
+                                        "text": "    <string name=\"thread_jump_errors\">Errors</string>\n\n    <string name=\"composer_placeholder\">Message Coordinator...</string>\n    <string name=\"composer_queue\">Queue</string>\n    <string name=\"composer_queue_offline\">Queue offline</string>\n"
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "fixes": [
+                        {
+                            "description": {
+                                "text": "Replace with …"
+                            },
+                            "artifactChanges": [
+                                {
+                                    "artifactLocation": {
+                                        "uriBaseId": "USER_HOME",
+                                        "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml"
+                                    },
+                                    "replacements": [
+                                        {
+                                            "deletedRegion": {
+                                                "startLine": 20,
+                                                "startColumn": 60,
+                                                "charOffset": 787,
+                                                "endLine": 20,
+                                                "endColumn": 63,
+                                                "charLength": 3
+                                            },
+                                            "insertedContent": {
+                                                "text": "…"
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ],
+                    "partialFingerprints": {
+                        "sourceContext/v1": "db5a93b07a515335"
+                    }
+                },
+                {
+                    "ruleId": "TypographyEllipsis",
+                    "ruleIndex": 1,
+                    "message": {
+                        "text": "Replace \"...\" with ellipsis character (…, &#8230;) ?"
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uriBaseId": "USER_HOME",
+                                    "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml"
+                                },
+                                "region": {
+                                    "startLine": 34,
+                                    "startColumn": 45,
+                                    "endLine": 34,
+                                    "endColumn": 61,
+                                    "charOffset": 1373,
+                                    "charLength": 16,
+                                    "snippet": {
+                                        "text": "Custom answer..."
+                                    }
+                                },
+                                "contextRegion": {
+                                    "startLine": 32,
+                                    "endLine": 37,
+                                    "snippet": {
+                                        "text": "    <string name=\"inbox_filter_blocking\">Blocking</string>\n    <string name=\"inbox_filter_other\">Other</string>\n    <string name=\"inbox_custom_placeholder\">Custom answer...</string>\n    <string name=\"inbox_send_answer\">Send answer</string>\n    <string name=\"inbox_copy_unsent\">Copy unsent reply</string>\n"
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "fixes": [
+                        {
+                            "description": {
+                                "text": "Replace with …"
+                            },
+                            "artifactChanges": [
+                                {
+                                    "artifactLocation": {
+                                        "uriBaseId": "USER_HOME",
+                                        "uri": "clanman/clanman/third_party/akort/apps/mobile-android/app/src/main/res/values/strings.xml"
+                                    },
+                                    "replacements": [
+                                        {
+                                            "deletedRegion": {
+                                                "startLine": 34,
+                                                "startColumn": 58,
+                                                "charOffset": 1386,
+                                                "endLine": 34,
+                                                "endColumn": 61,
+                                                "charLength": 3
+                                            },
+                                            "insertedContent": {
+                                                "text": "…"
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ],
+                    "partialFingerprints": {
+                        "sourceContext/v1": "daecbb7df6f3933a"
+                    }
+                }
+            ]
+        }
+    ]
+}

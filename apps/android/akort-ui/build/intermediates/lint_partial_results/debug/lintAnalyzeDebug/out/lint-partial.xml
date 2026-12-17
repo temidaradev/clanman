@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<incidents format="6" by="lint 9.5.3" type="partial_results">
+    <map id="UnusedResources">
+        <location id="R.string.app_name"
+            file="${:akort-ui*debug*MAIN*sourceProvider*0*resDir*1}/values/strings.xml"
+            line="3"
+            column="13"
+            startOffset="63"
+            endLine="3"
+            endColumn="28"
+            endOffset="78"/>
+        <entry
+            name="model"
+            string="string[app_name(D),tab_missions(U),tab_tree(U),tab_needs_you(U),tab_settings(U),common_cancel(U),common_save(U),missions_title(U),missions_new(U),missions_search(U),thread_jump_latest(U),thread_jump_decisions(U),thread_jump_errors(U),composer_placeholder(U),composer_queue(U),composer_queue_offline(U),composer_steer(U),composer_stop(U),recovery_resume_all(U),tree_root(U),tree_sheet_thread(U),inbox_filter_all(U),inbox_filter_blocking(U),inbox_filter_other(U),inbox_custom_placeholder(U),inbox_send_answer(U),inbox_copy_unsent(U),inbox_copied(U),settings_routing_accounts(U),settings_routing_accounts_subtitle(U),settings_environments(U),settings_pair_machine(U),settings_pair_manual_title(U),settings_pair_manual_hint(U),settings_pair_confirm(U),settings_revoke_device(U),settings_capability_matrix(U),accounts_title(U),accounts_search(U),accounts_pools_title(U),accounts_drain(U),accounts_disconnect(U),accounts_force_migrate(U),accounts_force_migrate_title(U),accounts_force_migrate_confirm(U),accounts_reconnect(U),accounts_fallback_chain(U),accounts_failback_policy(U)];;;;"/>
+    </map>
+
+</incidents>

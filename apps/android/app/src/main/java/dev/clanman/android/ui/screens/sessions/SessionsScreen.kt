@@ -648,11 +648,15 @@ private fun MachineHeader(
             if (count > 0) Text("$count", color = c.textFaint, fontSize = 11.sp)
         }
         if (error != null) {
-            Row(Modifier.padding(start = 24.dp, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(start = 24.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.WifiOff, null, tint = c.textFaint, modifier = Modifier.size(12.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(error, color = c.textFaint, style = ClanType.meta, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                TextButton(onClick = onRetry) { Text("Retry", color = c.accent, fontSize = 12.sp) }
+                Text(error, color = c.textFaint, style = ClanType.meta, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = onRetry,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp),
+                ) { Text("Retry", color = c.accent, fontSize = 12.sp) }
             }
         }
     }

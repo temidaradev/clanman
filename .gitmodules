@@ -1,0 +1,4 @@
+[submodule "third_party/akort"]
+	path = third_party/akort
+	url = https://github.com/temidaradev/akort
+	branch = clanman-ui
