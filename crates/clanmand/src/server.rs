@@ -132,6 +132,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/akort/agents/spawn", post(akort_spawn))
         .route("/api/v1/akort/agents/{id}/stop", post(akort_stop_agent))
         .route("/api/v1/akort/agents/{id}/resume", post(akort_resume_agent))
+        .route("/api/v1/akort/agents/{id}/revive", post(akort_revive_agent))
         .route("/api/v1/akort/agents/{id}/route", post(akort_route))
         .route(
             "/api/v1/akort/threads/{id}/transcript",
@@ -1863,6 +1864,13 @@ async fn akort_resume_agent(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     akort_json(st.akort.resume_agent(&id).await)
+}
+
+async fn akort_revive_agent(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    akort_json(st.akort.revive(&id).await)
 }
 
 async fn akort_route(

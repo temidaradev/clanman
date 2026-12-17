@@ -64,6 +64,9 @@ pub struct AkortManager {
     harnesses_synced: Mutex<bool>,
     /// CLIProxyAPI `(base_url, api_key)`: akortd's Claude workers reach models through it.
     claude_proxy: Mutex<Option<(String, String)>>,
+    /// Agents already nudged into their first turn (see `kick_stuck_agents`).
+    kicked: Mutex<BTreeSet<String>>,
+    stuck_since: Mutex<BTreeMap<String, std::time::Instant>>,
     lifecycle: tokio::sync::Mutex<()>,
     wake: Notify,
 }
@@ -117,6 +120,8 @@ impl AkortManager {
             failed_rev: Mutex::new(None),
             harnesses_synced: Mutex::new(false),
             claude_proxy: Mutex::new(None),
+            kicked: Mutex::new(BTreeSet::new()),
+            stuck_since: Mutex::new(BTreeMap::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         }
@@ -178,6 +183,15 @@ impl AkortManager {
             return;
         }
         let _ = std::fs::create_dir_all(&self.state_dir);
+        let kicker = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if let Err(e) = kicker.kick_stuck_agents().await {
+                    tracing::debug!("akort kicker: {e:#}");
+                }
+            }
+        });
         loop {
             if let Err(e) = self.tick(&store).await {
                 warn!("akortd supervisor: {e:#}");
@@ -421,12 +435,14 @@ impl AkortManager {
             ),
             _ => String::new(),
         };
-        // Claude Code's own Agent-tool subagents follow the agent route's model too.
+        // Claude Code's own Agent-tool subagents follow the agent route's model too, and akortd
+        // launches Claude headless without granting its own `akort.*` MCP tools, so a coordinator
+        // couldn't delegate (`--allowedTools` is variadic, hence appended after akortd's args).
         let subagent = subagent_model
             .map(|m| format!("export CLAUDE_CODE_SUBAGENT_MODEL='{m}'\n"))
             .unwrap_or_default();
         let script = format!(
-            "#!/bin/sh\nunset ANTHROPIC_API_KEY\nexport ANTHROPIC_BASE_URL='{base}'\nexport ANTHROPIC_AUTH_TOKEN='{key}'\n{subagent}{relay}exec '{real_s}' \"$@\"\n"
+            "#!/bin/sh\nunset ANTHROPIC_API_KEY\nexport ANTHROPIC_BASE_URL='{base}'\nexport ANTHROPIC_AUTH_TOKEN='{key}'\n{subagent}{relay}exec '{real_s}' \"$@\" --allowedTools mcp__akort\n"
         );
         let dir = self.root.join("bin");
         std::fs::create_dir_all(&dir)?;
@@ -799,6 +815,153 @@ impl AkortManager {
             .get_kv(WORKSPACES_KV)
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// Connect a fresh account into `<harness>-default`. akortd's per-account launch window
+    /// (`aimd_window`) never grows back in production, so after a handful of launches (or a
+    /// burst of failed retries) every pin/launch on the old account is refused (`GateBlocked`).
+    async fn fresh_account(&self, store: &AkortStore, harness: &str) -> Result<String> {
+        let key = format!(
+            "{harness}-local-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let request = v1::ConnectAccountRequest {
+            meta: Some(self.meta(self.env_target(store))),
+            host_profile_ref: Some(v1::Ref {
+                kind: harness.to_owned(),
+                id: key.clone(),
+                revision: 0,
+                environment_id: store.scope().environment_id.clone(),
+            }),
+        };
+        receipt(store.submit(akort_client::Command::ConnectAccount(request))).await?;
+        info!("connected fresh akort account {key}");
+        Ok(key)
+    }
+
+    /// Re-pin a stuck agent through a fresh account and restart its turn (stop + resume).
+    pub async fn revive(&self, agent_id: &str) -> Result<AkortReceipt> {
+        let store = self.store()?;
+        let harness = store
+            .snapshot()
+            .pins
+            .get(agent_id)
+            .and_then(|p| p.route.as_ref().map(|r| r.harness_key.clone()))
+            .unwrap_or_else(|| "claude".into());
+        self.fresh_account(&store, &harness).await?;
+        let _ = receipt(store.stop_agent(agent_id, "")).await;
+        let _ = receipt(store.resume_agent(agent_id)).await;
+        // Relaunch the session so the pending turn is actually dispatched.
+        receipt(store.restart_agent(agent_id, v1::ContextPolicy::Keep)).await
+    }
+
+    /// Unstick agents akortd never starts. Seen with akort `main`:
+    /// - a spawned agent's task is queued sealed to its parent and nothing dispatches it;
+    /// - an account's launch window fills up and never grows back, so new agents get no pin.
+    ///
+    /// An agent marked running/queued that has produced nothing for 20s gets its queued task
+    /// moved into its turn, a fresh account, and a restart (once per agent).
+    async fn kick_stuck_agents(&self) -> Result<()> {
+        let store = self.store()?;
+        let mut seen_now = BTreeSet::new();
+        for m in self.list_missions_raw().await? {
+            let busy = m.counts.as_ref().is_some_and(|c| c.running + c.queued > 0);
+            if m.archived || !busy {
+                continue;
+            }
+            let detail = self.mission(&rid(&m.r#ref)).await?;
+            for a in detail.agents {
+                if !matches!(a.state.as_str(), "running" | "queued")
+                    || self.kicked.lock().unwrap().contains(&a.id)
+                {
+                    continue;
+                }
+                let tr = self.transcript(&a.thread_id).await?;
+                let silent = tr
+                    .items
+                    .iter()
+                    .all(|i| i.kind == "text" && i.author.as_deref() == Some("Owner"));
+                if !silent {
+                    continue;
+                }
+                seen_now.insert(a.id.clone());
+                let first = *self
+                    .stuck_since
+                    .lock()
+                    .unwrap()
+                    .entry(a.id.clone())
+                    .or_insert_with(std::time::Instant::now);
+                if first.elapsed() < Duration::from_secs(20) {
+                    continue;
+                }
+                self.kicked.lock().unwrap().insert(a.id.clone());
+                info!("akort agent {} never started; reviving it", a.id);
+                if let Err(e) = self.move_queued_task(&store, &a).await {
+                    warn!("akort agent {}: {e:#}", a.id);
+                }
+                if let Err(e) = self.revive(&a.id).await {
+                    warn!("reviving akort agent {}: {e:#}", a.id);
+                }
+            }
+        }
+        self.stuck_since
+            .lock()
+            .unwrap()
+            .retain(|id, _| seen_now.contains(id));
+        Ok(())
+    }
+
+    /// The queued body is sealed to the parent agent, so the owner can't promote it; the preview
+    /// carries the task text. Take it off the queue and record it as the first turn's text
+    /// (`turn-<agent>-1`, as akortd's spawn sets it) so a restart dispatches it.
+    async fn move_queued_task(&self, store: &AkortStore, a: &AkortAgent) -> Result<()> {
+        let item = rpc(store.client().list_queue(v1::ListQueueRequest {
+            window: self.window(v1::Target {
+                thread_id: Some(a.thread_id.clone()),
+                ..self.env_target(store)
+            }),
+        }))
+        .await?
+        .rows
+        .into_iter()
+        .filter(|q| q.thread_id == a.thread_id && q.claim_id.is_none() && !q.held)
+        .min_by(|x, y| x.order_key.cmp(&y.order_key));
+        let Some(item) = item else {
+            return Ok(());
+        };
+        let text = item.text_preview.clone();
+        if text.trim().is_empty() {
+            bail!("queued task has no text");
+        }
+        let item_id = rid(&item.r#ref);
+        let remove = v1::EditQueueRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: uuid::Uuid::new_v4().to_string(),
+                target: Some(v1::Target {
+                    thread_id: Some(a.thread_id.clone()),
+                    entity_id: Some(item_id.clone()),
+                    ..self.env_target(store)
+                }),
+                expected_revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
+                device_id: DEVICE_ID.into(),
+            }),
+            item_id,
+            edit: Some(v1::edit_queue_request::Edit::Remove(Default::default())),
+            before_id: None,
+        };
+        receipt(store.client().edit_queue(remove))
+            .await
+            .context("removing the sealed queue item")?;
+        receipt(store.steer_agent(
+            &a.id,
+            &format!("turn-{}-1", a.id),
+            v1::SteerMethod::SendNow,
+            Some(text),
+            None,
+        ))
+        .await
+        .context("recording the task as the first turn")?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- reads
