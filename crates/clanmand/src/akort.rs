@@ -14,6 +14,7 @@ use clanman_protocol::{
     AkortOption, AkortOverview, AkortProject, AkortReceipt, AkortRequest, AkortRouteRequest,
     AkortSpawnRequest, AkortStatus, AkortTranscript, AkortTranscriptItem,
 };
+use clanman_protocol::{AkortRouteDefaults, ModelCatalog};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,6 +32,8 @@ const OWNER: &str = "owner";
 /// akortd trusts exactly one local owner device on its socket (see akort `DaemonConfig`).
 const DEVICE_ID: &str = "desktop-local";
 const WORKSPACES_KV: &str = "akort_workspaces";
+/// [`AkortRouteDefaults`] JSON: coordinator + agent routes used when a request names none.
+const DEFAULTS_KV: &str = "akort_route_defaults";
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// akort adapter key → the CLI it runs. Installed ones are registered with akortd as harnesses.
 const ADAPTERS: &[(&str, &str)] = &[
@@ -59,6 +62,8 @@ pub struct AkortManager {
     failed_rev: Mutex<Option<String>>,
     /// Installed harness CLIs were registered on the current connection.
     harnesses_synced: Mutex<bool>,
+    /// CLIProxyAPI `(base_url, api_key)`: akortd's Claude workers reach models through it.
+    claude_proxy: Mutex<Option<(String, String)>>,
     lifecycle: tokio::sync::Mutex<()>,
     wake: Notify,
 }
@@ -111,9 +116,34 @@ impl AkortManager {
             restart_wanted: Mutex::new(false),
             failed_rev: Mutex::new(None),
             harnesses_synced: Mutex::new(false),
+            claude_proxy: Mutex::new(None),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
         }
+    }
+
+    /// Route akortd's Claude workers through CLIProxyAPI (applied on akortd's next start).
+    pub fn set_claude_proxy(&self, base_url: &str, api_key: &str) {
+        let (base, key) = (base_url.trim().trim_end_matches('/'), api_key.trim());
+        let next = (!base.is_empty() && !key.is_empty()).then(|| (base.to_owned(), key.to_owned()));
+        let mut cur = self.claude_proxy.lock().unwrap();
+        if *cur != next {
+            *cur = next;
+            *self.restart_wanted.lock().unwrap() = true;
+        }
+    }
+
+    pub fn route_defaults(&self, db: &Store) -> AkortRouteDefaults {
+        db.get_kv(DEFAULTS_KV)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_route_defaults(&self, db: &Store, d: &AkortRouteDefaults) -> Result<()> {
+        db.set_kv(DEFAULTS_KV, &serde_json::to_string(d)?)?;
+        // The Claude wrapper bakes in the subagent model: rebuild it on the next idle restart.
+        *self.restart_wanted.lock().unwrap() = true;
+        Ok(())
     }
 
     pub fn status(&self) -> AkortStatus {
@@ -343,6 +373,114 @@ impl AkortManager {
         }
     }
 
+    /// A `claude` that talks to CLIProxyAPI. Workers run in a sandbox with a scrubbed
+    /// environment that only mounts `/nix/store` read-only, so the wrapper goes there when nix
+    /// is available (else next to akortd's data, which works for uncontained workers).
+    fn claude_wrapper(
+        &self,
+        real: &Path,
+        base: &str,
+        key: &str,
+        subagent_model: Option<&str>,
+    ) -> Result<PathBuf> {
+        let subagent_model = subagent_model.map(str::trim).filter(|m| !m.is_empty());
+        let socat = self.socat();
+        let target = proxy_socket_addr(base);
+        let path = base
+            .split_once("://")
+            .map_or(base, |(_, r)| r)
+            .split_once('/')
+            .map(|(_, p)| format!("/{p}"))
+            .unwrap_or_default();
+        let real_s = real.display().to_string();
+        let socat_s = socat
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if [
+            base,
+            key,
+            &real_s,
+            &socat_s,
+            &path,
+            subagent_model.unwrap_or(""),
+        ]
+        .iter()
+        .any(|v| v.contains('\''))
+        {
+            bail!("unexpected quote in CLIProxyAPI settings");
+        }
+        // akortd's sandbox only tunnels HTTPS (`CONNECT`) through its egress proxy, so a plain
+        // `http://` CLIProxyAPI is relayed: socat listens on the sandbox's loopback and tunnels
+        // each connection to CLIProxyAPI with CONNECT through `$HTTPS_PROXY`.
+        let relay = match (&socat, target) {
+            (Some(_), Some(addr)) if base.starts_with("http://") => format!(
+                "if [ -n \"$HTTPS_PROXY\" ]; then\n  p=${{HTTPS_PROXY#*://}}; p=${{p%%/*}}\n  '{socat_s}' TCP-LISTEN:18317,bind=127.0.0.1,reuseaddr,fork PROXY:${{p%:*}}:{ip}:{port},proxyport=${{p##*:}} >/dev/null 2>&1 &\n  sleep 0.3\n  export ANTHROPIC_BASE_URL='http://127.0.0.1:18317{path}'\n  export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost\nfi\n",
+                ip = addr.ip(),
+                port = addr.port(),
+            ),
+            _ => String::new(),
+        };
+        // Claude Code's own Agent-tool subagents follow the agent route's model too.
+        let subagent = subagent_model
+            .map(|m| format!("export CLAUDE_CODE_SUBAGENT_MODEL='{m}'\n"))
+            .unwrap_or_default();
+        let script = format!(
+            "#!/bin/sh\nunset ANTHROPIC_API_KEY\nexport ANTHROPIC_BASE_URL='{base}'\nexport ANTHROPIC_AUTH_TOKEN='{key}'\n{subagent}{relay}exec '{real_s}' \"$@\"\n"
+        );
+        let dir = self.root.join("bin");
+        std::fs::create_dir_all(&dir)?;
+        let local = dir.join("claude");
+        std::fs::write(&local, &script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if crate::harness::resolve_binary("nix-store").is_some() {
+            let out = std::process::Command::new("nix-store")
+                .arg("--add")
+                .arg(&local)
+                .output()?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !p.is_empty() {
+                    return Ok(PathBuf::from(p));
+                }
+            }
+        }
+        Ok(local)
+    }
+
+    /// A socat binary visible inside akortd's sandbox (`/nix/store`), for the CLIProxyAPI relay.
+    fn socat(&self) -> Option<PathBuf> {
+        let in_store = |p: PathBuf| {
+            let p = std::fs::canonicalize(&p).unwrap_or(p);
+            p.starts_with("/nix/store").then_some(p)
+        };
+        if let Some(p) = crate::harness::resolve_binary("socat").and_then(in_store) {
+            return Some(p);
+        }
+        crate::harness::resolve_binary("nix")?;
+        let out = std::process::Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "--no-link",
+                "--print-out-paths",
+                "nixpkgs#socat",
+            ])
+            .output()
+            .ok()?;
+        let dir = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .lines()
+            .last()?
+            .to_owned();
+        in_store(PathBuf::from(dir).join("bin/socat"))
+    }
+
     fn binary(&self) -> Option<(PathBuf, Option<String>)> {
         if let Some(bin) = &self.external_bin {
             return Some((bin.clone(), None));
@@ -381,11 +519,35 @@ impl AkortManager {
         for (id, dir) in self.workspaces(store) {
             cmd.arg("--workspace").arg(format!("{id}={dir}"));
         }
+        let proxy = self.claude_proxy.lock().unwrap().clone();
         for (adapter, cli) in ADAPTERS {
-            if let Some(path) = crate::harness::resolve_binary(cli) {
-                cmd.arg("--adapter-bin")
-                    .arg(format!("{adapter}={}", path.display()));
-            }
+            let Some(path) = crate::harness::resolve_binary(cli) else {
+                continue;
+            };
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let bin = match (&proxy, *adapter) {
+                (Some((base, key)), "claude") => match self.claude_wrapper(
+                    &path,
+                    base,
+                    key,
+                    self.route_defaults(store).agent_model.as_deref(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        warn!("claude CLIProxyAPI wrapper: {e:#}");
+                        path
+                    }
+                },
+                _ => path,
+            };
+            cmd.arg("--adapter-bin")
+                .arg(format!("{adapter}={}", bin.display()));
+        }
+        if let Some((base, _)) = &proxy
+            && let Some(addr) = proxy_socket_addr(base)
+        {
+            // Let sandboxed workers reach a CLIProxyAPI on a private/LAN address.
+            cmd.arg("--egress-trusted").arg(addr.to_string());
         }
         if let Some(bridge) = bin.parent().map(|d| d.join("akort-mcp-bridge"))
             && bridge.is_file()
@@ -667,7 +829,11 @@ impl AkortManager {
         Ok(rpc(store.client().list_missions(req)).await?.rows)
     }
 
-    pub async fn overview(&self, store_db: &Store) -> Result<AkortOverview> {
+    pub async fn overview(
+        &self,
+        store_db: &Store,
+        catalog: &ModelCatalog,
+    ) -> Result<AkortOverview> {
         let status = self.status();
         if !status.connected {
             return Ok(AkortOverview {
@@ -720,18 +886,30 @@ impl AkortManager {
             .rows
             .into_iter()
             .map(|h| AkortHarness {
-                models: models
-                    .iter()
-                    .filter(|m| m.harness_key == h.harness_key)
-                    .map(|m| AkortModel {
-                        key: m.model_key.clone(),
-                        label: if m.label.is_empty() {
-                            m.model_key.clone()
-                        } else {
-                            m.label.clone()
-                        },
-                    })
-                    .collect(),
+                models: {
+                    let mut list: Vec<AkortModel> = models
+                        .iter()
+                        .filter(|m| m.harness_key == h.harness_key)
+                        .map(|m| AkortModel {
+                            key: m.model_key.clone(),
+                            label: if m.label.is_empty() {
+                                m.model_key.clone()
+                            } else {
+                                m.label.clone()
+                            },
+                        })
+                        .collect();
+                    // akortd doesn't discover models yet: offer clanman's catalog for the harness.
+                    for m in catalog_models(catalog, &h.adapter_key) {
+                        if !list.iter().any(|x| x.key == m) {
+                            list.push(AkortModel {
+                                label: m.clone(),
+                                key: m,
+                            });
+                        }
+                    }
+                    list
+                },
                 connected: h.connection != Some(v1::HarnessConnection::Disabled as i32),
                 key: h.harness_key,
                 label: h.label,
@@ -900,17 +1078,35 @@ impl AkortManager {
         receipt(store.submit(akort_client::Command::CreateProject(request))).await
     }
 
-    pub async fn create_mission(&self, req: AkortCreateMissionRequest) -> Result<AkortReceipt> {
+    pub async fn create_mission(
+        &self,
+        db: &Store,
+        req: AkortCreateMissionRequest,
+        catalog: &ModelCatalog,
+    ) -> Result<AkortReceipt> {
         let store = self.store()?;
-        let route = route_target(&store, req.harness.as_deref(), req.model.as_deref());
-        let goal = req.goal.trim();
+        let defaults = self.route_defaults(db);
+        let (coord_h, coord_m) = pick(
+            req.harness.as_deref(),
+            req.model.as_deref(),
+            defaults.coordinator_harness.as_deref(),
+            defaults.coordinator_model.as_deref(),
+        );
+        let route = self
+            .resolve_route(&store, catalog, coord_h, coord_m)
+            .await?;
+        let goal = req.goal.trim().to_owned();
         let title = req
             .title
+            .clone()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| (!goal.is_empty()).then(|| goal.chars().take(60).collect()));
-        receipt(store.create_mission(
+            .or_else(|| (!goal.is_empty()).then(|| goal.chars().take(60).collect()))
+            .or_else(|| Some("Mission".into()));
+        // akortd records a create-time goal but never starts a turn for it, so create the
+        // mission idle and deliver the goal as the coordinator's first message.
+        let out = receipt(store.create_mission(
             &req.project_id,
-            goal,
+            "",
             title,
             if req.full_access {
                 v1::RuntimeMode::FullAccess
@@ -923,12 +1119,157 @@ impl AkortManager {
             } else {
                 v1::WorktreePolicy::SharedCheckout
             },
-            route,
+            Some(route.clone()),
         ))
-        .await
+        .await?;
+        let Some(mission_id) = out.result_id.clone() else {
+            return Ok(out);
+        };
+        let (agent_h, agent_m) = pick(
+            req.agent_harness.as_deref(),
+            req.agent_model.as_deref(),
+            defaults.agent_harness.as_deref(),
+            defaults.agent_model.as_deref(),
+        );
+        let agent_route = if agent_h.is_some() || agent_m.is_some() {
+            self.resolve_route(
+                &store,
+                catalog,
+                agent_h.or(Some(route.harness_key.as_str())),
+                agent_m,
+            )
+            .await?
+        } else {
+            route.clone()
+        };
+        self.set_mission_policy(&store, catalog, &mission_id, agent_route)
+            .await?;
+        if !goal.is_empty() {
+            let detail = self.mission(&mission_id).await?;
+            let thread = detail
+                .agents
+                .first()
+                .map(|a| a.thread_id.clone())
+                .ok_or_else(|| anyhow!("mission has no coordinator"))?;
+            // The tree interest must be live so the store can target the coordinator's thread.
+            for _ in 0..30 {
+                if store.snapshot().agent_by_thread(&thread).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            self.message(&thread, &goal).await?;
+        }
+        Ok(out)
     }
 
-    pub async fn spawn(&self, req: AkortSpawnRequest) -> Result<AkortReceipt> {
+    /// Route every agent of `mission_id` that has no explicit route: `primary` first, then the
+    /// other installed harnesses, so akort's cross-family gates (e.g. reviewers) find a route.
+    async fn set_mission_policy(
+        &self,
+        store: &AkortStore,
+        catalog: &ModelCatalog,
+        mission_id: &str,
+        primary: v1::RouteTarget,
+    ) -> Result<()> {
+        let mut entries = Vec::new();
+        for (i, harness) in self
+            .registered_harnesses(store)
+            .await?
+            .into_iter()
+            .filter(|h| *h != primary.harness_key)
+            .enumerate()
+        {
+            let Some(model) = catalog_models(catalog, &harness).into_iter().next() else {
+                continue;
+            };
+            entries.push(v1::FallbackEntry {
+                ordinal: i as u64 + 1,
+                route: Some(make_route(store, &harness, &model)),
+                trigger_override: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    on_model_error: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let policy = v1::FallbackPolicy {
+            scope: Some(v1::fallback_policy::Scope::MissionId(mission_id.to_owned())),
+            primary: Some(primary),
+            trigger: Some(v1::FallbackTrigger {
+                on_macro_quota: true,
+                on_model_error: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        receipt(store.set_fallback_policy(policy, entries)).await?;
+        Ok(())
+    }
+
+    /// Installed akort harness keys, most preferred first.
+    async fn registered_harnesses(&self, store: &AkortStore) -> Result<Vec<String>> {
+        let rows = rpc(store.client().list_harnesses(v1::ListHarnessesRequest {
+            window: self.window(self.env_target(store)),
+        }))
+        .await?
+        .rows;
+        let mut keys: Vec<String> = ADAPTERS
+            .iter()
+            .filter_map(|(adapter, _)| {
+                rows.iter()
+                    .find(|h| h.adapter_key == *adapter)
+                    .map(|h| h.harness_key.clone())
+            })
+            .collect();
+        for h in rows {
+            if !keys.contains(&h.harness_key) {
+                keys.push(h.harness_key);
+            }
+        }
+        Ok(keys)
+    }
+
+    /// A concrete route: akortd only runs agents pinned to harness + model + pool. Missing
+    /// harness = first installed one (Claude first); missing model = clanman's catalog default.
+    async fn resolve_route(
+        &self,
+        store: &AkortStore,
+        catalog: &ModelCatalog,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<v1::RouteTarget> {
+        let harness = match harness.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => h.to_owned(),
+            None => self
+                .registered_harnesses(store)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("no harness is registered with akortd (install claude, codex, opencode or agy)"))?,
+        };
+        let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => m.to_owned(),
+            None => catalog_models(catalog, &harness)
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("pick a model for {harness}"))?,
+        };
+        Ok(make_route(store, &harness, &model))
+    }
+
+    pub async fn spawn(
+        &self,
+        db: &Store,
+        mut req: AkortSpawnRequest,
+        catalog: &ModelCatalog,
+    ) -> Result<AkortReceipt> {
+        if req.harness.as_deref().is_none_or(|h| h.trim().is_empty()) {
+            let d = self.route_defaults(db);
+            req.harness = d.agent_harness;
+            req.model = req.model.or(d.agent_model);
+        }
         let store = self.store()?;
         let request = v1::SpawnRequest {
             meta: Some(v1::CommandMeta {
@@ -944,10 +1285,21 @@ impl AkortManager {
         };
         let out = receipt(store.submit(akort_client::Command::Spawn(request))).await?;
         // Pin the child to the requested harness/model (e.g. agy, or opencode → DeepSeek).
-        if let (Some(child), Some(route)) = (
-            out.result_id.clone(),
-            route_target(&store, req.harness.as_deref(), req.model.as_deref()),
-        ) {
+        let explicit = req.harness.as_deref().is_some_and(|h| !h.trim().is_empty());
+        let route = if explicit {
+            Some(
+                self.resolve_route(
+                    &store,
+                    catalog,
+                    req.harness.as_deref(),
+                    req.model.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        if let (Some(child), Some(route)) = (out.result_id.clone(), route) {
             let _ = receipt(store.set_agent_route(
                 &child,
                 route,
@@ -970,23 +1322,33 @@ impl AkortManager {
         }
     }
 
-    pub async fn set_route(&self, agent_id: &str, req: AkortRouteRequest) -> Result<AkortReceipt> {
+    pub async fn set_route(
+        &self,
+        agent_id: &str,
+        req: AkortRouteRequest,
+        catalog: &ModelCatalog,
+    ) -> Result<AkortReceipt> {
         let store = self.store()?;
-        let route = route_target(&store, Some(&req.harness), Some(&req.model))
-            .ok_or_else(|| anyhow!("pick a harness and a model to reroute"))?;
+        let route = self
+            .resolve_route(&store, catalog, Some(&req.harness), Some(&req.model))
+            .await?;
         receipt(store.set_agent_route(
             agent_id,
             route,
             v1::ContextPolicy::Keep,
-            v1::RouteApplyTiming::NextTurn,
+            v1::RouteApplyTiming::Immediate,
             None,
         ))
         .await
     }
 
+    /// Start a turn with `text`; if the agent is mid-turn, queue it for the next one.
     pub async fn message(&self, thread_id: &str, text: &str) -> Result<AkortReceipt> {
         let store = self.store()?;
-        receipt(store.enter_message(thread_id, text)).await
+        match receipt(store.send_message(thread_id, text)).await {
+            Ok(r) => Ok(r),
+            Err(_) => receipt(store.queue_message(thread_id, text)).await,
+        }
     }
 
     pub async fn stop_agent(&self, agent_id: &str) -> Result<AkortReceipt> {
@@ -1080,15 +1442,41 @@ async fn receipt(fut: akort_client::Rpc<v1::Receipt>) -> Result<AkortReceipt> {
     Ok(out)
 }
 
-fn route_target(
-    store: &AkortStore,
-    harness: Option<&str>,
-    model: Option<&str>,
-) -> Option<v1::RouteTarget> {
-    let harness = harness.map(str::trim).filter(|h| !h.is_empty())?;
-    // akortd only pins routes with a concrete model; without one, its policy default applies.
-    let model = model.map(str::trim).filter(|m| !m.is_empty())?;
-    Some(v1::RouteTarget {
+/// Explicit request values win; otherwise the stored defaults (as a pair).
+fn pick<'a>(
+    h: Option<&'a str>,
+    m: Option<&'a str>,
+    dh: Option<&'a str>,
+    dm: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let h = h.map(str::trim).filter(|s| !s.is_empty());
+    let m = m.map(str::trim).filter(|s| !s.is_empty());
+    match (h, m) {
+        (None, None) => (dh, dm),
+        (h, m) => (h, m),
+    }
+}
+
+/// `ip:port` of a CLIProxyAPI base URL, for akortd's egress allowlist.
+fn proxy_socket_addr(base: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let rest = base.split_once("://").map_or(base, |(_, r)| r);
+    let hostport = rest.split('/').next()?;
+    let with_port = if hostport
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+    {
+        hostport.to_owned()
+    } else if base.starts_with("https") {
+        format!("{hostport}:443")
+    } else {
+        format!("{hostport}:80")
+    };
+    with_port.to_socket_addrs().ok()?.next()
+}
+
+fn make_route(store: &AkortStore, harness: &str, model: &str) -> v1::RouteTarget {
+    v1::RouteTarget {
         environment_id: store.scope().environment_id.clone(),
         harness_key: harness.to_owned(),
         model_key: model.to_owned(),
@@ -1096,7 +1484,40 @@ fn route_target(
         pool_key: format!("{harness}-default"),
         execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
         ..Default::default()
-    })
+    }
+}
+
+/// Models clanman knows for an akort harness/adapter key (its `/api/v1/models` catalog).
+fn catalog_models(catalog: &ModelCatalog, akort_key: &str) -> Vec<String> {
+    let group = match akort_key {
+        "antigravity" => "agy",
+        "opencode" => "open_code",
+        other => other,
+    };
+    let mut models: Vec<String> = catalog
+        .groups
+        .iter()
+        .filter(|g| g.id == group)
+        .flat_map(|g| g.models.clone())
+        .collect();
+    if akort_key == "claude" {
+        // akortd's Claude workers go through CLIProxyAPI when it's configured.
+        for m in catalog
+            .groups
+            .iter()
+            .filter(|g| g.id == "cliproxy")
+            .flat_map(|g| g.models.iter())
+        {
+            if !models.contains(m) {
+                models.push(m.clone());
+            }
+        }
+    }
+    if models.is_empty() && akort_key == "antigravity" {
+        // agy's ACP server picks its own model; akortd still needs a non-empty key to pin.
+        models.push("default".into());
+    }
+    models
 }
 
 fn rid(r: &Option<v1::Ref>) -> String {

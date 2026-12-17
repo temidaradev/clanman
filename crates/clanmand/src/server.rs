@@ -118,6 +118,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/akort/status", get(akort_status))
         .route("/api/v1/akort/update", post(akort_update))
         .route("/api/v1/akort/overview", get(akort_overview))
+        .route(
+            "/api/v1/akort/defaults",
+            get(akort_get_defaults).post(akort_set_defaults),
+        )
         .route("/api/v1/akort/projects", post(akort_create_project))
         .route("/api/v1/akort/missions", post(akort_create_mission))
         .route("/api/v1/akort/missions/{id}", get(akort_mission))
@@ -1753,6 +1757,23 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
 
 // ---- akortd orchestration bridge ----
 
+/// Model catalog for akort routing, cached for a minute (it probes CLIProxyAPI).
+async fn akort_catalog(st: &DaemonState) -> clanman_protocol::ModelCatalog {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, clanman_protocol::ModelCatalog)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, cat)) = cache.lock().unwrap().as_ref()
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return cat.clone();
+    }
+    let cat = crate::models::catalog(st).await;
+    *cache.lock().unwrap() = Some((Instant::now(), cat.clone()));
+    cat
+}
+
 fn akort_json<T: serde::Serialize>(res: anyhow::Result<T>) -> axum::response::Response {
     match res {
         Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
@@ -1773,8 +1794,24 @@ async fn akort_update(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(st.akort.status())
 }
 
+async fn akort_get_defaults(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.akort.route_defaults(&st.store))
+}
+
+async fn akort_set_defaults(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::AkortRouteDefaults>,
+) -> impl IntoResponse {
+    akort_json(
+        st.akort
+            .set_route_defaults(&st.store, &req)
+            .map(|_| st.akort.route_defaults(&st.store)),
+    )
+}
+
 async fn akort_overview(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
-    akort_json(st.akort.overview(&st.store).await)
+    let catalog = akort_catalog(&st).await;
+    akort_json(st.akort.overview(&st.store, &catalog).await)
 }
 
 async fn akort_create_project(
@@ -1788,7 +1825,8 @@ async fn akort_create_mission(
     State(st): State<Arc<DaemonState>>,
     Json(req): Json<clanman_protocol::AkortCreateMissionRequest>,
 ) -> impl IntoResponse {
-    akort_json(st.akort.create_mission(req).await)
+    let catalog = akort_catalog(&st).await;
+    akort_json(st.akort.create_mission(&st.store, req, &catalog).await)
 }
 
 async fn akort_mission(
@@ -1809,7 +1847,8 @@ async fn akort_spawn(
     State(st): State<Arc<DaemonState>>,
     Json(req): Json<clanman_protocol::AkortSpawnRequest>,
 ) -> impl IntoResponse {
-    akort_json(st.akort.spawn(req).await)
+    let catalog = akort_catalog(&st).await;
+    akort_json(st.akort.spawn(&st.store, req, &catalog).await)
 }
 
 async fn akort_stop_agent(
@@ -1831,7 +1870,8 @@ async fn akort_route(
     Path(id): Path<String>,
     Json(req): Json<clanman_protocol::AkortRouteRequest>,
 ) -> impl IntoResponse {
-    akort_json(st.akort.set_route(&id, req).await)
+    let catalog = akort_catalog(&st).await;
+    akort_json(st.akort.set_route(&id, req, &catalog).await)
 }
 
 async fn akort_transcript(

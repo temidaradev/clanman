@@ -162,6 +162,11 @@ pub struct AkortCreateMissionRequest {
     pub full_access: bool,
     #[serde(default)]
     pub isolated_worktrees: bool,
+    /// Route for the agents the coordinator delegates to (default: stored defaults).
+    #[serde(default)]
+    pub agent_harness: Option<String>,
+    #[serde(default)]
+    pub agent_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -205,4 +210,14 @@ pub struct AkortOption {
 pub struct AkortAnswerRequest {
     pub option_key: Option<String>,
     pub approval: Option<String>,
+}
+
+/// Routes used when a mission/spawn request names none: the coordinator (e.g. Claude ·
+/// `umceko/opus5.5`) and the agents it delegates to (e.g. Claude · `deepseek-1214`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AkortRouteDefaults {
+    pub coordinator_harness: Option<String>,
+    pub coordinator_model: Option<String>,
+    pub agent_harness: Option<String>,
+    pub agent_model: Option<String>,
 }

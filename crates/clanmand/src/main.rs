@@ -59,6 +59,8 @@ async fn main() -> Result<()> {
     let state = DaemonState::new(store, port, auth_token, akort.clone())?;
 
     // Supervise akortd (akort orchestration): keep it running and on the latest akort commit.
+    let cp = state.cliproxy.current_config();
+    akort.set_claude_proxy(&cp.base_url, &cp.api_key);
     tokio::spawn(akort.run(Store::open(&db_path)?));
 
     // Background tmux & attention poller

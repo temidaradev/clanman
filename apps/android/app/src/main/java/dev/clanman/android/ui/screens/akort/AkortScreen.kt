@@ -362,13 +362,13 @@ private fun Home(o: AkortOverview, onOpenMission: (String) -> Unit, act: (String
 private fun RoutePicker(harnesses: List<AkortHarness>, harness: String?, model: String?, onHarness: (String?) -> Unit, onModel: (String) -> Unit) {
     val c = Clan.colors
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SelectablePill("Policy default", selected = harness == null, onClick = { onHarness(null) })
+        SelectablePill("Default (Claude)", selected = harness == null, onClick = { onHarness(null) })
         harnesses.forEach { h -> SelectablePill(h.label.ifBlank { h.key }, selected = harness == h.key, onClick = { onHarness(h.key) }) }
     }
     val models = harnesses.firstOrNull { it.key == harness }?.models.orEmpty()
     if (harness != null && models.isEmpty()) {
         Spacer(Modifier.height(6.dp))
-        Text("akortd hasn't discovered models for this harness yet, so its policy default route is used.", color = c.textMuted, style = ClanType.meta)
+        Text("No models listed for this harness yet.", color = c.textMuted, style = ClanType.meta)
     }
     if (models.isNotEmpty()) {
         Spacer(Modifier.height(8.dp))

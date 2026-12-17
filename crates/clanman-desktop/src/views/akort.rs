@@ -163,6 +163,8 @@ impl ClanmanApp {
             model: self.akort_coord_model.clone(),
             full_access: self.akort_full_access,
             isolated_worktrees: self.akort_isolated,
+            agent_harness: None,
+            agent_model: None,
         };
         self.akort_selected_mission = None;
         self.akort_selected_thread = None;
@@ -255,7 +257,7 @@ impl ClanmanApp {
                     .child(
                         ui::chip(
                             SharedString::from(format!("{prefix}-h-default")),
-                            "Policy default",
+                            "Default (Claude)",
                             sel_h.is_none(),
                             &t,
                         )
@@ -296,9 +298,12 @@ impl ClanmanApp {
                     })),
             )
             .when(sel_h.is_some() && models.is_empty(), |el| {
-                el.child(div().text_xs().text_color(t.text_muted()).child(
-                    "akortd hasn't discovered models for this harness yet, so its policy default route is used.",
-                ))
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted())
+                        .child("No models listed for this harness yet."),
+                )
             })
             .when(!models.is_empty(), |el| {
                 el.child(div().flex().flex_wrap().gap_1p5().children(

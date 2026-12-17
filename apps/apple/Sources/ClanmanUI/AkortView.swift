@@ -331,14 +331,14 @@ struct AkortView: View {
         let models = harnesses.first { $0.key == harness.wrappedValue }?.models ?? []
         return VStack(alignment: .leading, spacing: 6) {
             FlowPills(
-                items: [("", "Policy default")] + harnesses.map { ($0.key, $0.label.isEmpty ? $0.key : $0.label) },
+                items: [("", "Default (Claude)")] + harnesses.map { ($0.key, $0.label.isEmpty ? $0.key : $0.label) },
                 selected: harness.wrappedValue ?? ""
             ) { key in
                 harness.wrappedValue = key.isEmpty ? nil : key
                 model.wrappedValue = nil
             }
             if harness.wrappedValue != nil && models.isEmpty {
-                Text("akortd hasn't discovered models for this harness yet, so its policy default route is used.")
+                Text("No models listed for this harness yet.")
                     .font(ClanFont.meta).foregroundStyle(t.textMuted)
             }
             if !models.isEmpty {
