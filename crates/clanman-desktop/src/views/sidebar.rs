@@ -671,6 +671,19 @@ impl ClanmanApp {
                         cx,
                     ))
                     .child(self.nav_item(
+                        ActiveTab::Akort,
+                        IconName::Network,
+                        "Akort",
+                        match self.akort.as_ref() {
+                            Some(o) if !o.requests.is_empty() => {
+                                NavTrail::Count(o.requests.len(), t.yellow())
+                            }
+                            Some(o) if o.status.connected => NavTrail::Dot(t.green()),
+                            _ => NavTrail::None,
+                        },
+                        cx,
+                    ))
+                    .child(self.nav_item(
                         ActiveTab::Agents,
                         IconName::Bot,
                         "Agents",

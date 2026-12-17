@@ -1,21 +1,36 @@
 {
   description = "Clanman: control plane for AI coding agents in persistent tmux sessions";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # akort-client (akortd's SDK) needs Rust >= 1.100, newer than nixpkgs' rustc.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, rust-overlay }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      overlays = [ rust-overlay.overlays.default ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
-        f (import nixpkgs { inherit system; }));
+        f (import nixpkgs { inherit system overlays; }));
       forAndroidSystems = f: nixpkgs.lib.genAttrs systems (system:
         f (import nixpkgs {
-          inherit system;
+          inherit system overlays;
           config = {
             allowUnfree = true; # Android SDK
             android_sdk.accept_license = true;
           };
         }));
+      rustToolchain = pkgs: pkgs.rust-bin.stable.latest.default.override {
+        extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
+      };
+      rustPlatformFor = pkgs: pkgs.makeRustPlatform {
+        cargo = rustToolchain pkgs;
+        rustc = rustToolchain pkgs;
+      };
       version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       # Libraries GPUI (clanman-desktop) links against or dlopen()s at runtime on Linux.
@@ -39,7 +54,7 @@
       packages = forAllSystems (pkgs:
         let
           rustPackage = { pname, cargoPackage, extraBuildInputs ? [ ], postInstall ? "", postFixup ? "" }:
-            pkgs.rustPlatform.buildRustPackage {
+            (rustPlatformFor pkgs).buildRustPackage {
               inherit pname version postInstall postFixup;
               src = pkgs.lib.cleanSourceWith {
                 src = ./.;
@@ -50,12 +65,16 @@
                     || rel == "crates" || pkgs.lib.hasPrefix "crates/" rel
                     || rel == "vendor" || pkgs.lib.hasPrefix "vendor/" rel;
               };
-              cargoLock.lockFile = ./Cargo.lock;
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                # akort-client tracks akort master; fetch git deps by the locked rev, no hash pinning.
+                allowBuiltinFetchGit = true;
+              };
               cargoBuildFlags = [ "-p" cargoPackage ];
               cargoTestFlags = [ "-p" cargoPackage ];
               # The tmux lifecycle test needs a tmux server; skip it in the sandbox.
               checkFlags = [ "--skip=tmux::tests::tmux_session_lifecycle" ];
-              nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
+              nativeBuildInputs = with pkgs; [ pkg-config makeWrapper protobuf ];
               buildInputs = with pkgs; [ openssl ] ++ extraBuildInputs;
               meta.mainProgram = pname;
             };
@@ -115,14 +134,14 @@
 
       devShells = forAndroidSystems (pkgs:
         let
-          rustTools = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer pkg-config openssl ];
+          rustTools = with pkgs; [ (rustToolchain pkgs) pkg-config openssl protobuf ];
           common = with pkgs; [ tmux git gh just curl git-cliff python3 uv sqlite ];
         in
         {
           # `nix develop`: everything for the Rust workspace (daemon, CLI, sync, GPUI app).
           default = pkgs.mkShell ({
             packages = rustTools ++ common ++ guiLibs pkgs;
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            RUST_SRC_PATH = "${rustToolchain pkgs}/lib/rustlib/src/rust/library";
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (guiLibs pkgs)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             '';

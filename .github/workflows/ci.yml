@@ -42,9 +42,9 @@ jobs:
         if: runner.os == 'Linux'
         run: ./scripts/install-linux-deps.sh
 
-      - name: Install tmux (macOS)
+      - name: Install tmux + protoc (macOS)
         if: runner.os == 'macOS'
-        run: brew install tmux
+        run: brew install tmux protobuf
 
       - uses: dtolnay/rust-toolchain@stable
         with:

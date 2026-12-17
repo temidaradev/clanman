@@ -1,3 +1,4 @@
+pub mod akort;
 pub mod git;
 pub mod harness;
 pub mod orchestration;
@@ -7,6 +8,7 @@ pub mod remote;
 pub mod session;
 pub mod ws;
 
+pub use akort::*;
 pub use git::*;
 pub use harness::*;
 pub use orchestration::*;

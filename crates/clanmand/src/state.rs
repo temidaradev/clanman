@@ -25,6 +25,7 @@ pub struct DaemonState {
     pub cliproxy: CliProxyManager,
     pub remote: RemoteManager,
     pub chat: ChatTracker,
+    pub akort: Arc<crate::akort::AkortManager>,
     pub usage_cache: crate::usage::UsageCache,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub api_base_url: String,
@@ -32,7 +33,12 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    pub fn new(store: Store, port: u16, auth_token: String) -> Result<Arc<Self>> {
+    pub fn new(
+        store: Store,
+        port: u16,
+        auth_token: String,
+        akort: Arc<crate::akort::AkortManager>,
+    ) -> Result<Arc<Self>> {
         let host_id = store.get_or_create_host_id()?;
         let (events_tx, _) = broadcast::channel(256);
 
@@ -67,6 +73,7 @@ impl DaemonState {
             cliproxy,
             remote,
             chat: ChatTracker::default(),
+            akort,
             usage_cache: Default::default(),
             events_tx,
             api_base_url: format!("http://127.0.0.1:{port}"),

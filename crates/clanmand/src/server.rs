@@ -115,6 +115,26 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/v1/orchestrations/{id}/messages",
             post(send_agent_message),
         )
+        .route("/api/v1/akort/status", get(akort_status))
+        .route("/api/v1/akort/update", post(akort_update))
+        .route("/api/v1/akort/overview", get(akort_overview))
+        .route("/api/v1/akort/projects", post(akort_create_project))
+        .route("/api/v1/akort/missions", post(akort_create_mission))
+        .route("/api/v1/akort/missions/{id}", get(akort_mission))
+        .route(
+            "/api/v1/akort/missions/{id}/{action}",
+            post(akort_mission_action),
+        )
+        .route("/api/v1/akort/agents/spawn", post(akort_spawn))
+        .route("/api/v1/akort/agents/{id}/stop", post(akort_stop_agent))
+        .route("/api/v1/akort/agents/{id}/resume", post(akort_resume_agent))
+        .route("/api/v1/akort/agents/{id}/route", post(akort_route))
+        .route(
+            "/api/v1/akort/threads/{id}/transcript",
+            get(akort_transcript),
+        )
+        .route("/api/v1/akort/threads/{id}/messages", post(akort_message))
+        .route("/api/v1/akort/requests/{id}/answer", post(akort_answer))
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1729,4 +1749,110 @@ async fn handle_pty_ws(socket: WebSocket, tmux_socket: String, tmux_session: Str
     drop(writer);
     drop(master);
     reap_child(child);
+}
+
+// ---- akortd orchestration bridge ----
+
+fn akort_json<T: serde::Serialize>(res: anyhow::Result<T>) -> axum::response::Response {
+    match res {
+        Ok(v) => (StatusCode::OK, Json(serde_json::json!(v))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{e:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn akort_status(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(st.akort.status())
+}
+
+async fn akort_update(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    st.akort.kick();
+    Json(st.akort.status())
+}
+
+async fn akort_overview(State(st): State<Arc<DaemonState>>) -> impl IntoResponse {
+    akort_json(st.akort.overview(&st.store).await)
+}
+
+async fn akort_create_project(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::AkortCreateProjectRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.create_project(&st.store, req).await)
+}
+
+async fn akort_create_mission(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::AkortCreateMissionRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.create_mission(req).await)
+}
+
+async fn akort_mission(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    akort_json(st.akort.mission(&id).await)
+}
+
+async fn akort_mission_action(
+    State(st): State<Arc<DaemonState>>,
+    Path((id, action)): Path<(String, String)>,
+) -> impl IntoResponse {
+    akort_json(st.akort.mission_action(&id, &action).await)
+}
+
+async fn akort_spawn(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<clanman_protocol::AkortSpawnRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.spawn(req).await)
+}
+
+async fn akort_stop_agent(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    akort_json(st.akort.stop_agent(&id).await)
+}
+
+async fn akort_resume_agent(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    akort_json(st.akort.resume_agent(&id).await)
+}
+
+async fn akort_route(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<clanman_protocol::AkortRouteRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.set_route(&id, req).await)
+}
+
+async fn akort_transcript(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    akort_json(st.akort.transcript(&id).await)
+}
+
+async fn akort_message(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<clanman_protocol::AkortMessageRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.message(&id, &req.text).await)
+}
+
+async fn akort_answer(
+    State(st): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<clanman_protocol::AkortAnswerRequest>,
+) -> impl IntoResponse {
+    akort_json(st.akort.answer(&id, req).await)
 }

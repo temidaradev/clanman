@@ -51,6 +51,10 @@ jobs:
         if: runner.os == 'Linux'
         run: ./scripts/install-linux-deps.sh ${{ matrix.cross && matrix.target || '' }}
 
+      - name: Install protoc (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

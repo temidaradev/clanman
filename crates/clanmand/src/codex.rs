@@ -1011,6 +1011,7 @@ mod tests {
             crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
             7420,
             "test".into(),
+            std::sync::Arc::new(crate::akort::AkortManager::new(&directory)),
         )
         .unwrap();
         let id = Uuid::new_v4();

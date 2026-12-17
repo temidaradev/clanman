@@ -8,7 +8,7 @@ use crate::app::{ActiveTab, ClanmanApp};
 use crate::ui::{self, Btn};
 
 /// Scrollable page body with a centred max-width column.
-fn page_body(id: &'static str) -> Stateful<Div> {
+pub(super) fn page_body(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_1()
@@ -21,7 +21,7 @@ fn page_body(id: &'static str) -> Stateful<Div> {
         .items_center()
 }
 
-fn page_column() -> Div {
+pub(super) fn page_column() -> Div {
     div().w_full().max_w(px(920.0)).flex().flex_col().gap_5()
 }
 

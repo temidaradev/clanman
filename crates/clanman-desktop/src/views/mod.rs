@@ -1,6 +1,7 @@
 //! All ClanmanApp rendering, split by area. Styling comes from `crate::ui`
 //! primitives and the active `ThemePalette` only (see docs/design-system.md).
 
+mod akort;
 mod chat;
 mod composer;
 mod inspector;

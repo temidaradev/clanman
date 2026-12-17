@@ -254,6 +254,146 @@ impl ClanmanClient {
         Err(anyhow!("Daemon returned HTTP {status}"))
     }
 
+    // ---- akortd orchestration (proxied by clanmand) ----
+
+    async fn akort_get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/akort/{path}", self.base_url))
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    async fn akort_post<B: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/akort/{path}", self.base_url))
+            .json(body)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn akort_status(&self) -> Result<clanman_protocol::AkortStatus> {
+        self.akort_get("status").await
+    }
+
+    /// Ask clanmand to check akort upstream for a new commit right now.
+    pub async fn akort_check_update(&self) -> Result<clanman_protocol::AkortStatus> {
+        self.akort_post("update", &serde_json::json!({})).await
+    }
+
+    pub async fn akort_overview(&self) -> Result<clanman_protocol::AkortOverview> {
+        self.akort_get("overview").await
+    }
+
+    pub async fn akort_mission(&self, id: &str) -> Result<clanman_protocol::AkortMissionDetail> {
+        self.akort_get(&format!("missions/{}", encode_uri_component(id)))
+            .await
+    }
+
+    pub async fn akort_transcript(
+        &self,
+        thread_id: &str,
+    ) -> Result<clanman_protocol::AkortTranscript> {
+        self.akort_get(&format!(
+            "threads/{}/transcript",
+            encode_uri_component(thread_id)
+        ))
+        .await
+    }
+
+    pub async fn akort_create_project(
+        &self,
+        req: &clanman_protocol::AkortCreateProjectRequest,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post("projects", req).await
+    }
+
+    pub async fn akort_create_mission(
+        &self,
+        req: &clanman_protocol::AkortCreateMissionRequest,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post("missions", req).await
+    }
+
+    /// `action` = `stop` | `pause` | `resume`.
+    pub async fn akort_mission_action(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("missions/{}/{action}", encode_uri_component(id)),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn akort_spawn(
+        &self,
+        req: &clanman_protocol::AkortSpawnRequest,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post("agents/spawn", req).await
+    }
+
+    pub async fn akort_stop_agent(&self, id: &str) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("agents/{}/stop", encode_uri_component(id)),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn akort_resume_agent(&self, id: &str) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("agents/{}/resume", encode_uri_component(id)),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn akort_set_route(
+        &self,
+        agent_id: &str,
+        req: &clanman_protocol::AkortRouteRequest,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("agents/{}/route", encode_uri_component(agent_id)),
+            req,
+        )
+        .await
+    }
+
+    pub async fn akort_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("threads/{}/messages", encode_uri_component(thread_id)),
+            &clanman_protocol::AkortMessageRequest { text: text.into() },
+        )
+        .await
+    }
+
+    pub async fn akort_answer(
+        &self,
+        request_id: &str,
+        req: &clanman_protocol::AkortAnswerRequest,
+    ) -> Result<clanman_protocol::AkortReceipt> {
+        self.akort_post(
+            &format!("requests/{}/answer", encode_uri_component(request_id)),
+            req,
+        )
+        .await
+    }
+
     pub async fn health(&self) -> Result<bool> {
         let resp = self
             .http

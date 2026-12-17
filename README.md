@@ -8,7 +8,7 @@
 ## Workspace Layout
 
 - `crates/clanman-protocol` — Shared domain models, REST/WebSocket schemas, PTY frame codecs, and crypto primitives.
-- `crates/clanmand` — Headless daemon managing `tmux -L clanman` sessions, harnesses, CLIProxyAPI, git worktrees/diffs, attention detection, and remote transports.
+- `crates/clanmand` — Headless daemon managing `tmux -L clanman` sessions, harnesses, CLIProxyAPI, git worktrees/diffs, attention detection, remote transports, and a self-updating akortd (akort orchestration).
 - `crates/clanman-cli` — Fast CLI (`clanman`) for daemon, session, update, and remote management.
 - `crates/clanman-desktop` — Native GPUI desktop app (`gpui-kit` + `alacritty_terminal`) with embedded tmux terminal and structured side panels.
 - `crates/clanman-client-core` — Shared Rust HTTP/WebSocket client library used by `clanman-desktop` and `clanman-cli`.
@@ -53,6 +53,23 @@ In **New Session**, turn on **Dangerously skip permissions** to use the selected
 Custom harnesses can declare `skip_permissions_args` in their entry in `harnesses.toml` (`~/.config/clanman/harnesses.toml` on Linux, `~/Library/Application Support/clanman/harnesses.toml` on macOS). Clanman appends those arguments only when the option is on.
 
 Older clients that omit the session preference can still opt in to Antigravity auto-approval through `CLANMAN_AGY_DANGEROUSLY_SKIP_PERMISSIONS` in the daemon environment or a provider profile's `extra_env`.
+
+## Akort orchestration
+
+clanmand runs [akort](https://github.com/akort-org/akort)'s orchestration daemon, `akortd`, and the desktop app has an **Akort** tab for it. In a mission, a coordinator (for example Claude) plans the goal. It then delegates to leads, implementers, reviewers, researchers and testers. Each agent can be routed to any harness and model: Claude, agy (`agy acp`), Codex, OpenCode (DeepSeek, Qwen, …) or a local `/v1` endpoint. akort's review gates and owner approvals apply.
+
+- **Always on the latest akort.** clanmand polls akort `main` every 2 minutes and builds each new commit into `~/.local/share/clanman/akort/builds/<rev>`. It uses `nix build` when nix is installed and `cargo install` otherwise. akortd switches to the new build once no agent is running, waiting, queued or waiting on you, so an update never interrupts work. The `Bump akort` workflow also moves clanman's `akort-client` lock to every new akort commit.
+- **Survives clanmand restarts.** akortd runs in its own process group; state lives in `~/.local/share/clanman/akort/state`.
+- API: `/api/v1/akort/{status,overview,projects,missions,agents,threads,requests}`.
+
+| Env var | Effect |
+| --- | --- |
+| `CLANMAN_AKORT=off` | Disable the integration |
+| `CLANMAN_AKORTD_BIN=/path/akortd` | Use your own akortd (no auto-update) |
+| `CLANMAN_AKORT_AUTO_UPDATE=0` | Keep the current build |
+| `CLANMAN_AKORT_UPDATE_SECS=120` | Upstream poll interval |
+| `CLANMAN_AKORTD_ARGS="..."` | Extra akortd flags (e.g. `--allow-uncontained-local-workers` without bubblewrap) |
+| `CLANMAN_AKORT_DIR` | Override the akort data dir (keep it short: the socket path limit is 108 bytes) |
 
 ## Use it from another computer
 

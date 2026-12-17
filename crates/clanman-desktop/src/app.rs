@@ -28,6 +28,7 @@ const USAGE_REFRESH_EVERY: Duration = Duration::from_secs(60);
 pub enum ActiveTab {
     Sessions,
     Orchestration,
+    Akort,
     Agents,
     CliProxy,
     Remote,
@@ -303,6 +304,28 @@ pub struct ClanmanApp {
     pub input_orch_msg: Entity<TextInput>,
     pub orch_msg_target: Option<Uuid>,
 
+    // Akort tab (akortd orchestration via clanmand)
+    pub akort: Option<clanman_protocol::AkortOverview>,
+    pub akort_error: Option<String>,
+    pub akort_fetched_at: Option<std::time::Instant>,
+    pub akort_project: Option<String>,
+    pub akort_selected_mission: Option<String>,
+    pub akort_mission: Option<clanman_protocol::AkortMissionDetail>,
+    pub akort_selected_agent: Option<String>,
+    pub akort_selected_thread: Option<String>,
+    pub akort_transcript: Option<clanman_protocol::AkortTranscript>,
+    pub akort_coord_harness: Option<String>,
+    pub akort_coord_model: Option<String>,
+    pub akort_worker_harness: Option<String>,
+    pub akort_worker_model: Option<String>,
+    pub akort_spawn_role: String,
+    pub akort_full_access: bool,
+    pub akort_isolated: bool,
+    pub input_akort_project: Entity<TextInput>,
+    pub input_akort_goal: Entity<TextInput>,
+    pub input_akort_msg: Entity<TextInput>,
+    pub input_akort_task: Entity<TextInput>,
+
     // Command palette & shortcuts modal
     pub show_command_palette: bool,
     pub focus_palette_input: bool,
@@ -430,6 +453,20 @@ impl ClanmanApp {
             )
         });
 
+        let input_akort_project =
+            cx.new(|cx| TextInput::new("in-akort-project", "/path/to/repo", "", cx));
+        let input_akort_goal = cx.new(|cx| {
+            TextInput::new(
+                "in-akort-goal",
+                "What should the coordinator get done?",
+                "",
+                cx,
+            )
+        });
+        let input_akort_msg =
+            cx.new(|cx| TextInput::new("in-akort-msg", "Message or steer…", "", cx));
+        let input_akort_task =
+            cx.new(|cx| TextInput::new("in-akort-task", "Task for the child agent", "", cx));
         let input_orch_name =
             cx.new(|cx| TextInput::new("in-orch-name", "Mission name", "Feature Mission", cx));
         let input_orch_goal = cx.new(|cx| {
@@ -602,6 +639,26 @@ impl ClanmanApp {
             input_sync_url,
             orch_god_harness: HarnessKind::Claude,
             input_orch_name,
+            akort: None,
+            akort_error: None,
+            akort_fetched_at: None,
+            akort_project: None,
+            akort_selected_mission: None,
+            akort_mission: None,
+            akort_selected_agent: None,
+            akort_selected_thread: None,
+            akort_transcript: None,
+            akort_coord_harness: None,
+            akort_coord_model: None,
+            akort_worker_harness: None,
+            akort_worker_model: None,
+            akort_spawn_role: "implementer".into(),
+            akort_full_access: false,
+            akort_isolated: false,
+            input_akort_project,
+            input_akort_goal,
+            input_akort_msg,
+            input_akort_task,
             input_orch_goal,
             spawn_role: AgentRole::Agent,
             spawn_harness: HarnessKind::Codex,
@@ -679,6 +736,9 @@ impl ClanmanApp {
                             || app.poll_tick_count.is_multiple_of(3);
                         if needs_poll {
                             app.refresh_all(cx);
+                        }
+                        if app.active_tab == ActiveTab::Akort || app.akort.is_none() {
+                            app.maybe_refresh_akort(cx);
                         }
                     })
                     .is_err()

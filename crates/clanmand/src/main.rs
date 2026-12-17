@@ -1,4 +1,5 @@
 mod agy;
+mod akort;
 mod attachments;
 mod auth;
 mod autolith;
@@ -54,7 +55,11 @@ async fn main() -> Result<()> {
     let auth_token = auth::load_or_create_token(&data_dir)?;
 
     let store = Store::open(&db_path)?;
-    let state = DaemonState::new(store, port, auth_token)?;
+    let akort = std::sync::Arc::new(akort::AkortManager::new(&data_dir));
+    let state = DaemonState::new(store, port, auth_token, akort.clone())?;
+
+    // Supervise akortd (akort orchestration): keep it running and on the latest akort commit.
+    tokio::spawn(akort.run(Store::open(&db_path)?));
 
     // Background tmux & attention poller
     let poller_state = state.clone();

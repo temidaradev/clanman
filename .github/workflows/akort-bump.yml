@@ -1,0 +1,70 @@
+name: Bump akort
+
+# Keep clanmand's akort-client (the akortd SDK) on the newest akort `main` commit.
+# Runs on a schedule and on `repository_dispatch: akort-push`, which akort's CI can send on
+# every push for an instant bump. The running akortd itself is updated by clanmand on each
+# host (it polls akort main and rebuilds; see crates/clanmand/src/akort.rs).
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  repository_dispatch:
+    types: [akort-push]
+  workflow_dispatch:
+
+concurrency:
+  group: akort-bump
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Upstream akort main
+        id: upstream
+        run: |
+          rev="$(git ls-remote https://github.com/akort-org/akort refs/heads/main | cut -f1)"
+          locked="$(grep -o 'akort-org/akort?branch=main#[0-9a-f]*' Cargo.lock | head -1 | cut -d'#' -f2)"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "locked=$locked" >> "$GITHUB_OUTPUT"
+          echo "upstream $rev, locked $locked"
+
+      - name: Install system dependencies
+        if: steps.upstream.outputs.rev != steps.upstream.outputs.locked
+        run: ./scripts/install-linux-deps.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.upstream.outputs.rev != steps.upstream.outputs.locked
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.upstream.outputs.rev != steps.upstream.outputs.locked
+        with:
+          key: akort-bump
+
+      - name: Update lock and check clanmand still builds
+        if: steps.upstream.outputs.rev != steps.upstream.outputs.locked
+        run: |
+          cargo update -p akort-client
+          cargo check --locked -p clanmand
+
+      - name: Commit and push
+        if: steps.upstream.outputs.rev != steps.upstream.outputs.locked
+        env:
+          REV: ${{ steps.upstream.outputs.rev }}
+        run: |
+          git diff --quiet Cargo.lock && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(deps): bump akort to ${REV:0:10}"
+          git push origin HEAD:master
