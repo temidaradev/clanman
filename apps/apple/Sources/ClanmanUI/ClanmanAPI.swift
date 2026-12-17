@@ -980,6 +980,75 @@ public final class ClanmanAPI: @unchecked Sendable {
         )
     }
 
+    // MARK: - Akort (akortd orchestration, proxied by clanmand)
+
+    public func akortOverview() async throws -> AkortOverview {
+        try await request("/api/v1/akort/overview")
+    }
+
+    public func akortMission(id: String) async throws -> AkortMissionDetail {
+        try await request("/api/v1/akort/missions/\(id)")
+    }
+
+    public func akortTranscript(threadID: String) async throws -> AkortTranscript {
+        try await request("/api/v1/akort/threads/\(threadID)/transcript")
+    }
+
+    public func akortCheckUpdate() async throws {
+        let _: AnyCodable = try await request("/api/v1/akort/update", method: "POST", body: [:])
+    }
+
+    @discardableResult
+    public func akortCreateProject(path: String) async throws -> AkortReceipt {
+        try await request("/api/v1/akort/projects", method: "POST", body: ["workspace_path": path])
+    }
+
+    @discardableResult
+    public func akortCreateMission(projectID: String, goal: String, harness: String?, model: String?,
+                                   fullAccess: Bool, isolated: Bool) async throws -> AkortReceipt {
+        var body: [String: Any] = [
+            "project_id": projectID, "goal": goal,
+            "full_access": fullAccess, "isolated_worktrees": isolated,
+        ]
+        if let harness { body["harness"] = harness }
+        if let model { body["model"] = model }
+        return try await request("/api/v1/akort/missions", method: "POST", body: body)
+    }
+
+    /// `action` = `stop` | `pause` | `resume`.
+    @discardableResult
+    public func akortMissionAction(id: String, action: String) async throws -> AkortReceipt {
+        try await request("/api/v1/akort/missions/\(id)/\(action)", method: "POST", body: [:])
+    }
+
+    @discardableResult
+    public func akortSpawn(parentID: String, role: String, task: String?, harness: String?, model: String?) async throws -> AkortReceipt {
+        var body: [String: Any] = ["parent_id": parentID, "role": role]
+        if let task { body["task"] = task }
+        if let harness { body["harness"] = harness }
+        if let model { body["model"] = model }
+        return try await request("/api/v1/akort/agents/spawn", method: "POST", body: body)
+    }
+
+    /// `action` = `stop` | `resume`.
+    @discardableResult
+    public func akortAgentAction(id: String, action: String) async throws -> AkortReceipt {
+        try await request("/api/v1/akort/agents/\(id)/\(action)", method: "POST", body: [:])
+    }
+
+    @discardableResult
+    public func akortMessage(threadID: String, text: String) async throws -> AkortReceipt {
+        try await request("/api/v1/akort/threads/\(threadID)/messages", method: "POST", body: ["text": text])
+    }
+
+    @discardableResult
+    public func akortAnswer(requestID: String, optionKey: String? = nil, approval: String? = nil) async throws -> AkortReceipt {
+        var body: [String: Any] = [:]
+        if let optionKey { body["option_key"] = optionKey }
+        if let approval { body["approval"] = approval }
+        return try await request("/api/v1/akort/requests/\(requestID)/answer", method: "POST", body: body)
+    }
+
     // MARK: - Remote / account (local daemon owns the sign-in)
 
     public func remoteOAuthStart(syncURL: String) async throws -> OAuthStart {

@@ -196,6 +196,7 @@ struct MainContentView: View {
                     switch vm.selectedTab {
                     case .sessions: SessionWorkspaceView(vm: vm)
                     case .orchestration: OrchestrationView(vm: vm)
+                    case .akort: AkortView(vm: vm)
                     case .agents: AgentsView(vm: vm)
                     case .cliproxy: CliProxyView(vm: vm)
                     case .account: AccountView(vm: vm)

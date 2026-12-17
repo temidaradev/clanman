@@ -3,6 +3,7 @@ import SwiftUI
 public enum MainTab: String, CaseIterable, Identifiable {
     case sessions = "Sessions"
     case orchestration = "Orchestration"
+    case akort = "Akort"
     case agents = "Agents"
     case cliproxy = "CLIProxy"
     case account = "Account & Devices"
@@ -12,6 +13,7 @@ public enum MainTab: String, CaseIterable, Identifiable {
         switch self {
         case .sessions: return "rectangle.stack"
         case .orchestration: return "point.3.connected.trianglepath.dotted"
+        case .akort: return "circle.hexagongrid"
         case .agents: return "person.2"
         case .cliproxy: return "arrow.left.arrow.right"
         case .account: return "person.crop.circle"

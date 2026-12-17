@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.Badge
@@ -71,6 +72,7 @@ import dev.clanman.android.ui.screens.hosts.HostsScreen
 import dev.clanman.android.ui.screens.hosts.OnboardingScreen
 import dev.clanman.android.ui.screens.sessions.SessionsScreen
 import dev.clanman.android.ui.screens.settings.SettingsScreen
+import dev.clanman.android.ui.screens.akort.AkortScreen
 import dev.clanman.android.ui.screens.usage.UsageScreen
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
@@ -79,6 +81,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable object SessionsRoute
 @Serializable object UsageRoute
+@Serializable object AkortRoute
 @Serializable object SettingsRoute
 @Serializable object HostsRoute
 @Serializable data class SessionRoute(val id: String, val hostId: String = "")
@@ -88,6 +91,7 @@ private data class TopLevel(val route: Any, val label: String, val icon: ImageVe
 
 private val topLevel = listOf(
     TopLevel(SessionsRoute, "Sessions", Icons.Outlined.ViewAgenda),
+    TopLevel(AkortRoute, "Akort", Icons.Outlined.Hub),
     TopLevel(UsageRoute, "Usage", Icons.Outlined.DataUsage),
     TopLevel(SettingsRoute, "Settings", Icons.Outlined.Settings),
 )
@@ -185,6 +189,7 @@ private fun PhoneRoot(repo: ClanmanRepository, updater: AppUpdater, tabletNav: T
     val showBar = dest != null && topLevel.any { t ->
         when (t.route) {
             SessionsRoute -> dest.hasRoute<SessionsRoute>()
+            AkortRoute -> dest.hasRoute<AkortRoute>()
             UsageRoute -> dest.hasRoute<UsageRoute>()
             else -> dest.hasRoute<SettingsRoute>()
         }
@@ -226,6 +231,7 @@ private fun PhoneRoot(repo: ClanmanRepository, updater: AppUpdater, tabletNav: T
                         topLevel.forEach { t ->
                             val selected = when (t.route) {
                                 SessionsRoute -> dest.hasRoute<SessionsRoute>()
+                                AkortRoute -> dest.hasRoute<AkortRoute>()
                                 UsageRoute -> dest.hasRoute<UsageRoute>()
                                 else -> dest.hasRoute<SettingsRoute>()
                             }
@@ -289,6 +295,7 @@ private fun PhoneRoot(repo: ClanmanRepository, updater: AppUpdater, tabletNav: T
                     )
                 }
             }
+            composable<AkortRoute> { Box(Modifier.statusBarsPadding()) { AkortScreen(repo) } }
             composable<UsageRoute> { Box(Modifier.statusBarsPadding()) { UsageScreen(repo) } }
             composable<SettingsRoute> {
                 Box(Modifier.statusBarsPadding()) {

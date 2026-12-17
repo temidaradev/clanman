@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
@@ -75,6 +76,7 @@ import dev.clanman.android.ui.screens.detail.SubagentTranscriptScreen
 import dev.clanman.android.ui.screens.hosts.HostsScreen
 import dev.clanman.android.ui.screens.sessions.SessionsScreen
 import dev.clanman.android.ui.screens.settings.SettingsScreen
+import dev.clanman.android.ui.screens.akort.AkortScreen
 import dev.clanman.android.ui.screens.usage.UsageScreen
 import dev.clanman.android.ui.theme.Clan
 import dev.clanman.android.ui.theme.ClanRadius
@@ -86,6 +88,7 @@ sealed interface TabletPage {
     data class Session(val hostId: String, val id: String) : TabletPage
     data class Subagent(val hostId: String, val sessionId: String, val agentId: String, val title: String) : TabletPage
     data object Usage : TabletPage
+    data object Akort : TabletPage
     data object Settings : TabletPage
     data object Hosts : TabletPage
 
@@ -97,6 +100,7 @@ sealed interface TabletPage {
                     is Session -> listOf("session", p.hostId, p.id)
                     is Subagent -> listOf("subagent", p.hostId, p.sessionId, p.agentId, p.title)
                     Usage -> listOf("usage")
+                    Akort -> listOf("akort")
                     Settings -> listOf("settings")
                     Hosts -> listOf("hosts")
                 }
@@ -106,6 +110,7 @@ sealed interface TabletPage {
                     "session" -> Session(l[1], l[2])
                     "subagent" -> Subagent(l[1], l[2], l[3], l[4])
                     "usage" -> Usage
+                    "akort" -> Akort
                     "settings" -> Settings
                     "hosts" -> Hosts
                     else -> Home
@@ -177,6 +182,7 @@ fun TabletRoot(
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(c.hairline))
                     Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                        NavRow(Icons.Outlined.Hub, "Akort", page == TabletPage.Akort) { go(TabletPage.Akort) }
                         NavRow(Icons.Outlined.DataUsage, "Usage", page == TabletPage.Usage) { go(TabletPage.Usage) }
                         NavRow(Icons.Outlined.Computer, "Computers", page == TabletPage.Hosts) { go(TabletPage.Hosts) }
                         NavRow(Icons.Outlined.Settings, "Settings", page == TabletPage.Settings) { go(TabletPage.Settings) }
@@ -224,6 +230,7 @@ fun TabletRoot(
                     onBack = { go(TabletPage.Session(page.hostId, page.sessionId)) },
                 )
                 TabletPage.Usage -> Box(Modifier.statusBarsPadding().navigationBarsPadding()) { UsageScreen(repo) }
+                TabletPage.Akort -> Box(Modifier.statusBarsPadding().navigationBarsPadding()) { AkortScreen(repo) }
                 TabletPage.Settings -> Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.fillMaxHeight().widthIn(max = 620.dp)) {
                         SettingsScreen(repo, onManageHosts = { go(TabletPage.Hosts) }, updater = updater)

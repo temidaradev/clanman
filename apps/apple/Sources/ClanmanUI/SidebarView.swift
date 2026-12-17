@@ -124,6 +124,8 @@ struct SidebarView: View {
             return active == 0 ? .none : .count(active, nil)
         case .orchestration:
             return vm.orchestrations.isEmpty ? .none : .count(vm.orchestrations.count, nil)
+        case .akort:
+            return .none
         case .agents:
             let signedIn = vm.harnesses.filter { $0.logged_in == true }.count
             return signedIn > 0 ? .count(signedIn, nil) : .none

@@ -167,6 +167,43 @@ class ClanmanApi(val baseUrl: String, val token: String?, exact: Boolean = false
 
     // ---- Models / diff / usage
 
+    // ---- Akort (akortd orchestration, proxied by clanmand)
+
+    suspend fun akortOverview(): dev.clanman.android.data.model.AkortOverview = get("api/v1/akort/overview")
+
+    suspend fun akortMission(id: String): dev.clanman.android.data.model.AkortMissionDetail =
+        get("api/v1/akort/missions/${urlSegment(id)}")
+
+    suspend fun akortTranscript(threadId: String): dev.clanman.android.data.model.AkortTranscript =
+        get("api/v1/akort/threads/${urlSegment(threadId)}/transcript")
+
+    suspend fun akortCheckUpdate() {
+        request("POST", "api/v1/akort/update")
+    }
+
+    suspend fun akortCreateProject(req: dev.clanman.android.data.model.AkortCreateProjectRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/projects", ClanJson.encodeToString(dev.clanman.android.data.model.AkortCreateProjectRequest.serializer(), req)))
+
+    suspend fun akortCreateMission(req: dev.clanman.android.data.model.AkortCreateMissionRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/missions", ClanJson.encodeToString(dev.clanman.android.data.model.AkortCreateMissionRequest.serializer(), req)))
+
+    /** [action] = `stop` | `pause` | `resume`. */
+    suspend fun akortMissionAction(id: String, action: String): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/missions/${urlSegment(id)}/$action"))
+
+    suspend fun akortSpawn(req: dev.clanman.android.data.model.AkortSpawnRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/agents/spawn", ClanJson.encodeToString(dev.clanman.android.data.model.AkortSpawnRequest.serializer(), req)))
+
+    /** [action] = `stop` | `resume`. */
+    suspend fun akortAgentAction(id: String, action: String): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/agents/${urlSegment(id)}/$action"))
+
+    suspend fun akortMessage(threadId: String, text: String): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/threads/${urlSegment(threadId)}/messages", ClanJson.encodeToString(dev.clanman.android.data.model.AkortMessageRequest.serializer(), dev.clanman.android.data.model.AkortMessageRequest(text))))
+
+    suspend fun akortAnswer(requestId: String, req: dev.clanman.android.data.model.AkortAnswerRequest): dev.clanman.android.data.model.AkortReceipt =
+        decode(request("POST", "api/v1/akort/requests/${urlSegment(requestId)}/answer", ClanJson.encodeToString(dev.clanman.android.data.model.AkortAnswerRequest.serializer(), req)))
+
     suspend fun models(): ModelCatalog = get("api/v1/models")
     suspend fun harnesses(): List<HarnessInfo> = get("api/v1/harnesses")
     suspend fun profiles(): List<ProviderProfile> = get("api/v1/profiles")
