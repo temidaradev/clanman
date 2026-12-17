@@ -42,7 +42,7 @@ alacritty_terminal = "0.26"
 gpui-kit = "0.10"
 base64 = "0.22"
 rand = "0.9"
-qrcode = "0.14"
+qrcode = "0.15"
 # akortd orchestration SDK. Tracks akort main; `.github/workflows/akort-bump.yml` moves the lock to every new commit on main.
 akort-client = { git = "https://github.com/akort-org/akort", branch = "main" }
 
