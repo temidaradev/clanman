@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # System packages needed to build Clanman on Debian/Ubuntu: GPUI (X11/Wayland,
 # Vulkan, fonts) for clanman-desktop, plus tmux for clanmand and its tests, and
-# protoc for akort-client (clanmand's akortd bridge).
+# protoc + the well-known .proto files (libprotobuf-dev) for akort-client.
 #
 # Cross-compiling: pass a Rust target triple for another CPU, e.g.
 #   ./scripts/install-linux-deps.sh riscv64gc-unknown-linux-gnu
@@ -24,7 +24,7 @@ LIBS=(
   libzstd-dev libssl-dev
 )
 # Host tools.
-TOOLS=(build-essential clang cmake pkg-config protobuf-compiler)
+TOOLS=(build-essential clang cmake pkg-config protobuf-compiler libprotobuf-dev)
 
 TARGET="${1:-}"
 HOST_ARCH="$(dpkg --print-architecture)"
